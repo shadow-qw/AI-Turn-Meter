@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const vscode = require('vscode');
@@ -46,10 +47,20 @@ function fmtTps(tps) {
   return `${val} tok/s`;
 }
 
+const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_SSE_BUFFER_CHARS = 512 * 1024;
+
 function httpGetJson(urlStr) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(urlStr);
-    const req = http.get(
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const req = transport.get(
       {
         hostname: parsed.hostname,
         port: parsed.port,
@@ -58,20 +69,29 @@ function httpGetJson(urlStr) {
         timeout: 1500,
       },
       (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => {
-        body += c;
-      });
-      res.on('end', () => {
-        if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
-        try {
-          resolve(JSON.parse(body));
-        } catch (err) {
-          reject(err);
-        }
-      });
-    });
+        let body = '';
+        let tooLarge = false;
+        res.setEncoding('utf8');
+        res.on('data', (c) => {
+          if (tooLarge) return;
+          if (body.length + c.length > MAX_HTTP_BODY_BYTES) {
+            tooLarge = true;
+            req.destroy(new Error('response body too large'));
+            return;
+          }
+          body += c;
+        });
+        res.on('end', () => {
+          if (tooLarge) return;
+          if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
     req.on('error', reject);
     req.on('timeout', () => {
       req.destroy(new Error('timeout'));
@@ -114,23 +134,48 @@ function activate(context) {
   const POLL_CONNECTED_MS = 30_000;
   const POLL_DISCONNECTED_MS = 5_000;
   const SSE_REFRESH_DEBOUNCE_MS = 300;
-  const SSE_RECONNECT_MS = 3_000;
+  const SSE_RECONNECT_BASE_MS = 3_000;
+  const SSE_RECONNECT_MAX_MS = 30_000;
+  const SSE_WATCHDOG_MS = 45_000;
 
   let sseReq = null;
   let sseGeneration = 0;
   let sseConnected = false;
+  let reconnectAttempts = 0;
   let reconnectTimer = null;
+  let sseWatchdogTimer = null;
   let refreshDebounceTimer = null;
   let pollTimer = null;
+  let refreshSeq = 0;
   let currentPollIntervalMs = 0;
   let disposed = false;
+
+  function clearSseWatchdog() {
+    if (sseWatchdogTimer) {
+      clearTimeout(sseWatchdogTimer);
+      sseWatchdogTimer = null;
+    }
+  }
+
+  function resetSseWatchdog(gen, req) {
+    clearSseWatchdog();
+    sseWatchdogTimer = setTimeout(() => {
+      sseWatchdogTimer = null;
+      if (disposed || gen !== sseGeneration) return;
+      try {
+        req.destroy(new Error('sse keepalive timeout'));
+      } catch {}
+      handleSseDisconnect(gen);
+    }, SSE_WATCHDOG_MS);
+  }
 
   function getConfig() {
     const cfg = vscode.workspace.getConfiguration('aiTurnMeter');
     const baseUrl = String(cfg.get('daemonUrl') || 'http://127.0.0.1:47831').replace(/\/$/, '');
     const filter = String(cfg.get('toolFilter') || 'auto');
     const tool = filter === 'auto' ? detectHostTool(vscode.env.appName) : filter;
-    const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath || '';
+    const rawWsPath = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath || '';
+    const workspacePath = rawWsPath.length > 1 ? rawWsPath.replace(/\/+$/, '') : rawWsPath;
     const workspaceHash = workspacePath
       ? crypto.createHash('md5').update(workspacePath).digest('hex')
       : '';
@@ -138,6 +183,7 @@ function activate(context) {
   }
 
   function renderTurn(turn, disabled = false) {
+    if (disposed) return;
     if (disabled) {
       statusItem.hide();
       return;
@@ -153,6 +199,8 @@ function activate(context) {
   }
 
   async function refreshOnce() {
+    if (disposed) return;
+    const seq = ++refreshSeq;
     const { baseUrl, tool, workspacePath, workspaceHash } = getConfig();
     const qs = new URLSearchParams();
     if (tool) qs.set('tool', tool);
@@ -160,8 +208,10 @@ function activate(context) {
     if (workspaceHash) qs.set('workspaceHash', workspaceHash);
     try {
       const data = await httpGetJson(`${baseUrl}/v1/match?${qs.toString()}`);
+      if (disposed || seq !== refreshSeq) return;
       renderTurn(data.turn || null, Boolean(data.disabled));
     } catch {
+      if (disposed || seq !== refreshSeq) return;
       statusItem.show();
       statusItem.text = '$(pulse) Daemon 未连接';
       statusItem.tooltip = `无法连接本机 ${baseUrl}`;
@@ -191,6 +241,7 @@ function activate(context) {
 
   function handleSseDisconnect(gen) {
     if (disposed || gen !== sseGeneration) return;
+    clearSseWatchdog();
     sseConnected = false;
     updatePollInterval();
     scheduleReconnect(gen);
@@ -199,6 +250,7 @@ function activate(context) {
   function connectSse() {
     if (disposed) return;
     const gen = ++sseGeneration;
+    clearSseWatchdog();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -215,8 +267,9 @@ function activate(context) {
     const { baseUrl } = getConfig();
     try {
       const parsed = new URL(`${baseUrl}/events`);
+      const transport = parsed.protocol === 'https:' ? https : http;
       let responseReceived = false;
-      const req = http.get(
+      const req = transport.get(
         {
           hostname: parsed.hostname,
           port: parsed.port,
@@ -234,14 +287,23 @@ function activate(context) {
             handleSseDisconnect(gen);
             return;
           }
+          reconnectAttempts = 0;
           sseConnected = true;
           updatePollInterval();
+          resetSseWatchdog(gen, req);
           let buf = '';
           res.setEncoding('utf8');
           res.on('data', (chunk) => {
             if (disposed || gen !== sseGeneration) return;
+            resetSseWatchdog(gen, req);
             buf += chunk;
-            const parts = buf.split('\n\n');
+            if (buf.length > MAX_SSE_BUFFER_CHARS) {
+              buf = '';
+              req.destroy(new Error('sse buffer overflow'));
+              handleSseDisconnect(gen);
+              return;
+            }
+            const parts = buf.split(/\r?\n\r?\n/);
             buf = parts.pop() || '';
             let shouldRefresh = false;
             for (const part of parts) {
@@ -270,12 +332,15 @@ function activate(context) {
 
   function scheduleReconnect(gen) {
     if (disposed || gen !== sseGeneration || reconnectTimer) return;
+    const baseDelay = Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_BASE_MS * 2 ** Math.min(reconnectAttempts, 4));
+    reconnectAttempts += 1;
+    const delayMs = Math.round(baseDelay * (0.85 + Math.random() * 0.3));
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (disposed || gen !== sseGeneration) return;
       refreshOnce().catch(() => {});
       connectSse();
-    }, SSE_RECONNECT_MS);
+    }, delayMs);
   }
 
   context.subscriptions.push(
@@ -300,11 +365,13 @@ function activate(context) {
           label: `${t.toolLabel || t.tool} · ${t.inlineText}`,
           description: [
             t.model && t.model !== 'unknown' ? t.model : null,
-            new Date(t.completedAtMs).toLocaleTimeString(),
+            typeof t.completedAtMs === 'number' && Number.isFinite(t.completedAtMs)
+              ? new Date(t.completedAtMs).toLocaleTimeString()
+              : null,
           ]
             .filter(Boolean)
             .join(' · '),
-          detail: `新 ${fmtTokens(t.uncachedInputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)} · ${t.tpsMethodLabel}${t.sessionTotal ? ` · 会话(${t.sessionTotal.turnCount}轮): 输入 ${fmtTokens(t.sessionTotal.totalInputTokens)} / 输出 ${fmtTokens(t.sessionTotal.outputTokens)}` : ''}`,
+          detail: `新 ${fmtTokens(t.uncachedInputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${t.tpsMethodLabel ? ` · ${t.tpsMethodLabel}` : ''}${t.sessionTotal ? ` · 会话(${t.sessionTotal.turnCount}轮): 输入 ${fmtTokens(t.sessionTotal.totalInputTokens)} / 输出 ${fmtTokens(t.sessionTotal.outputTokens)}` : ''}`,
         }));
         await vscode.window.showQuickPick(items, {
           title: 'AI Turn Meter — 最近轮次明细',
@@ -333,6 +400,7 @@ function activate(context) {
       disposed = true;
       sseGeneration += 1;
       sseConnected = false;
+      clearSseWatchdog();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

@@ -72,6 +72,15 @@ public enum UpdateChecker {
     guard parts.count >= 4, parts[2] == "releases", parts[3] == "latest" else {
       return nil
     }
+    let validSlug: (String) -> Bool = { s in
+      !s.isEmpty && s.unicodeScalars.allSatisfy {
+        let v = $0.value
+        return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x2E || v == 0x2D || v == 0x5F
+      }
+    }
+    guard validSlug(parts[0]), validSlug(parts[1]) else {
+      return nil
+    }
     return URL(string: "https://api.github.com/repos/\(parts[0])/\(parts[1])/releases/latest")
   }
 
@@ -94,13 +103,16 @@ public enum UpdateChecker {
       .trimmingCharacters(in: .whitespacesAndNewlines)
 
     let rawHtmlUrl = (json["html_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let releasePageUrl: String? = (rawHtmlUrl?.isEmpty == false) ? rawHtmlUrl : nil
+    let releasePageUrl: String? = (rawHtmlUrl?.lowercased().hasPrefix("https://") == true) ? rawHtmlUrl : nil
 
     let rawDmgUrl = (json["dmgUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     var dmgUrl: String? = (rawDmgUrl?.isEmpty == false) ? rawDmgUrl : nil
     var dmgName: String? = dmgUrl.flatMap { URL(string: $0)?.lastPathComponent }
     var assetSizeBytes: Int64? = (json["size"] as? NSNumber).flatMap { $0.int64Value > 0 ? $0.int64Value : nil }
-    var sha256Url = json["sha256Url"] as? String
+    var sha256Url = (json["sha256Url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let s = sha256Url, !s.lowercased().hasPrefix("https://") {
+      sha256Url = nil
+    }
     let expectedSha256 = (json["sha256"] as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
@@ -151,8 +163,11 @@ public enum UpdateChecker {
       return .invalidResponse(message: "新版本 v\(remoteVer) 尚未附带 .dmg 安装包。")
     }
     let lowerScheme = finalDmgUrl.lowercased()
-    guard lowerScheme.hasPrefix("https://") || lowerScheme.hasPrefix("http://") else {
-      return .invalidResponse(message: "安装包下载链接无效。")
+    guard lowerScheme.hasPrefix("https://") else {
+      return .invalidResponse(message: "安装包下载链接无效（仅支持 HTTPS）。")
+    }
+    if let s = sha256Url, !s.lowercased().hasPrefix("https://") {
+      sha256Url = nil
     }
 
     return .updateAvailable(

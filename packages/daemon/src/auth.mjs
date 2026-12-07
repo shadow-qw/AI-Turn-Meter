@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -34,10 +34,17 @@ export function loadOrCreateDaemonToken(stateDir = null) {
 
   const token = randomBytes(24).toString('hex');
   mkdirSync(dirname(tokenPath), { recursive: true });
-  writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
+  const tmpPath = `${tokenPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
   try {
-    chmodSync(tokenPath, 0o600);
-  } catch {}
+    writeFileSync(tmpPath, `${token}\n`, { mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, tokenPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
   return token;
 }
 
@@ -82,9 +89,13 @@ export function validateLocalRequest(req) {
   const headers = req?.headers || {};
   const hostHeader = Array.isArray(headers.host) ? headers.host[0] : headers.host;
   if (typeof hostHeader === 'string' && hostHeader.trim() !== '') {
+    const trimmedHost = hostHeader.trim();
+    if (/[\s@/\\]/.test(trimmedHost)) {
+      return { ok: false, status: 403, error: 'forbidden host' };
+    }
     let hostname = '';
     try {
-      hostname = new URL(`http://${hostHeader.trim()}`).hostname.toLowerCase();
+      hostname = new URL(`http://${trimmedHost}`).hostname.toLowerCase();
     } catch {
       return { ok: false, status: 403, error: 'forbidden host' };
     }

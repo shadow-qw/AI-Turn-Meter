@@ -305,7 +305,7 @@ private struct CodexBarStyleCardView: View {
     guard appInstalled || hasCliActivity else { return "未安装" }
     if !vm.daemonOnline { return "后台未启动" }
     if !vm.masterEnabled || !vm.isToolEnabled(selection) { return "已暂停" }
-    if let port = entry?.cdpPort { return "CDP:\(port)" }
+    if vm.shouldLaunchWithInlineTPS(selection), let status = entry?.inlineStatusText { return status }
     if !appInstalled { return "CLI 监控中" }
     return "监控中"
   }
@@ -487,6 +487,13 @@ private struct CodexBarStyleCardView: View {
             .font(.system(size: 10))
             .foregroundColor(secondaryText)
             .lineLimit(1)
+          if displayEmail != nil, vm.shouldLaunchWithInlineTPS(selection), let entry = vm.apps[selection],
+             let status = entry.inlineStatusText {
+            Text(status)
+              .font(.system(size: 10))
+              .foregroundColor(secondaryText)
+              .help(entry.inlinePageDetail ?? status)
+          }
         }
       }
 
@@ -514,7 +521,7 @@ private struct CodexBarStyleCardView: View {
             isAll
               ? "正在同步客户端登录与额度信息…"
               : (isExternal
-                  ? (card.quotaHint ?? "等待外部插件返回配额数据")
+                  ? (vm.resumingProviders.contains(selection) ? "正在恢复登录态…" : (card.quotaHint ?? "等待外部插件返回配额数据"))
                   : (((vm.apps[selection]?.installed ?? false) || hasCliActivity)
                       ? (card.quotaHint ?? (
                           selection == "cursor"
@@ -540,7 +547,7 @@ private struct CodexBarStyleCardView: View {
           .foregroundColor(secondaryText)
           .lineLimit(2)
           Spacer(minLength: 4)
-          if isExternal, card.needsAuth == true,
+          if isExternal, card.needsAuth == true, !vm.resumingProviders.contains(selection),
              let auth = vm.externalProviderMeta(for: selection)?.auth, auth.isWebCookie {
             if isCardHovered {
               Button {
@@ -1352,7 +1359,9 @@ struct MenuBarPopoverView: View {
   }
 
   private var popoverFooter: some View {
-    VStack(alignment: .leading, spacing: 0) {
+    let pending = vm.runningAppsNeedingInlineCdp
+    let targets = pending.contains(effectiveSelection) ? [effectiveSelection] : pending
+    return VStack(alignment: .leading, spacing: 0) {
       if showsContextStrip {
         HStack {
           Text(vm.daemonOnline ? "全局监控已暂停" : "后台采集服务未运行")
@@ -1368,6 +1377,30 @@ struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 5)
+      } else if !vm.runtime.runningFromDmg && (!targets.isEmpty || vm.inlineReconnectFeedback != nil) {
+        VStack(alignment: .leading, spacing: 4) {
+          if !targets.isEmpty {
+            HStack(spacing: 6) {
+              Text(targets.map { vm.displayTitle(for: $0) }.joined(separator: "、") + " 消息旁胶囊待接入")
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer(minLength: 0)
+              Button("重启并接入") { vm.restartPendingAppsForInlineTPS(targets) }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(vm.busy)
+                .help("退出并重新打开列出的客户端")
+            }
+          }
+          if let feedback = vm.inlineReconnectFeedback {
+            Text(feedback)
+              .foregroundStyle(.secondary)
+              .lineLimit(4)
+              .help(feedback)
+          }
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 5)
       } else {
         Spacer().frame(height: 4)
       }
@@ -1375,8 +1408,27 @@ struct MenuBarPopoverView: View {
       Divider().padding(.horizontal, 10)
 
       VStack(spacing: 1) {
+        if !vm.inlineLaunchableApps.isEmpty && !vm.runtime.runningFromDmg {
+          Menu {
+            ForEach(vm.inlineLaunchableApps, id: \.self) { key in
+              Button(vm.displayTitle(for: key)) {
+                onClosePopover()
+                vm.openClientApp(key)
+              }
+            }
+          } label: {
+            Text("打开客户端")
+              .font(.system(size: 12))
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .menuStyle(.borderlessButton)
+          .padding(.horizontal, 8)
+          .disabled(vm.busy)
+        }
+
         if let rawUrl = activeCard.detailUrl ?? vm.externalProviderMeta(for: effectiveSelection)?.detailUrl,
-           let url = URL(string: rawUrl) {
+           let url = URL(string: rawUrl),
+           CookieUtils.isAllowedExternalUrl(url) {
           PopoverActionRow(title: "打开控制台", trailingSymbol: "arrow.up.right") {
             onClosePopover()
             NSWorkspace.shared.open(url)

@@ -1,20 +1,50 @@
+import { execFile } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { httpRequestJson, httpRequestRaw } from './net.mjs';
 import { computeQuotaWindow, formatDurationZh } from './quota.mjs';
+
+const execFileAsync = promisify(execFile);
+const MULTI_LABEL_PUBLIC_SLDS = new Set(['co', 'com', 'net', 'org', 'edu', 'gov', 'ac', 'mil']);
+
+function registrableBaseDomain(host) {
+  const clean = String(host || '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!clean) return '';
+  if (clean === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return clean;
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const sld = parts[parts.length - 2];
+  const tld = parts[parts.length - 1];
+  if (tld.length === 2 && MULTI_LABEL_PUBLIC_SLDS.has(sld) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return parts.slice(-2).join('.');
+}
+
+function isDomainAllowedForLogin(domain, loginHost) {
+  if (!VALID_DOMAIN_RE.test(domain)) return false;
+  if (domain !== 'localhost' && !domain.includes('.')) return false;
+  if (!loginHost) return true;
+  if (domain === loginHost || domain.endsWith(`.${loginHost}`) || loginHost.endsWith(`.${domain}`)) {
+    return true;
+  }
+  return registrableBaseDomain(domain) === registrableBaseDomain(loginHost);
+}
 
 const RESERVED_IDS = new Set(['all', 'antigravity', 'codex', 'claude', 'cursor', 'codebuddy']);
 const VALID_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -106,18 +136,21 @@ function normalizeAuthConfig(rawAuth) {
   if (rawType !== 'web_cookie' && rawType !== 'token') return null;
   if (rawType === 'web_cookie' && !loginUrl) return null;
 
+  let loginHost = null;
+  if (loginUrl) {
+    try {
+      loginHost = new URL(loginUrl).hostname.toLowerCase();
+    } catch {}
+  }
   let cookieDomains = normalizeStringList(rawAuth.cookieDomains, {
     max: 10,
     maxLen: 128,
     lower: true,
   })
     .map((d) => d.replace(/^\.+/, ''))
-    .filter((d) => VALID_DOMAIN_RE.test(d));
-  if (cookieDomains.length === 0 && loginUrl) {
-    try {
-      const host = new URL(loginUrl).hostname.toLowerCase();
-      if (VALID_DOMAIN_RE.test(host)) cookieDomains = [host];
-    } catch {}
+    .filter((d) => isDomainAllowedForLogin(d, loginHost));
+  if (cookieDomains.length === 0 && loginHost && isDomainAllowedForLogin(loginHost, loginHost)) {
+    cookieDomains = [loginHost];
   }
 
   const requiredCookies = normalizeStringList(rawAuth.requiredCookies, { max: 20, maxLen: 128 });
@@ -155,6 +188,7 @@ function normalizeAuthConfig(rawAuth) {
     successUrlPrefixes,
     excludePathKeywords,
     captureStorageKeys,
+    resumeWebSession: rawType === 'web_cookie' && rawAuth.resumeWebSession === true,
     label,
     hint,
   };
@@ -162,12 +196,14 @@ function normalizeAuthConfig(rawAuth) {
 
 function sanitizeStringRecord(raw, { maxEntries = 100, maxKeyLen = 128, maxValLen = 32768 } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const out = {};
+  const out = Object.create(null);
   let count = 0;
   for (const [k, v] of Object.entries(raw)) {
     if (count >= maxEntries) break;
     const key = String(k || '').trim().slice(0, maxKeyLen);
-    if (!key || typeof v !== 'string') continue;
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype' || typeof v !== 'string') {
+      continue;
+    }
     out[key] = v.slice(0, maxValLen);
     count += 1;
   }
@@ -456,7 +492,8 @@ function buildNormalizedCard(meta, raw, { nowMs, stale = false, errorMessage = n
   const periodLabel =
     typeof m.periodLabel === 'string' && m.periodLabel.trim() ? m.periodLabel.trim() : '本月';
   const periodCost = toFiniteNumber(m.periodCost ?? data.periodCost);
-  const periodLimit = toFiniteNumber(m.periodLimit ?? data.periodLimit);
+  const rawPeriodLimit = toFiniteNumber(m.periodLimit ?? data.periodLimit);
+  const periodLimit = rawPeriodLimit !== null && rawPeriodLimit > 0 ? rawPeriodLimit : null;
   const periodRemaining =
     toFiniteNumber(m.periodRemaining ?? data.periodRemaining) ??
     (periodCost !== null && periodLimit !== null ? Math.max(0, periodLimit - periodCost) : null);
@@ -727,8 +764,17 @@ export class ExternalProviderRegistry {
     this.resultCache = new Map();
     /** @type {Map<string, Promise<any>>} */
     this.inflight = new Map();
+    /** @type {Map<string, number>} */
+    this.keyGenerations = new Map();
+    /** @type {Promise<any> | null} */
+    this.loadPluginsInflight = null;
     /** @type {Record<string, any>} */
     this.credentialsMap = this.loadCredentialsFromDisk();
+  }
+
+  _bumpKeyGeneration(key) {
+    if (!key) return;
+    this.keyGenerations.set(key, (this.keyGenerations.get(key) || 0) + 1);
   }
 
   loadCredentialsFromDisk() {
@@ -790,10 +836,12 @@ export class ExternalProviderRegistry {
       throw new Error('无效的插件标识');
     }
     const existing = merge ? this.credentialsMap[key] || {} : {};
+    const hasExplicitCookie = typeof payload?.cookie === 'string' && payload.cookie.trim().length > 0;
     const combined = merge
       ? {
           ...existing,
           ...payload,
+          ...(payload?.cookies && !hasExplicitCookie ? { cookie: undefined } : {}),
           cookies:
             existing.cookies || payload?.cookies
               ? { ...(existing.cookies || {}), ...(payload?.cookies || {}) }
@@ -824,11 +872,37 @@ export class ExternalProviderRegistry {
     }
     this.credentialsMap[key] = sanitized;
     this.persistCredentials();
+    this._bumpKeyGeneration(key);
     this.resultCache.delete(key);
     return {
       hasCredentials: true,
       savedAtMs: sanitized.savedAtMs,
     };
+  }
+
+  async resumeWebSession(key, payload, savedAtMs, isEnabled) {
+    if (!isExternalProviderKey(key)) return false;
+    const previous = this.credentialsMap[key];
+    if (!previous?.cookie || previous.savedAtMs !== savedAtMs) return false;
+    const entry = (await this.loadPlugins()).find(e => e.meta.key === key);
+    if (!entry?.meta.auth?.resumeWebSession || !isEnabled()) return false;
+
+    // A background refresh can update only the cookies previously supplied by interactive login.
+    const allowed = new Set(previous.cookie.split(';').map(pair => pair.split('=', 1)[0].trim()));
+    const cookies = Object.fromEntries(Object.entries(payload?.cookies || {}).filter(([k]) => allowed.has(k)));
+    const candidate = sanitizeCredentialsInput({ cookies, userAgent: previous.userAgent, origin: previous.origin });
+    if (!candidate?.cookie) return false;
+    const result = await runWithTimeout(Promise.resolve().then(() => entry.plugin.fetch({
+      nowMs: Date.now(), forceRefresh: true, credentials: candidate,
+      saveCredentials: () => false, clearCredentials: () => false,
+      helpers: { httpRequestJson, httpRequestRaw, computeQuotaWindow, formatDurationZh },
+    })), entry.meta.timeoutMs, entry.meta.name);
+    if (result?.ok !== true || result.needsAuth || result.error) return false;
+    const priorAccount = this.resultCache.get(key)?.lastGoodCard?.accountEmail;
+    if (priorAccount && (result.account ?? result.accountEmail) !== priorAccount) return false;
+    if (this.credentialsMap[key] !== previous || this.moduleCache.get(entry.meta.filePath) !== entry || !isEnabled()) return false;
+    this.setCredentials(key, candidate);
+    return true;
   }
 
   clearCredentials(key) {
@@ -838,6 +912,7 @@ export class ExternalProviderRegistry {
       delete this.credentialsMap[key];
       this.persistCredentials();
     }
+    this._bumpKeyGeneration(key);
     this.resultCache.delete(key);
     return existed;
   }
@@ -868,9 +943,65 @@ export class ExternalProviderRegistry {
     let parsed;
     try {
       writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-      const url = `${pathToFileURL(tmpPath).href}?validate=${Date.now()}`;
-      const mod = await import(url);
-      parsed = parseLoadedPluginModule(mod, {
+      const validatorScript = `
+        import { pathToFileURL } from 'node:url';
+        const mod = await import(pathToFileURL(process.argv[1]).href);
+        const def = mod?.default && typeof mod.default === 'object' ? mod.default : mod;
+        const hasFetch =
+          typeof def?.fetch === 'function' ||
+          typeof mod?.fetch === 'function' ||
+          typeof def?.fetchQuota === 'function' ||
+          typeof mod?.default === 'function';
+        const meta = {
+          id: def?.id ?? mod?.id ?? null,
+          name: def?.name ?? mod?.name ?? null,
+          shortName: def?.shortName ?? mod?.shortName ?? null,
+          icon: def?.icon ?? mod?.icon ?? null,
+          accentColor: def?.accentColor ?? mod?.accentColor ?? null,
+          currency: def?.currency ?? mod?.currency ?? null,
+          currencySymbol: def?.currencySymbol ?? mod?.currencySymbol ?? null,
+          detailUrl: def?.detailUrl ?? mod?.detailUrl ?? null,
+          auth: def?.auth ?? mod?.auth ?? null,
+          cacheTtlMs: def?.cacheTtlMs ?? mod?.cacheTtlMs ?? null,
+          timeoutMs: def?.timeoutMs ?? mod?.timeoutMs ?? null,
+          hasFetch,
+        };
+        process.stdout.write('\\n__ATM_PLUGIN_META__:' + JSON.stringify(meta));
+      `;
+      let stdout = '';
+      try {
+        const res = await execFileAsync(
+          process.execPath,
+          ['--input-type=module', '-e', validatorScript, tmpPath],
+          {
+            timeout: 5000,
+            maxBuffer: 512 * 1024,
+            env: {
+              PATH: process.env.PATH || '',
+              NODE_ENV: process.env.NODE_ENV || '',
+            },
+          }
+        );
+        stdout = res.stdout || '';
+      } catch (childErr) {
+        const detail = childErr?.killed
+          ? '插件初始化校验超时（5s）'
+          : (childErr?.stderr || childErr?.message || '插件语法或初始化校验失败').trim().split(/\r?\n/).slice(-3).join(' ');
+        throw new Error(detail);
+      }
+      const marker = '\n__ATM_PLUGIN_META__:';
+      const idx = stdout.lastIndexOf(marker);
+      if (idx === -1) {
+        throw new Error('插件校验未返回有效元数据');
+      }
+      const metaSrc = JSON.parse(stdout.slice(idx + marker.length));
+      const syntheticMod = {
+        default: {
+          ...metaSrc,
+          fetch: metaSrc.hasFetch ? () => ({}) : undefined,
+        },
+      };
+      parsed = parseLoadedPluginModule(syntheticMod, {
         stem,
         fileName: cleanName,
         filePath: targetPath,
@@ -895,6 +1026,11 @@ export class ExternalProviderRegistry {
       throw err;
     }
 
+    const prevKey = this.moduleCache.get(targetPath)?.meta?.key || null;
+    if (prevKey && prevKey !== parsed.meta.key) {
+      this._bumpKeyGeneration(prevKey);
+      this.resultCache.delete(prevKey);
+    }
     this.moduleCache.delete(targetPath);
     this.resultCache.delete(parsed.meta.key);
     return {
@@ -937,6 +1073,7 @@ export class ExternalProviderRegistry {
     unlinkSync(fullPath);
     this.moduleCache.delete(fullPath);
     if (resolvedKey) {
+      this._bumpKeyGeneration(resolvedKey);
       this.resultCache.delete(resolvedKey);
       this.clearCredentials(resolvedKey);
     }
@@ -945,6 +1082,12 @@ export class ExternalProviderRegistry {
 
   listPluginFiles() {
     if (!this.providersDir || !existsSync(this.providersDir)) return [];
+    let resolvedProvidersDir;
+    try {
+      resolvedProvidersDir = realpathSync(this.providersDir);
+    } catch {
+      return [];
+    }
     let entries;
     try {
       entries = readdirSync(this.providersDir);
@@ -959,8 +1102,12 @@ export class ExternalProviderRegistry {
       if (name.endsWith('.example.mjs') || name.endsWith('.disabled.mjs')) continue;
       const fullPath = join(this.providersDir, name);
       try {
-        const st = statSync(fullPath);
-        if (!st.isFile()) continue;
+        const st = lstatSync(fullPath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const realFile = realpathSync(fullPath);
+        if (realFile !== resolvedProvidersDir && !realFile.startsWith(`${resolvedProvidersDir}${sep}`)) {
+          continue;
+        }
         files.push({ fileName: name, filePath: fullPath, mtimeMs: st.mtimeMs, sizeBytes: st.size });
       } catch {
         // Ignore broken symlinks or unreadable entries
@@ -970,74 +1117,86 @@ export class ExternalProviderRegistry {
   }
 
   async loadPlugins() {
-    const files = this.listPluginFiles();
-    const activePaths = new Set(files.map((f) => f.filePath));
-    for (const cachedPath of this.moduleCache.keys()) {
-      if (!activePaths.has(cachedPath)) {
-        this.moduleCache.delete(cachedPath);
-      }
+    if (this.loadPluginsInflight) {
+      return this.loadPluginsInflight;
     }
+    let p;
+    p = (async () => {
+      const files = this.listPluginFiles();
+      const activePaths = new Set(files.map((f) => f.filePath));
+      for (const cachedPath of this.moduleCache.keys()) {
+        if (!activePaths.has(cachedPath)) {
+          this.moduleCache.delete(cachedPath);
+        }
+      }
 
-    const loaded = [];
-    const seenKeys = new Set();
+      const loaded = [];
+      const seenKeys = new Set();
 
-    for (const f of files) {
-      const stem = basename(f.fileName, '.mjs');
-      const cached = this.moduleCache.get(f.filePath);
-      let entry = cached;
+      for (const f of files) {
+        const stem = basename(f.fileName, '.mjs');
+        const cached = this.moduleCache.get(f.filePath);
+        let entry = cached;
 
-      if (!entry || entry.mtimeMs !== f.mtimeMs || entry.sizeBytes !== f.sizeBytes) {
-        try {
-          const url = `${pathToFileURL(f.filePath).href}?v=${Math.round(f.mtimeMs)}-${f.sizeBytes}`;
-          const mod = await import(url);
-          const parsed = parseLoadedPluginModule(mod, {
-            stem,
-            fileName: f.fileName,
-            filePath: f.filePath,
-          });
-          entry = {
-            mtimeMs: f.mtimeMs,
-            sizeBytes: f.sizeBytes,
-            plugin: parsed.plugin,
-            meta: parsed.meta,
-            loadError: null,
-          };
-          // Invalidate previous runtime result when plugin source changed
-          this.resultCache.delete(parsed.meta.key);
-        } catch (err) {
-          const fallbackSlug = sanitizeSlug(stem, 'plugin') || `plugin-${loaded.length + 1}`;
-          entry = {
-            mtimeMs: f.mtimeMs,
-            sizeBytes: f.sizeBytes,
-            plugin: null,
-            meta: {
-              key: `ext:${fallbackSlug}`,
-              providerId: fallbackSlug,
-              name: stem,
-              shortName: stem,
-              icon: 'exclamationmark.triangle',
-              accentColor: null,
-              currency: 'USD',
-              currencySymbol: '$',
-              detailUrl: null,
-              auth: null,
+        if (!entry || entry.mtimeMs !== f.mtimeMs || entry.sizeBytes !== f.sizeBytes) {
+          try {
+            const url = `${pathToFileURL(f.filePath).href}?v=${Math.round(f.mtimeMs)}-${f.sizeBytes}`;
+            const mod = await import(url);
+            const parsed = parseLoadedPluginModule(mod, {
+              stem,
               fileName: f.fileName,
               filePath: f.filePath,
-              cacheTtlMs: DEFAULT_CACHE_TTL_MS,
-              timeoutMs: DEFAULT_TIMEOUT_MS,
-            },
-            loadError: err?.message ? String(err.message) : '插件加载失败',
-          };
+            });
+            entry = {
+              mtimeMs: f.mtimeMs,
+              sizeBytes: f.sizeBytes,
+              plugin: parsed.plugin,
+              meta: parsed.meta,
+              loadError: null,
+            };
+            // Invalidate previous runtime result when plugin source changed
+            this.resultCache.delete(parsed.meta.key);
+          } catch (err) {
+            const fallbackSlug = sanitizeSlug(stem, 'plugin') || `plugin-${loaded.length + 1}`;
+            entry = {
+              mtimeMs: f.mtimeMs,
+              sizeBytes: f.sizeBytes,
+              plugin: null,
+              meta: {
+                key: `ext:${fallbackSlug}`,
+                providerId: fallbackSlug,
+                name: stem,
+                shortName: stem,
+                icon: 'exclamationmark.triangle',
+                accentColor: null,
+                currency: 'USD',
+                currencySymbol: '$',
+                detailUrl: null,
+                auth: null,
+                fileName: f.fileName,
+                filePath: f.filePath,
+                cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+                timeoutMs: DEFAULT_TIMEOUT_MS,
+              },
+              loadError: err?.message ? String(err.message) : '插件加载失败',
+            };
+          }
+          this.moduleCache.set(f.filePath, entry);
         }
-        this.moduleCache.set(f.filePath, entry);
+
+        if (seenKeys.has(entry.meta.key)) continue;
+        seenKeys.add(entry.meta.key);
+        loaded.push(entry);
       }
 
-      if (seenKeys.has(entry.meta.key)) continue;
-      seenKeys.add(entry.meta.key);
-      loaded.push(entry);
-    }
-
-    return loaded;
+      return loaded;
+    })().finally(() => {
+      if (this.loadPluginsInflight === p) {
+        this.loadPluginsInflight = null;
+      }
+    });
+    this.loadPluginsInflight = p;
+    return p;
   }
 
   async listMetadata({ enabledTools = null } = {}) {
@@ -1092,6 +1251,8 @@ export class ExternalProviderRegistry {
       };
     }
 
+    const startGen = this.keyGenerations.get(meta.key) || 0;
+    const isSameGen = () => (this.keyGenerations.get(meta.key) || 0) === startGen;
     let p;
     p = (async () => {
       try {
@@ -1100,6 +1261,7 @@ export class ExternalProviderRegistry {
           forceRefresh,
           credentials: this.getCredentials(meta.key),
           saveCredentials: (patch) => {
+            if (!isSameGen()) return false;
             const clean = sanitizeCredentialsInput(patch);
             if (!clean) return false;
             this.setCredentials(meta.key, clean, { merge: true });
@@ -1130,7 +1292,7 @@ export class ExternalProviderRegistry {
           card.billingSummary.periodCost !== null ||
           card.billingSummary.todayCost !== null;
 
-        if (this.inflight.get(meta.key) === p) {
+        if (this.inflight.get(meta.key) === p && isSameGen()) {
           this.resultCache.set(meta.key, {
             fetchedAtMs: Date.now(),
             card,
@@ -1145,7 +1307,7 @@ export class ExternalProviderRegistry {
       } catch (err) {
         const errMsg = err?.message ? String(err.message) : '插件执行失败';
         const prev = this.resultCache.get(meta.key);
-        if (prev?.lastGoodCard && nowMs - prev.lastGoodAtMs <= STALE_GRACE_MS) {
+        if (prev?.lastGoodCard && nowMs - prev.lastGoodAtMs <= STALE_GRACE_MS && isSameGen()) {
           const staleCard = {
             ...prev.lastGoodCard,
             stale: true,
@@ -1164,7 +1326,7 @@ export class ExternalProviderRegistry {
           return { meta, ok: false, error: errMsg, card: staleCard };
         }
         const errCard = buildNormalizedCard(meta, {}, { nowMs, errorMessage: errMsg });
-        if (this.inflight.get(meta.key) === p) {
+        if (this.inflight.get(meta.key) === p && isSameGen()) {
           this.resultCache.set(meta.key, {
             fetchedAtMs: Date.now(),
             card: errCard,
@@ -1201,9 +1363,19 @@ export class ExternalProviderRegistry {
             card: prev?.card || buildNormalizedCard(entry.meta, { statusText: '已关闭' }, { nowMs }),
           };
         }
+        if (onlyKey && entry.meta.key !== onlyKey) {
+          const prev = this.resultCache.get(entry.meta.key);
+          return {
+            meta: entry.meta,
+            enabled: true,
+            ok: entry.loadError ? false : prev ? prev.ok : true,
+            error: entry.loadError || prev?.error || null,
+            card: prev?.card || buildNormalizedCard(entry.meta, {}, { nowMs }),
+          };
+        }
         const res = await this.fetchSingle(entry, {
           nowMs,
-          forceRefresh: onlyKey ? entry.meta.key === onlyKey : forceRefresh,
+          forceRefresh: onlyKey ? true : forceRefresh,
         });
         return { ...res, enabled: true };
       })

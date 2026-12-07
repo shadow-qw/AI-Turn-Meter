@@ -32,6 +32,7 @@ final class CostHistoryFlyoutController: NSObject {
   private var isFlyoutHovered: Bool = false
   private var hideWorkItem: DispatchWorkItem?
   private var showWorkItem: DispatchWorkItem?
+  private var presentSeq: UInt64 = 0
 
   func setCardHovered(_ hovered: Bool, vm: MeterViewModel, card: CodexBarCardSnapshot, selection: String) {
     isCardHovered = hovered
@@ -79,6 +80,7 @@ final class CostHistoryFlyoutController: NSObject {
   }
 
   func hideImmediately() {
+    presentSeq &+= 1
     showWorkItem?.cancel()
     showWorkItem = nil
     hideWorkItem?.cancel()
@@ -227,14 +229,17 @@ final class CostHistoryFlyoutController: NSObject {
       popWindow.addChildWindow(p, ordered: .above)
       attachedParentWindow = popWindow
     }
+    presentSeq &+= 1
+    let seq = presentSeq
     p.orderFront(nil)
     vfxView?.layoutSubtreeIfNeeded()
     scrollView?.layoutSubtreeIfNeeded()
     scrollToTop()
     DispatchQueue.main.async { [weak self] in
-      self?.vfxView?.layoutSubtreeIfNeeded()
-      self?.scrollView?.layoutSubtreeIfNeeded()
-      self?.scrollToTop()
+      guard let self = self, self.presentSeq == seq else { return }
+      self.vfxView?.layoutSubtreeIfNeeded()
+      self.scrollView?.layoutSubtreeIfNeeded()
+      self.scrollToTop()
     }
   }
 
@@ -243,7 +248,7 @@ final class CostHistoryFlyoutController: NSObject {
     let panelWidth = Self.flyoutWidth
     hosting.frame.size.width = panelWidth
     hosting.layoutSubtreeIfNeeded()
-    let screenFrame = (p.screen ?? NSScreen.main)?.visibleFrame
+    let screenFrame = (anchorPopover?.contentViewController?.view.window?.screen ?? p.screen ?? NSScreen.main)?.visibleFrame
       ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let maxH = min(620, max(240, screenFrame.height - 24))
     let contentHeight = ceil(max(hosting.fittingSize.height, 1))

@@ -1,3 +1,4 @@
+import AITurnMeterCore
 import CFNetwork
 import Foundation
 import LocalAuthentication
@@ -49,12 +50,15 @@ enum HeadlessCliHelper {
     return results
   }
 
-  private typealias FnCopyAccess = @convention(c) (SecKeychainItem, UnsafeMutablePointer<SecAccess?>) -> OSStatus
+  private typealias FnCopyAccess = @convention(c) (
+    SecKeychainItem,
+    UnsafeMutablePointer<Unmanaged<SecAccess>?>
+  ) -> OSStatus
   private typealias FnCopyMatchingACLs = @convention(c) (SecAccess, CFTypeRef) -> Unmanaged<CFArray>?
   private typealias FnCopyACLContents = @convention(c) (
     SecACL,
-    UnsafeMutablePointer<CFArray?>,
-    UnsafeMutablePointer<CFString?>,
+    UnsafeMutablePointer<Unmanaged<CFArray>?>,
+    UnsafeMutablePointer<Unmanaged<CFString>?>,
     UnsafeMutablePointer<SecKeychainPromptSelector>
   ) -> OSStatus
   private typealias FnValidateTrustedApp = @convention(c) (SecTrustedApplication, UnsafePointer<CChar>) -> OSStatus
@@ -96,19 +100,21 @@ enum HeadlessCliHelper {
       return false
     }
     let item = unsafeDowncast(rawRef as AnyObject, to: SecKeychainItem.self)
-    var access: SecAccess?
-    guard copyAccess(item, &access) == errSecSuccess,
-          let access = access,
+    var accessRef: Unmanaged<SecAccess>?
+    guard copyAccess(item, &accessRef) == errSecSuccess,
+          let access = accessRef?.takeRetainedValue(),
           let acls = copyACLs(access, kSecACLAuthorizationDecrypt)?.takeRetainedValue() as? [SecACL] else {
       return false
     }
     for acl in acls {
-      var apps: CFArray?
-      var desc: CFString?
+      var appsRef: Unmanaged<CFArray>?
+      var descRef: Unmanaged<CFString>?
       var selector = SecKeychainPromptSelector()
-      guard copyACLContents(acl, &apps, &desc, &selector) == errSecSuccess else { continue }
+      guard copyACLContents(acl, &appsRef, &descRef, &selector) == errSecSuccess else { continue }
+      _ = descRef?.takeRetainedValue()
+      let appsArray = appsRef?.takeRetainedValue()
       guard selector.rawValue == 0 else { continue }
-      guard let trustedApps = apps as? [SecTrustedApplication] else {
+      guard let trustedApps = appsArray as? [SecTrustedApplication] else {
         return true
       }
       if trustedApps.contains(where: { app in
@@ -150,6 +156,21 @@ enum HeadlessCliHelper {
     return (String(data: data, encoding: .utf8), status)
   }
 
+  private static func isAuthorizedKeychainHelperCaller() -> Bool {
+    guard let expected = DaemonAuth.readToken(),
+          let provided = ProcessInfo.processInfo.environment["AI_TURN_METER_HELPER_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          !provided.isEmpty else {
+      return false
+    }
+    let a = Array(expected.utf8)
+    let b = Array(provided.utf8)
+    guard a.count == b.count else { return false }
+    var diff: UInt8 = 0
+    for i in 0..<a.count { diff |= a[i] ^ b[i] }
+    return diff == 0
+  }
+
   static func runIfRequested() -> Bool {
     let args = CommandLine.arguments
     if args.contains("--net-fetch-json") {
@@ -157,6 +178,10 @@ enum HeadlessCliHelper {
       return true
     }
     if args.contains("--read-cursor-safe-storage") {
+      guard isAuthorizedKeychainHelperCaller() else {
+        print("{\"ok\":false,\"error\":\"unauthorized\",\"passwords\":[]}")
+        return true
+      }
       let allowPrompt = args.contains("--allow-prompt")
       let passwords = readCursorSafeStoragePasswords(allowPrompt: allowPrompt)
       if let out = try? JSONSerialization.data(withJSONObject: ["ok": !passwords.isEmpty, "passwords": passwords]),
@@ -168,6 +193,10 @@ enum HeadlessCliHelper {
       return true
     }
     if args.contains("--read-claude-credentials") {
+      guard isAuthorizedKeychainHelperCaller() else {
+        print("{\"ok\":false,\"error\":\"unauthorized\",\"passwords\":[],\"cliCredentials\":[]}")
+        return true
+      }
       let allowPrompt = args.contains("--allow-prompt")
       let creds = readClaudeCredentials(allowPrompt: allowPrompt)
       let ok = !creds.passwords.isEmpty || !creds.cliCredentials.isEmpty
@@ -250,7 +279,7 @@ enum HeadlessCliHelper {
     guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
       return false
     }
-    let keys = ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
+    let keys = ["HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
     return keys.contains { key in
       if let n = raw[key] as? NSNumber { return n.intValue == 1 }
       if let b = raw[key] as? Bool { return b }

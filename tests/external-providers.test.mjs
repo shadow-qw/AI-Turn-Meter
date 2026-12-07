@@ -417,7 +417,7 @@ test('Plugin auth: declared auth config, credential storage (0600), ctx.credenti
   mkdirSync(pd2, { recursive: true });
   writeFileSync(
     join(pd2, 'authed.mjs'),
-    `export default { id: 'authed', auth: { type: 'web_cookie', loginUrl: 'https://login.example.com/' }, fetch: async ({ credentials }) => ({ ok: !!credentials, quotaWindows: [] }) };`
+    `export default { id: 'authed', auth: { type: 'web_cookie', loginUrl: 'https://login.example.com/', resumeWebSession: true }, fetch: async ({ credentials }) => ({ ok: !!credentials && credentials.cookie !== 'a=expired', quotaWindows: [] }) };`
   );
   const meter = createMeterServer({
     port: 0,
@@ -454,12 +454,27 @@ test('Plugin auth: declared auth config, credential storage (0600), ctx.credenti
     const listRes = await (await fetch(`${base}/v1/providers`)).json();
     assert.equal(JSON.stringify(listRes).includes('a=b'), false);
 
+    const resume = (value, savedAtMs, token = 'tok') => fetch(`${base}/v1/providers/auth/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ATM-Token': token },
+      body: JSON.stringify({ key: 'ext:authed', credentials: { cookies: { a: value, other: 'ignored' } }, savedAtMs }),
+    });
+    const saved = j.provider.credentialsSavedAtMs;
+    assert.equal((await resume('fresh', saved, 'incorrect')).status, 401);
+    assert.equal((await resume('expired', saved)).status, 409);
+    assert.equal((await resume('fresh', saved)).status, 200);
+    assert.equal((await resume('obsolete', saved)).status, 409);
+    const persisted = new ExternalProviderRegistry({ providersDir: pd2 }).getCredentials('ext:authed');
+    assert.equal(persisted.cookie, 'a=fresh');
+    assert.equal(persisted.cookies.other, undefined);
+
     r = await fetch(`${base}/v1/providers/auth?key=ext:authed`, {
       method: 'DELETE',
       headers: { 'X-ATM-Token': 'tok' },
     });
     assert.equal(r.status, 200);
     assert.equal((await r.json()).cleared, true);
+    assert.equal((await resume('fresh', persisted.savedAtMs)).status, 409);
   } finally {
     await meter.stop();
     rmSync(tmp2, { recursive: true, force: true });

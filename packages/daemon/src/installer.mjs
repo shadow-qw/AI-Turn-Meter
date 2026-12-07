@@ -5,8 +5,11 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -15,8 +18,7 @@ import { fileURLToPath } from 'node:url';
 import {
   APP_SPECS,
   DEFAULT_DAEMON_PORT,
-  readActivePort,
-  readListeningTcpPorts,
+  inspectAppsStatusAsync,
   resolveAppPaths,
 } from './apps.mjs';
 
@@ -54,19 +56,30 @@ export function resolvePackageRoot() {
   return fromFile;
 }
 
+const packageMetaCache = new Map();
+
 export function getPackageMeta(root = resolvePackageRoot()) {
+  const envUrl = process.env.AI_TURN_METER_UPDATE_URL || '';
+  const pkgPath = join(root, 'package.json');
   try {
-    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    return {
+    const mtimeMs = statSync(pkgPath).mtimeMs;
+    const cached = packageMetaCache.get(root);
+    if (cached && cached.mtimeMs === mtimeMs && cached.envUrl === envUrl) {
+      return cached.meta;
+    }
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    const meta = {
       version: pkg.version || '0.0.0',
       root,
-      updateFeedUrl: process.env.AI_TURN_METER_UPDATE_URL || pkg.updateFeedUrl || null,
+      updateFeedUrl: envUrl || pkg.updateFeedUrl || null,
     };
+    packageMetaCache.set(root, { mtimeMs, envUrl, meta });
+    return meta;
   } catch {
     return {
       version: '0.0.0',
       root,
-      updateFeedUrl: process.env.AI_TURN_METER_UPDATE_URL || null,
+      updateFeedUrl: envUrl || null,
     };
   }
 }
@@ -78,7 +91,24 @@ export function resolveNodeBin() {
 }
 
 function quoteShellArg(arg) {
-  return /[\s"'\\$&|;<>()!*?~`]/.test(arg) ? `'${arg.replace(/'/g, `'\\''`)}'` : arg;
+  const s = String(arg ?? '');
+  if (s === '') return "''";
+  return /[\s"'\\$&|;<>()!*?~`[\]{}#=]/.test(s) ? `'${s.replace(/'/g, `'\\''`)}'` : s;
+}
+
+function writeAtomicTextFile(targetPath, content, mode = undefined) {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpPath, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
+    if (mode !== undefined) chmodSync(tmpPath, mode);
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 
 export function buildHookCommand({ nodeBin = resolveNodeBin(), root = resolvePackageRoot() } = {}) {
@@ -147,12 +177,11 @@ export function patchCursorHooks({
   }
 
   const version = typeof raw.version === 'number' ? raw.version : 1;
-  const config = { version, ...raw, hooks };
+  const config = { ...raw, version, hooks };
 
   log(`Update Cursor hooks: ${hooksPath}`);
   if (!dryRun) {
-    mkdirSync(dirname(hooksPath), { recursive: true });
-    writeFileSync(hooksPath, `${JSON.stringify(config, null, 2)}\n`);
+    writeAtomicTextFile(hooksPath, `${JSON.stringify(config, null, 2)}\n`);
   }
   return hooksPath;
 }
@@ -175,7 +204,7 @@ export function cleanCursorHooks({
   }
   log(`Clean Cursor hooks: ${hooksPath}`);
   if (!dryRun) {
-    writeFileSync(hooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
+    writeAtomicTextFile(hooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
   }
   return true;
 }
@@ -547,7 +576,24 @@ export function setAppAutostart(
   return { enabled: true, plistPath, appExe };
 }
 
+function validateSshHost(host) {
+  const cleanHost = String(host || '').trim();
+  if (!cleanHost || /\s/.test(cleanHost) || cleanHost.startsWith('-') || /[*?#'"`;&|$\\]/.test(cleanHost)) {
+    throw new Error(`无效的 SSH Host: "${host || ''}"`);
+  }
+  return cleanHost;
+}
+
+function validateSshPort(port) {
+  const n = Number(port);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`无效的端口号: "${port}"`);
+  }
+  return n;
+}
+
 export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT) {
+  const safePort = validateSshPort(port);
   return {
     version: 1,
     hooks: Object.fromEntries(
@@ -555,7 +601,7 @@ export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT) {
         ev,
         [
           {
-            command: `curl -fsS -m 1 -X POST -H "Content-Type: application/json" --data-binary @- http://127.0.0.1:${port}/v1/ingest/cursor-hook >/dev/null 2>&1 || true`,
+            command: `curl -fsS -m 1 -X POST -H "Content-Type: application/json" --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true`,
           },
         ],
       ])
@@ -567,10 +613,8 @@ export function applyLocalSshConfig(
   host,
   { port = DEFAULT_DAEMON_PORT, homeDir = homedir(), dryRun = false } = {}
 ) {
-  const cleanHost = String(host || '').trim();
-  if (!cleanHost || /\s/.test(cleanHost) || cleanHost.startsWith('-')) {
-    throw new Error(`无效的 SSH Host: "${host || ''}"`);
-  }
+  const cleanHost = validateSshHost(host);
+  const safePort = validateSshPort(port);
 
   const sshDir = join(homeDir, '.ssh');
   const sshConfigPath = join(sshDir, 'config');
@@ -589,7 +633,7 @@ export function applyLocalSshConfig(
         break;
       }
       const patterns = hostMatch[1].trim().split(/\s+/);
-      if (patterns.includes(cleanHost)) {
+      if (patterns.length === 1 && patterns[0] === cleanHost) {
         hostLineIdx = i;
       }
     } else if (hostLineIdx !== -1 && /^Match\s+/i.test(trimmed)) {
@@ -598,7 +642,7 @@ export function applyLocalSshConfig(
     }
   }
 
-  const forwardLine = `  RemoteForward ${port} 127.0.0.1:${port}`;
+  const forwardLine = `  RemoteForward ${safePort} 127.0.0.1:${safePort}`;
   const exitOptLine = '  ExitOnForwardFailure no';
 
   if (hostLineIdx !== -1) {
@@ -606,7 +650,7 @@ export function applyLocalSshConfig(
     const hasForward = blockLines.some((l) => {
       const t = l.trim();
       if (!t || t.startsWith('#')) return false;
-      return new RegExp(`^RemoteForward\\s+${port}\\s+`, 'i').test(t);
+      return new RegExp(`^RemoteForward\\s+${safePort}\\s+`, 'i').test(t);
     });
     if (hasForward) {
       return { changed: false, status: 'already_configured', path: sshConfigPath, host: cleanHost };
@@ -627,8 +671,7 @@ export function applyLocalSshConfig(
     if (existsSync(sshConfigPath)) {
       copyFileSync(sshConfigPath, `${sshConfigPath}.bak-ai-turn-meter`);
     }
-    writeFileSync(sshConfigPath, nextContent, { mode: 0o600 });
-    chmodSync(sshConfigPath, 0o600);
+    writeAtomicTextFile(sshConfigPath, nextContent, 0o600);
   }
 
   return {
@@ -640,6 +683,7 @@ export function applyLocalSshConfig(
 }
 
 export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT) {
+  const safePort = validateSshPort(port);
   const py = [
     'import json,os',
     'p=os.path.expanduser("~/.cursor/hooks.json")',
@@ -647,7 +691,7 @@ export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT) {
     'd=json.load(open(p)) if os.path.exists(p) else {}',
     'if not isinstance(d.get("version"),int): d["version"]=1',
     'h=d.setdefault("hooks",{})',
-    `cmd="curl -fsS -m 1 -X POST -H \\"Content-Type: application/json\\" --data-binary @- http://127.0.0.1:${port}/v1/ingest/cursor-hook >/dev/null 2>&1 || true"`,
+    `cmd="curl -fsS -m 1 -X POST -H \\"Content-Type: application/json\\" --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true"`,
     `evs=${JSON.stringify(CURSOR_EVENTS)}`,
     'for e in evs:',
     ' arr=h.get(e) if isinstance(h.get(e),list) else []',
@@ -662,16 +706,14 @@ export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT) {
 }
 
 export function buildRemoteSshOneLiner(host, { port = DEFAULT_DAEMON_PORT } = {}) {
-  const cleanHost = String(host || '<remote-host>').trim() || '<remote-host>';
+  const trimmed = String(host || '').trim();
+  const cleanHost = !trimmed || trimmed === '<remote-host>' ? '<remote-host>' : validateSshHost(trimmed);
   const remoteCmd = buildRemoteHookInstallCommand(port);
   return `ssh ${quoteShellArg(cleanHost)} '${remoteCmd}'`;
 }
 
 export function applyRemoteCursorHooks(host, { port = DEFAULT_DAEMON_PORT } = {}) {
-  const cleanHost = String(host || '').trim();
-  if (!cleanHost || /\s/.test(cleanHost) || cleanHost.startsWith('-')) {
-    throw new Error(`无效的 SSH Host: "${host || ''}"`);
-  }
+  const cleanHost = validateSshHost(host);
   const remoteCmd = buildRemoteHookInstallCommand(port);
   const out = execFileSync(
     '/usr/bin/ssh',
@@ -773,15 +815,15 @@ export async function runDoctor({
     }
   }
 
-  const listeningPorts = readListeningTcpPorts();
+  const appStatus = await inspectAppsStatusAsync({ homeDir });
   const apps = {};
   for (const [key, spec] of Object.entries(APP_SPECS)) {
-    const info = resolveAppPaths(spec, { homeDir });
-    const cdpPort = info.installed ? readActivePort(info, homeDir, listeningPorts) : null;
+    const info = appStatus[key];
+    const cliPath = info.appPath && spec.cliRelPath ? join(info.appPath, spec.cliRelPath) : null;
     let vsixVersion = null;
-    if (info.cliPath) {
+    if (cliPath && existsSync(cliPath)) {
       try {
-        const listOut = execFileSync(info.cliPath, ['--list-extensions', '--show-versions'], {
+        const listOut = execFileSync(cliPath, ['--list-extensions', '--show-versions'], {
           encoding: 'utf8',
           timeout: 3000,
           stdio: ['ignore', 'pipe', 'ignore'],
@@ -802,7 +844,7 @@ export async function runDoctor({
       name: info.name,
       appPath: info.appPath,
       installed: info.installed,
-      cdpPort,
+      cdpPort: info.cdpPort,
       vsixVersion,
       ...(key === 'cursor' || key === 'codebuddy' ? { vsixVersionMismatch: appVsixMismatch } : {}),
     };

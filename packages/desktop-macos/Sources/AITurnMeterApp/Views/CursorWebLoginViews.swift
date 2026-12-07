@@ -17,6 +17,7 @@ struct CursorAuthWebView: NSViewRepresentable {
     var lastReloadToken = 0
     var pollTimer: Timer?
     var popupWindows: [WKWebView: NSWindow] = [:]
+    var popupCloseObservers: [WKWebView: NSObjectProtocol] = [:]
 
     init(_ parent: CursorAuthWebView) {
       self.parent = parent
@@ -26,12 +27,21 @@ struct CursorAuthWebView: NSViewRepresentable {
 
     deinit {
       pollTimer?.invalidate()
+      for obs in popupCloseObservers.values {
+        NotificationCenter.default.removeObserver(obs)
+      }
+      popupCloseObservers.removeAll()
     }
 
     func closeAllPopups() {
+      for obs in popupCloseObservers.values {
+        NotificationCenter.default.removeObserver(obs)
+      }
+      popupCloseObservers.removeAll()
       for (popup, win) in popupWindows {
         popup.navigationDelegate = nil
         popup.uiDelegate = nil
+        win.contentView = nil
         win.close()
       }
       popupWindows.removeAll()
@@ -54,9 +64,10 @@ struct CursorAuthWebView: NSViewRepresentable {
       let store = wv.configuration.websiteDataStore.httpCookieStore
       let currentUrl = wv.url
       let onDashboard: Bool = {
-        guard let url = currentUrl, let host = url.host?.lowercased(), host.contains("cursor.com") else {
+        guard let url = currentUrl, let host = url.host else {
           return false
         }
+        guard CookieUtils.hostMatches(host, domain: "cursor.com") else { return false }
         let path = url.path.lowercased()
         return !path.contains("login") && !path.contains("auth") && !path.contains("sign-in")
       }()
@@ -66,12 +77,13 @@ struct CursorAuthWebView: NSViewRepresentable {
       store.getAllCookies { [weak self] cookies in
         guard let self = self, !self.didCapture else { return }
         let cursorCookies = cookies.filter {
-          let dom = $0.domain.lowercased()
           let notExpired = $0.expiresDate.map { $0 > now } ?? true
-          return (dom.contains("cursor.com") || dom.contains("cursor.sh")) && notExpired && !$0.value.isEmpty
+          return (CookieUtils.hostMatches($0.domain, domain: "cursor.com") ||
+            CookieUtils.hostMatches($0.domain, domain: "cursor.sh")) &&
+            notExpired && !$0.value.isEmpty
         }
         var deduped: [String: HTTPCookie] = [:]
-        for c in cursorCookies.sorted(by: { $0.domain.count < $1.domain.count || $0.path.count < $1.path.count }) {
+        for c in CookieUtils.sortCookiesBySpecificity(cursorCookies) {
           deduped[c.name] = c
         }
         let uniqueCookies = Array(deduped.values).sorted { $0.name < $1.name }
@@ -150,6 +162,22 @@ struct CursorAuthWebView: NSViewRepresentable {
         win.center()
         win.contentView = popup
         win.makeKeyAndOrderFront(nil)
+        let observer = NotificationCenter.default.addObserver(
+          forName: NSWindow.willCloseNotification,
+          object: win,
+          queue: .main
+        ) { [weak self, weak popup, weak win] _ in
+          if let popup = popup {
+            if let obs = self?.popupCloseObservers.removeValue(forKey: popup) {
+              NotificationCenter.default.removeObserver(obs)
+            }
+            self?.popupWindows.removeValue(forKey: popup)
+            popup.navigationDelegate = nil
+            popup.uiDelegate = nil
+          }
+          win?.contentView = nil
+        }
+        popupCloseObservers[popup] = observer
         popupWindows[popup] = win
         return popup
       }
@@ -157,9 +185,13 @@ struct CursorAuthWebView: NSViewRepresentable {
     }
 
     func webViewDidClose(_ webView: WKWebView) {
+      if let obs = popupCloseObservers.removeValue(forKey: webView) {
+        NotificationCenter.default.removeObserver(obs)
+      }
       if let win = popupWindows.removeValue(forKey: webView) {
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        win.contentView = nil
         win.close()
       }
     }
@@ -177,15 +209,15 @@ struct CursorAuthWebView: NSViewRepresentable {
     wv.navigationDelegate = context.coordinator
     wv.uiDelegate = context.coordinator
     context.coordinator.webView = wv
-    context.coordinator.startPolling()
 
     let target = URL(string: "https://cursor.com/dashboard?tab=usage")!
     if clearExistingCookies {
       let cookieStore = cfg.websiteDataStore.httpCookieStore
-      cookieStore.getAllCookies { cookies in
+      let coordinator = context.coordinator
+      cookieStore.getAllCookies { [weak wv, weak coordinator] cookies in
         let toDelete = cookies.filter {
-          let dom = $0.domain.lowercased()
-          return (dom.contains("cursor.com") || dom.contains("cursor.sh")) &&
+          (CookieUtils.hostMatches($0.domain, domain: "cursor.com") ||
+            CookieUtils.hostMatches($0.domain, domain: "cursor.sh")) &&
             MeterViewModel.cursorSessionCookieNames.contains($0.name)
         }
         let group = DispatchGroup()
@@ -193,11 +225,14 @@ struct CursorAuthWebView: NSViewRepresentable {
           group.enter()
           cookieStore.delete(c) { group.leave() }
         }
-        group.notify(queue: .main) {
+        group.notify(queue: .main) { [weak wv, weak coordinator] in
+          guard let wv = wv, let coordinator = coordinator, !coordinator.didCapture else { return }
+          coordinator.startPolling()
           wv.load(URLRequest(url: target))
         }
       }
     } else {
+      context.coordinator.startPolling()
       wv.load(URLRequest(url: target))
     }
     return wv
@@ -220,6 +255,7 @@ struct CursorAuthWebView: NSViewRepresentable {
   }
 
   static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+    coordinator.didCapture = true
     coordinator.stopPolling()
     coordinator.closeAllPopups()
     nsView.navigationDelegate = nil

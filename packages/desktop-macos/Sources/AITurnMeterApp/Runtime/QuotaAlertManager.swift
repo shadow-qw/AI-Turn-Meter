@@ -41,8 +41,16 @@ final class QuotaAlertManager {
     }
   }
 
+  @MainActor
+  private final class DeliveryBatchResult {
+    var remaining: Int
+    var firstError: String?
+    init(remaining: Int) { self.remaining = remaining }
+  }
+
   private var evaluator: QuotaAlertEvaluator
   private var didRequestAuthPrompt = false
+  private var deliveryBatchSeq: UInt64 = 0
   private let notificationDelegate = ForegroundNotificationDelegate()
 
   init(
@@ -132,6 +140,9 @@ final class QuotaAlertManager {
     )
     guard !events.isEmpty, supportsUserNotifications else { return }
     requestPermissionIfNeeded()
+    deliveryBatchSeq &+= 1
+    let seq = deliveryBatchSeq
+    let batchResult = DeliveryBatchResult(remaining: events.count)
     let center = UNUserNotificationCenter.current()
     for event in events {
       let content = UNMutableNotificationContent()
@@ -142,10 +153,13 @@ final class QuotaAlertManager {
       let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
       center.add(request) { [weak self] error in
         Task { @MainActor [weak self] in
-          if let error = error {
-            self?.lastDeliveryError = error.localizedDescription
-          } else {
-            self?.lastDeliveryError = nil
+          guard let self = self, self.deliveryBatchSeq == seq else { return }
+          if let error = error, batchResult.firstError == nil {
+            batchResult.firstError = error.localizedDescription
+          }
+          batchResult.remaining -= 1
+          if batchResult.remaining == 0 {
+            self.lastDeliveryError = batchResult.firstError
           }
         }
       }

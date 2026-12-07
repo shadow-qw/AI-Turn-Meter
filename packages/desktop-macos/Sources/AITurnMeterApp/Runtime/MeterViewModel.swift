@@ -84,7 +84,7 @@ final class MeterViewModel: ObservableObject {
     static let alertsEnabled = "atm.alertsEnabled.v1"
   }
 
-  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.39"
+  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.40"
   @Published var daemonVersion: String? = nil
   @Published var updateFeedUrl: String? = nil
   @Published var daemonOnline: Bool = false
@@ -169,17 +169,21 @@ final class MeterViewModel: ObservableObject {
     if presented {
       presentSheet(sheet)
     } else if activeSheet == sheet {
+      sheetPresentSeq &+= 1
       activeSheet = nil
     }
   }
 
   func presentSheet(_ target: ActiveMainSheet) {
+    sheetPresentSeq &+= 1
+    let seq = sheetPresentSeq
     if activeSheet == nil {
       activeSheet = target
     } else if activeSheet != target {
       activeSheet = nil
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-        self?.activeSheet = target
+        guard let self = self, self.sheetPresentSeq == seq else { return }
+        self.activeSheet = target
       }
     }
   }
@@ -266,7 +270,7 @@ final class MeterViewModel: ObservableObject {
   @Published var receiptData: ReceiptDataResponse? = nil
   @Published var receiptLoading: Bool = false
   @Published var receiptError: String? = nil
-  @Published var receiptDate: String = MeterFormat.makeIsoDayFormatter().string(from: Date()) {
+  @Published var receiptDate: String = MeterFormat.isoDayString(from: Date()) {
     didSet {
       guard !isUpdatingReceiptDateAutomatically else { return }
       isReceiptDateAutoToday = (receiptDate == Self.currentIsoDayString())
@@ -292,16 +296,20 @@ final class MeterViewModel: ObservableObject {
   @Published var recentTurnsFilterTool: String = "all"
   @Published var recentTurnsSearch: String = ""
   @Published var recentTurnsLoading: Bool = false
-  @Published var recentTurnsByTool: [String: [TurnSummary]] = [:]
+  var recentTurnsByTool: [String: [TurnSummary]] = [:]
 
   @Published var apps: [String: StatusAppEntry] = [:]
   @Published var vsixVersions: [String: String] = [:]
   @Published var externalProviders: [ExternalProviderMeta] = []
+  @Published private(set) var resumingProviders: Set<String> = []
+  private var sessionResumes: [String: ProviderSessionResume] = [:]
+  private var nextResumeAttempt: [String: Date] = [:]
   @Published var providerOrder: [String] = UserDefaults.standard.stringArray(forKey: PrefKey.providerOrder) ?? ProviderOrder.defaultBuiltIn
   @Published var providersDir: String = (NSHomeDirectory() as NSString).appendingPathComponent(".local/share/ai-turn-meter/providers")
   @Published var pluginImportBusy: Bool = false
 
   @Published var busy: Bool = false
+  @Published var inlineReconnectFeedback: String? = nil
   @Published var statusBanner: String? = nil
   @Published var bannerIsError: Bool = false
   @Published var showUninstallAlert: Bool = false
@@ -340,9 +348,16 @@ final class MeterViewModel: ObservableObject {
   private var lastUsageRefreshAt: Date = .distantPast
   private var isReceiptDateAutoToday: Bool = true
   private var isUpdatingReceiptDateAutomatically: Bool = false
+  private var sseStateSeq: UInt64 = 0
+  private var isRefreshingSystemProxy: Bool = false
+  private static let sseDecodeQueue = DispatchQueue(label: "ai.turn.meter.sse.decode", qos: .userInitiated)
+  private static let proxyCheckQueue = DispatchQueue(label: "ai.turn.meter.proxy.check", qos: .utility)
+  private static let posixLocale = Locale(identifier: "en_US_POSIX")
   private var appsStatusSeq: UInt64 = 0
   private var stateLightSeq: UInt64 = 0
   private var usageFetchSeq: UInt64 = 0
+  private var sheetPresentSeq: UInt64 = 0
+  private var configPostSeq: UInt64 = 0
   private var usageInFlightIsForce: Bool = false
   private var usageLastStartedAt: Date = .distantPast
   private var usageLastFilter: String = "all"
@@ -497,6 +512,11 @@ export default {
     if let mjsType = UTType(filenameExtension: "mjs") {
       panel.allowedContentTypes = [mjsType]
     }
+    guard !pluginImportBusy else {
+      bannerIsError = true
+      statusBanner = "正在导入其他插件，请稍候"
+      return
+    }
     guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
     if let overrideName = targetFileName, let first = panel.urls.first {
       importPluginFileURL(first, overrideFileName: overrideName, navigateToImported: false)
@@ -526,7 +546,10 @@ export default {
     var successCount = 0
     var lastError: String? = nil
 
+    weak let weakSelf = self
+
     func next() {
+      guard let self = weakSelf else { return }
       guard !remaining.isEmpty else {
         self.pluginImportBusy = false
         if let err = lastError, successCount == 0 {
@@ -665,6 +688,8 @@ export default {
           let importedName = parsed?.imported?.name ?? fileName
           self.bannerIsError = false
           self.statusBanner = "已导入外部插件：\(importedName)"
+          self.appsStatusSeq &+= 1
+          self.usageFetchSeq &+= 1
           self.fetchAppsStatusHttp(forceRefresh: true)
           self.fetchUsageSummary(silent: false, forceRefresh: true)
           if navigateToImported, let key = parsed?.imported?.key {
@@ -682,6 +707,7 @@ export default {
   }
 
   func removeExternalPlugin(_ meta: ExternalProviderMeta) {
+    cancelSessionResume(meta.key)
     var query: [(String, String?)] = [("key", meta.key)]
     if let fileName = meta.fileName, !fileName.isEmpty {
       query.append(("fileName", fileName))
@@ -731,10 +757,63 @@ export default {
         }
         self.bannerIsError = false
         self.statusBanner = "已移除外部插件：\(meta.name)"
+        self.appsStatusSeq &+= 1
+        self.usageFetchSeq &+= 1
         self.fetchAppsStatusHttp(forceRefresh: true)
         self.fetchUsageSummary(silent: true, forceRefresh: true)
       }
     }.resume()
+  }
+
+  private func cancelSessionResume(_ key: String) {
+    sessionResumes.removeValue(forKey: key)?.cancel()
+    resumingProviders.remove(key)
+  }
+
+  private func resumeExpiredSessions(_ summary: UsageSummaryResponse) {
+    guard masterEnabled else { return }
+    for provider in summary.externalProviders ?? [] {
+      let key = provider.key
+      guard summary.cards?[key]?.needsAuth == true else {
+        if summary.cards?[key]?.needsAuth == false && provider.ok == true {
+          nextResumeAttempt[key] = nil
+        }
+        continue
+      }
+      guard isToolEnabled(key), provider.enabled != false, provider.hasCredentials == true,
+            let saved = provider.credentialsSavedAtMs,
+            let auth = provider.auth, auth.resumeWebSession == true, auth.isWebCookie,
+            let raw = auth.loginUrl, let dashboard = URL(string: raw), CookieUtils.isAllowedExternalUrl(dashboard),
+            pluginLoginKey != key, sessionResumes[key] == nil,
+            Date() >= nextResumeAttempt[key, default: .distantPast],
+            let url = daemonUrl("/v1/providers/auth/resume") else { continue }
+
+      nextResumeAttempt[key] = Date().addingTimeInterval(30 * 60)
+      let resume = ProviderSessionResume(key: key, dashboard: dashboard)
+      sessionResumes[key] = resume
+      resumingProviders.insert(key)
+      resume.start { [weak self, weak resume] cookies in
+        guard let self, let resume, self.sessionResumes[key] === resume else { return }
+        guard let cookies, let body = try? JSONSerialization.data(withJSONObject: [
+          "key": key, "savedAtMs": saved, "credentials": ["cookies": cookies],
+        ]) else {
+          self.cancelSessionResume(key)
+          return
+        }
+        var request = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 20)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        DaemonAuth.localSession.dataTask(with: request) { [weak self, weak resume] _, response, _ in
+          DispatchQueue.main.async {
+            guard let self, let resume, self.sessionResumes[key] === resume else { return }
+            self.cancelSessionResume(key)
+            if (response as? HTTPURLResponse)?.statusCode == 200 {
+              self.fetchUsageSummary(silent: true, forceRefresh: true)
+            }
+          }
+        }.resume()
+      }
+    }
   }
 
   func startPluginLogin(_ key: String) {
@@ -743,6 +822,7 @@ export default {
       statusBanner = "该插件未声明网页登录方式"
       return
     }
+    cancelSessionResume(key)
     pluginLoginKey = key
   }
 
@@ -774,6 +854,8 @@ export default {
             self.bannerIsError = false
             self.statusBanner = "登录授权成功"
           }
+          self.appsStatusSeq &+= 1
+          self.usageFetchSeq &+= 1
           self.fetchAppsStatusHttp(forceRefresh: true)
           self.fetchUsageSummary(silent: false, forceRefresh: true)
         } else {
@@ -785,6 +867,7 @@ export default {
   }
 
   func clearPluginCredentials(_ key: String) {
+    cancelSessionResume(key)
     guard let url = daemonUrl("/v1/providers/auth", query: [("key", key)]) else { return }
     let req = DaemonAuth.authorizedRequest(url: url, method: "DELETE", timeout: 25)
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
@@ -807,24 +890,17 @@ export default {
           self.statusBanner = parsed?.error ?? "清除登录凭证失败（HTTP \(http?.statusCode ?? 0)）"
           return
         }
-        if let auth = self.externalProviderMeta(for: key)?.auth, auth.isWebCookie {
-          let domains = (auth.cookieDomains ?? []).map { $0.lowercased() }
-          let store = WKWebsiteDataStore.default().httpCookieStore
-          store.getAllCookies { cookies in
-            for c in cookies {
-              let cd = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-              if domains.contains(where: { cd == $0 || cd.hasSuffix("." + $0) }) {
-                store.delete(c, completionHandler: nil)
-              }
-            }
+        let store = ExternalProviderAuthWebView.isolatedDataStore(for: key)
+        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
+          if let list = parsed?.providers {
+            self.applyExternalProviders(list)
           }
+          self.bannerIsError = false
+          self.statusBanner = "已清除登录凭证"
+          self.appsStatusSeq &+= 1
+          self.usageFetchSeq &+= 1
+          self.fetchUsageSummary(silent: true, forceRefresh: true)
         }
-        if let list = parsed?.providers {
-          self.applyExternalProviders(list)
-        }
-        self.bannerIsError = false
-        self.statusBanner = "已清除登录凭证"
-        self.fetchUsageSummary(silent: true, forceRefresh: true)
       }
     }.resume()
   }
@@ -863,6 +939,8 @@ export default {
           self.bannerIsError = false
           self.statusBanner = "已重新扫描插件（共 \(self.externalProviders.count) 个）"
         }
+        self.appsStatusSeq &+= 1
+        self.usageFetchSeq &+= 1
         self.fetchAppsStatusHttp(forceRefresh: true)
         self.fetchUsageSummary(silent: false, forceRefresh: true)
       }
@@ -898,17 +976,33 @@ export default {
     daemonOnline && masterEnabled
   }
 
-  var appsNeedingInlineCdp: [String] {
-    ["antigravity", "codex", "cursor", "codebuddy"].filter { key in
-      guard isToolEnabled(key), let entry = apps[key] else { return false }
-      return entry.installed && entry.cdpPort == nil
+  var inlineLaunchableApps: [String] {
+    orderedKeys.filter { key in
+      shouldLaunchWithInlineTPS(key) && apps[key]?.appPath != nil
     }
   }
 
+  var runningAppsNeedingInlineCdp: [String] {
+    inlineLaunchableApps.filter { apps[$0]?.needsInlineRestart == true }
+  }
+
+  func shouldLaunchWithInlineTPS(_ key: String) -> Bool {
+    ["antigravity", "codex", "cursor", "codebuddy"].contains(key) &&
+      isActiveOverall && isToolEnabled(key) && inlineMasterEnabled && isInlineToolEnabled(key)
+  }
+
   func refreshSystemProxyStatus() {
-    let active = HeadlessCliHelper.hasActiveSystemProxy()
-    if systemProxyActive != active {
-      systemProxyActive = active
+    guard !isRefreshingSystemProxy else { return }
+    isRefreshingSystemProxy = true
+    Self.proxyCheckQueue.async { [weak self] in
+      let active = HeadlessCliHelper.hasActiveSystemProxy()
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.isRefreshingSystemProxy = false
+        if self.systemProxyActive != active {
+          self.systemProxyActive = active
+        }
+      }
     }
   }
 
@@ -1282,11 +1376,18 @@ export default {
     sseClient.onEvent = { [weak self] ev in
       guard let self = self else { return }
       if ev.event == "state",
-         let data = ev.data.data(using: .utf8),
-         let parsed = try? JSONDecoder().decode(DaemonStateResponse.self, from: data) {
-        self.daemonOnline = true
-        self.applyDaemonState(parsed)
-        self.onStateUpdated?()
+         let data = ev.data.data(using: .utf8) {
+        self.sseStateSeq &+= 1
+        let seq = self.sseStateSeq
+        Self.sseDecodeQueue.async { [weak self] in
+          let parsed = try? JSONDecoder().decode(DaemonStateResponse.self, from: data)
+          DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.sseStateSeq == seq, let parsed = parsed else { return }
+            self.daemonOnline = true
+            self.applyDaemonState(parsed)
+            self.onStateUpdated?()
+          }
+        }
       } else if ev.event == "turn" {
         self.daemonOnline = true
         self.scheduleSseTurnRefresh()
@@ -1301,7 +1402,7 @@ export default {
       if className.contains("Popover") {
         return true
       }
-      if className.contains("StatusBar") || win.level == .statusBar {
+      if win is NSPanel || className.contains("StatusBar") || win.level == .statusBar {
         return false
       }
       if className.contains("ToolTip") {
@@ -1428,9 +1529,6 @@ export default {
     if key == "cursor" || key == "codebuddy" {
       return entry.cdpPort != nil ? "已开启状态栏与消息旁胶囊，等待首轮对话" : "已在右下角状态栏就绪，等待首轮对话"
     }
-    if key == "codex" && entry.cdpPort == nil {
-      return (entry.running ?? false) ? "正在运行（需点右侧按钮重启一次以显示胶囊）" : "未启动（点右侧按钮即可带统计启动）"
-    }
     if key == "claude" {
       if !claudeQuotaEnabled {
         return (entry.running ?? false) ? "正在运行（纯本地离线 · 仅统计本地日志）" : "已安装（纯本地离线 · 仅统计本地日志）"
@@ -1438,11 +1536,6 @@ export default {
       return (entry.running ?? false) ? "正在运行（官方客户端禁用 CDP，直接同步额度与本地日志）" : "已安装（无需开启调试口）"
     }
     return "等待新对话记录"
-  }
-
-  func inlineBtnLabel(for key: String) -> String {
-    let isRunning = apps[key]?.running ?? false
-    return isRunning ? "重启并显示在消息旁" : "启动并显示在消息旁"
   }
 
   func fetchAppsStatusHttp(forceRefresh: Bool = false) {
@@ -1454,18 +1547,20 @@ export default {
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 4)
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      let http = resp as? HTTPURLResponse
+      let parsed: StatusResponse? = (err == nil && http?.statusCode == 200 && data != nil)
+        ? (try? JSONDecoder().decode(StatusResponse.self, from: data!))
+        : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.appsStatusSeq == seq else { return }
         if err != nil {
-          self.daemonOnline = false
+          if !self.sseConnected {
+            self.daemonOnline = false
+          }
           self.onStateUpdated?()
           return
         }
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let data = data,
-              let parsed = try? JSONDecoder().decode(StatusResponse.self, from: data) else {
-          return
-        }
+        guard let parsed = parsed else { return }
         self.applyStatus(parsed)
       }
     }.resume()
@@ -1479,18 +1574,20 @@ export default {
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 2)
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      let http = resp as? HTTPURLResponse
+      let parsed: DaemonStateResponse? = (err == nil && http?.statusCode == 200 && data != nil)
+        ? (try? JSONDecoder().decode(DaemonStateResponse.self, from: data!))
+        : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.stateLightSeq == seq else { return }
         if err != nil {
-          self.daemonOnline = false
+          if !self.sseConnected {
+            self.daemonOnline = false
+          }
           self.onStateUpdated?()
           return
         }
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let data = data,
-              let parsed = try? JSONDecoder().decode(DaemonStateResponse.self, from: data) else {
-          return
-        }
+        guard let parsed = parsed else { return }
         self.daemonOnline = true
         self.applyDaemonState(parsed)
         self.onStateUpdated?()
@@ -1513,33 +1610,42 @@ export default {
   }
 
   private func applyDaemonConfig(_ cfg: MeterConfigPayload) {
-    self.masterEnabled = cfg.enabled
-    for (k, v) in cfg.tools { self.toolToggles[k] = v }
+    if self.masterEnabled != cfg.enabled { self.masterEnabled = cfg.enabled }
+    for (k, v) in cfg.tools {
+      if self.toolToggles[k] != v { self.toolToggles[k] = v }
+    }
     if self.popoverSelection != "all" && !self.isToolEnabled(self.popoverSelection) {
       self.popoverSelection = "all"
     }
-    if let ie = cfg.inlineEnabled { self.inlineMasterEnabled = ie }
+    if let ie = cfg.inlineEnabled, self.inlineMasterEnabled != ie { self.inlineMasterEnabled = ie }
     if let it = cfg.inlineTools {
-      for (k, v) in it { self.inlineToolToggles[k] = v }
+      for (k, v) in it {
+        if self.inlineToolToggles[k] != v { self.inlineToolToggles[k] = v }
+      }
     }
     if let hasCookie = cfg.hasCursorCookie {
-      self.hasCursorCookie = hasCookie
+      if self.hasCursorCookie != hasCookie { self.hasCursorCookie = hasCookie }
       if !hasCookie && !didTryRestoreWebCookie && !busy && !runtime.runningFromDmg {
         didTryRestoreWebCookie = true
         restoreCursorWebCookieIfPresent()
       }
     }
-    self.claudeQuotaEnabled = cfg.claudeQuotaEnabled ?? false
+    let nextClaudeQuota = cfg.claudeQuotaEnabled ?? false
+    if self.claudeQuotaEnabled != nextClaudeQuota { self.claudeQuotaEnabled = nextClaudeQuota }
     if let hasClaude = cfg.hasClaudeCookie {
-      self.hasClaudeCookie = hasClaude
+      if self.hasClaudeCookie != hasClaude { self.hasClaudeCookie = hasClaude }
       if self.claudeQuotaEnabled && !hasClaude && !didTryRestoreClaudeWebCookie && !busy && !runtime.runningFromDmg {
         didTryRestoreClaudeWebCookie = true
         restoreClaudeWebCookieIfPresent()
       }
     }
-    self.claudeProxyUrl = cfg.claudeProxyUrl ?? ""
-    self.effectiveClaudeProxyUrl = cfg.effectiveClaudeProxyUrl
-    self.claudeProxySource = cfg.claudeProxySource ?? "none"
+    let nextProxyUrl = cfg.claudeProxyUrl ?? ""
+    if self.claudeProxyUrl != nextProxyUrl { self.claudeProxyUrl = nextProxyUrl }
+    if self.effectiveClaudeProxyUrl != cfg.effectiveClaudeProxyUrl {
+      self.effectiveClaudeProxyUrl = cfg.effectiveClaudeProxyUrl
+    }
+    let nextProxySource = cfg.claudeProxySource ?? "none"
+    if self.claudeProxySource != nextProxySource { self.claudeProxySource = nextProxySource }
     self.refreshSystemProxyStatus()
   }
 
@@ -1561,15 +1667,8 @@ export default {
     if let byTool = parsed.byTool {
       var nextApps = self.apps
       for (k, maybeTurn) in byTool {
-        if let existing = nextApps[k] {
-          nextApps[k] = StatusAppEntry(
-            name: existing.name,
-            appPath: existing.appPath,
-            installed: existing.installed,
-            running: existing.running,
-            cdpPort: existing.cdpPort,
-            latestTurn: maybeTurn
-          )
+        if nextApps[k] != nil {
+          nextApps[k]?.latestTurn = maybeTurn
         } else {
           nextApps[k] = StatusAppEntry(
             name: self.displayTitle(for: k),
@@ -1616,13 +1715,15 @@ export default {
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 20)
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      let http = resp as? HTTPURLResponse
+      let parsed: UsageSummaryResponse? = (http?.statusCode == 200 && data != nil)
+        ? (try? JSONDecoder().decode(UsageSummaryResponse.self, from: data!))
+        : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.usageFetchSeq == seq else { return }
         self.usageLoading = false
         self.usageInFlightIsForce = false
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let data = data,
-              let parsed = try? JSONDecoder().decode(UsageSummaryResponse.self, from: data) else {
+        guard let parsed = parsed else {
           return
         }
         guard UsageFetchGate.shouldAcceptResponse(
@@ -1634,6 +1735,7 @@ export default {
           self.fetchUsageSummary()
           return
         }
+        self.resumeExpiredSessions(parsed)
         self.usageData = parsed
         if let dir = parsed.providersDir, !dir.isEmpty {
           self.providersDir = dir
@@ -1662,12 +1764,14 @@ export default {
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 4)
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      let http = resp as? HTTPURLResponse
+      let parsed: TurnsListResponse? = (http?.statusCode == 200 && data != nil)
+        ? (try? JSONDecoder().decode(TurnsListResponse.self, from: data!))
+        : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.turnsFetchSeq == seq else { return }
         self.recentTurnsLoading = false
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let data = data,
-              let parsed = try? JSONDecoder().decode(TurnsListResponse.self, from: data) else {
+        guard let parsed = parsed else {
           return
         }
         self.recentTurns = parsed.turns
@@ -1805,6 +1909,7 @@ export default {
   func setToolEnabled(_ key: String, enabled: Bool) {
     guard !busy, !runtime.runningFromDmg else { return }
     toolToggles[key] = enabled
+    if !enabled { cancelSessionResume(key) }
     if !enabled && popoverSelection == key {
       popoverSelection = "all"
     }
@@ -1831,7 +1936,7 @@ export default {
     postConfig(
       ["inlineEnabled": enabled],
       quietBanner: false,
-      bannerText: enabled ? "已开启软件内置 TPS 显示" : "已关闭软件内置 TPS 显示"
+      bannerText: enabled ? "已开启客户端 TPS 显示" : "已关闭客户端 TPS 显示"
     )
   }
 
@@ -1843,14 +1948,10 @@ export default {
       inlineMasterEnabled = true
       body["inlineEnabled"] = true
     }
-    let needsRestart = enabled && (apps[key]?.cdpPort == nil)
-    let banner = needsRestart
-      ? "\(displayTitle(for: key)) 内置显示开关已开启，请点击「重启并开启」以激活调试口"
-      : "\(displayTitle(for: key)) 内置 TPS 已\(enabled ? "开启" : "关闭")"
     postConfig(
       body,
       quietBanner: false,
-      bannerText: banner
+      bannerText: "\(displayTitle(for: key)) TPS 显示已\(enabled ? "开启" : "关闭")"
     )
   }
 
@@ -1891,15 +1992,43 @@ export default {
     }
   }
 
-  func openAppWithInlineCdp(_ key: String) {
-    guard !busy, !runtime.runningFromDmg else { return }
-    let title = displayTitle(for: key)
-    runAction(args: ["open", key], successText: "已为 \(title) 开启消息旁显示")
+  func openClientApp(_ key: String) {
+    guard !busy, let path = apps[key]?.appPath else { return }
+    if shouldLaunchWithInlineTPS(key) && !runtime.runningFromDmg {
+      runAction(args: ["open", key, "--no-restart"], successText: "已打开 \(displayTitle(for: key))")
+    } else {
+      NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
   }
 
-  func openAllAppsWithInlineCdp() {
-    guard !busy, !runtime.runningFromDmg else { return }
-    runAction(args: ["open", "all"], successText: "已开启全部消息旁显示")
+  func revealDockLauncher(_ key: String) {
+    guard !busy, !runtime.runningFromDmg, ["antigravity", "cursor"].contains(key) else { return }
+    busy = true
+    bannerIsError = false
+    statusBanner = "正在准备程序坞启动器…"
+    let rt = runtime
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let result = rt.runCli(["dock-launcher", key, "--json"], timeoutSec: 30)
+      let path = (try? JSONDecoder().decode([String: String].self, from: Data(result.stdout.utf8)))?["path"]
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.busy = false
+        if result.exitCode == 0, let path {
+          self.statusBanner = "将 Finder 中选中的启动器拖入程序坞即可"
+          NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        } else {
+          self.bannerIsError = true
+          let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+          self.statusBanner = detail.isEmpty ? "创建程序坞启动器失败" : detail
+        }
+      }
+    }
+  }
+
+  func restartPendingAppsForInlineTPS(_ selection: [String]) {
+    let keys = runningAppsNeedingInlineCdp.filter(selection.contains)
+    guard !busy, !runtime.runningFromDmg, !keys.isEmpty else { return }
+    runAction(args: ["open", "--pending"] + keys, successText: "已检查所选客户端")
   }
 
   func saveCursorCookie(_ raw: String?) {
@@ -1911,8 +2040,8 @@ export default {
       let cookieStore = WKWebsiteDataStore.default().httpCookieStore
       cookieStore.getAllCookies { cookies in
         for c in cookies {
-          let dom = c.domain.lowercased()
-          if (dom.contains("cursor.com") || dom.contains("cursor.sh")) &&
+          let dom = c.domain
+          if (CookieUtils.hostMatches(dom, domain: "cursor.com") || CookieUtils.hostMatches(dom, domain: "cursor.sh")) &&
               Self.cursorSessionCookieNames.contains(c.name) {
             cookieStore.delete(c, completionHandler: nil)
           }
@@ -1982,13 +2111,13 @@ export default {
     let now = Date()
     WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
       let validCookies = cookies.filter { c in
-        let dom = c.domain.lowercased()
-        let isCursorDom = dom.contains("cursor.com") || dom.contains("cursor.sh")
+        let isCursorDom = CookieUtils.hostMatches(c.domain, domain: "cursor.com") ||
+          CookieUtils.hostMatches(c.domain, domain: "cursor.sh")
         let notExpired = c.expiresDate.map { $0 > now } ?? true
         return isCursorDom && notExpired && !c.value.isEmpty
       }
       var deduped: [String: HTTPCookie] = [:]
-      for c in validCookies.sorted(by: { $0.domain.count < $1.domain.count || $0.path.count < $1.path.count }) {
+      for c in CookieUtils.sortCookiesBySpecificity(validCookies) {
         deduped[c.name] = c
       }
       let finalCookies = Array(deduped.values).sorted { $0.name < $1.name }
@@ -2053,8 +2182,7 @@ export default {
         let cookieStore = store.httpCookieStore
         cookieStore.getAllCookies { cookies in
           for c in cookies {
-            let dom = c.domain.lowercased()
-            if dom.contains("claude.ai") && Self.claudeSessionCookieNames.contains(c.name) {
+            if CookieUtils.hostMatches(c.domain, domain: "claude.ai") && Self.claudeSessionCookieNames.contains(c.name) {
               cookieStore.delete(c, completionHandler: nil)
             }
           }
@@ -2126,12 +2254,11 @@ export default {
     let now = Date()
     let extractHeader: ([HTTPCookie]) -> String? = { cookies in
       let validCookies = cookies.filter { c in
-        let dom = c.domain.lowercased()
         let notExpired = c.expiresDate.map { $0 > now } ?? true
-        return dom.contains("claude.ai") && notExpired && !c.value.isEmpty
+        return CookieUtils.hostMatches(c.domain, domain: "claude.ai") && notExpired && !c.value.isEmpty
       }
       var deduped: [String: HTTPCookie] = [:]
-      for c in validCookies.sorted(by: { $0.domain.count < $1.domain.count || $0.path.count < $1.path.count }) {
+      for c in CookieUtils.sortCookiesBySpecificity(validCookies) {
         deduped[c.name] = c
       }
       let finalCookies = Array(deduped.values).sorted { $0.name < $1.name }
@@ -2169,8 +2296,8 @@ export default {
     guard let data = matchedUsageData else { return }
     var lines = ["date,turns,total_input_tokens,output_tokens,total_tokens,estimated_cost_usd,cache_savings_usd"]
     for pt in data.daily where pt.totalTokens > 0 || pt.turnCount > 0 {
-      let usdStr = pt.estimatedCostUsd.map { String(format: "%.6f", $0) } ?? ""
-      let savStr = pt.cacheSavingsUsd.map { String(format: "%.6f", $0) } ?? ""
+      let usdStr = pt.estimatedCostUsd.map { String(format: "%.6f", locale: Self.posixLocale, $0) } ?? ""
+      let savStr = pt.cacheSavingsUsd.map { String(format: "%.6f", locale: Self.posixLocale, $0) } ?? ""
       lines.append("\(pt.date),\(pt.turnCount),\(pt.totalInputTokens),\(pt.outputTokens),\(pt.totalTokens),\(usdStr),\(savStr)")
     }
     let panel = NSSavePanel()
@@ -2231,7 +2358,7 @@ export default {
   }
 
   private static func currentIsoDayString(now: Date = Date()) -> String {
-    MeterFormat.makeIsoDayFormatter().string(from: now)
+    MeterFormat.isoDayString(from: now)
   }
 
   @discardableResult
@@ -2291,6 +2418,15 @@ export default {
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 20)
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      var decodedReceipt: ReceiptDataResponse? = nil
+      var decodeErrDesc: String? = nil
+      if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data {
+        do {
+          decodedReceipt = try JSONDecoder().decode(ReceiptDataResponse.self, from: data)
+        } catch {
+          decodeErrDesc = error.localizedDescription
+        }
+      }
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.receiptFetchSeq == seq else { return }
         self.receiptLoading = false
@@ -2306,16 +2442,15 @@ export default {
           self.receiptError = "后台守护进程版本过旧，不支持每日账单接口，请点击「同步并重启后台」"
           return
         }
-        guard http.statusCode == 200, let data = data else {
+        guard http.statusCode == 200, data != nil else {
           self.receiptError = "获取账单失败（HTTP \(http.statusCode)）"
           return
         }
-        do {
-          let parsed = try JSONDecoder().decode(ReceiptDataResponse.self, from: data)
+        if let parsed = decodedReceipt {
           self.receiptData = parsed
           self.receiptError = nil
-        } catch {
-          self.receiptError = "账单数据解析失败（\(error.localizedDescription)）"
+        } else {
+          self.receiptError = "账单数据解析失败（\(decodeErrDesc ?? "未知错误")）"
         }
       }
     }.resume()
@@ -2330,7 +2465,7 @@ export default {
       URLQueryItem(name: "format", value: format),
       URLQueryItem(name: "theme", value: receiptTheme),
       URLQueryItem(name: "currency", value: receiptCurrencyMode),
-      URLQueryItem(name: "rate", value: String(format: "%.4g", receiptUsdToCny)),
+      URLQueryItem(name: "rate", value: String(format: "%.4g", locale: Self.posixLocale, receiptUsdToCny)),
       URLQueryItem(name: "punchline", value: String(receiptPunchlineIndex)),
     ]
     if receiptHideProjects {
@@ -2402,12 +2537,14 @@ export default {
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 10)
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      let http = resp as? HTTPURLResponse
+      let parsed: FingerprintOverviewResponse? = (http?.statusCode == 200 && data != nil)
+        ? (try? JSONDecoder().decode(FingerprintOverviewResponse.self, from: data!))
+        : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.fingerprintSeq == seq else { return }
         self.fingerprintLoading = false
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let data = data,
-              let parsed = try? JSONDecoder().decode(FingerprintOverviewResponse.self, from: data) else {
+        guard let parsed = parsed else {
           return
         }
         self.fingerprintOverview = parsed
@@ -2565,13 +2702,15 @@ export default {
           let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
       return
     }
+    configPostSeq &+= 1
+    let seq = configPostSeq
     var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 4)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = jsonData
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
       DispatchQueue.main.async { [weak self] in
-        guard let self = self else { return }
+        guard let self = self, self.configPostSeq == seq else { return }
         if let err = err {
           if !quietBanner {
             self.bannerIsError = true
@@ -2626,21 +2765,32 @@ export default {
   func runAction(args: [String], successText: String, onSuccess: (() -> Void)? = nil) {
     guard !busy else { return }
     busy = true
-    statusBanner = "正在处理…"
+    let openingClient = args.first == "open"
+    let reconnectKeys = args.starts(with: ["open", "--pending"]) ? Array(args.dropFirst(2)) : []
+    statusBanner = openingClient ? "正在打开客户端并检查连接…" : "正在处理…"
+    inlineReconnectFeedback = nil
+    if !reconnectKeys.isEmpty {
+      let names = reconnectKeys.map { displayTitle(for: $0) }.joined(separator: "、")
+      statusBanner = "正在重新打开 \(names) 并检查连接…"
+      inlineReconnectFeedback = statusBanner
+    }
     bannerIsError = false
+    appsStatusSeq &+= 1
     let rt = runtime
     let port = daemonPort
-    let openAllTimeout = max(45.0, Double(max(1, appsNeedingInlineCdp.count)) * 20.0)
+    let clientTimeout = args.contains("--pending") ? Double(args.count - 2) * 30.0 + 5.0 : 35.0
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let cliTimeout: TimeInterval = (args == ["open", "all"]) ? openAllTimeout : (args.first == "open" ? 45.0 : 30.0)
+      let cliTimeout: TimeInterval = openingClient ? clientTimeout : 30.0
       let res = rt.runCli(args, timeoutSec: cliTimeout)
       if res.exitCode == 0 && (args.first == "install" || args.first == "start-daemon") {
         Self.waitForDaemonHealth(port: port)
       }
-      let docRes = rt.runCli(["doctor", "--json"], timeoutSec: 12)
+      let doc = openingClient ? nil : try? JSONDecoder().decode(
+        DoctorResponse.self,
+        from: Data(rt.runCli(["doctor", "--json"], timeoutSec: 12).stdout.utf8)
+      )
       let stRes = rt.runCli(["status", "--json"], timeoutSec: 6)
-      let doc = docRes.stdout.data(using: .utf8).flatMap { try? JSONDecoder().decode(DoctorResponse.self, from: $0) }
       let st = stRes.stdout.data(using: .utf8).flatMap { try? JSONDecoder().decode(StatusResponse.self, from: $0) }
       let autostartEnabled = args.first == "uninstall" ? Self.detectAppAutostartEnabled() : nil
 
@@ -2660,6 +2810,19 @@ export default {
           self.bannerIsError = true
           let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
           self.statusBanner = msg.isEmpty ? "操作失败（退出码 \(res.exitCode)）" : msg
+        }
+        if !reconnectKeys.isEmpty {
+          let results = reconnectKeys.map { key in
+            let name = self.displayTitle(for: key)
+            guard let entry = st?.apps[key] else { return "\(name) 状态未确认" }
+            if let status = entry.inlineStatusText { return "\(name) \(status)" }
+            if entry.running == false { return "\(name) 已关闭" }
+            return "\(name) 待接入"
+          }
+          let summary = results.joined(separator: " · ")
+          let detail = self.bannerIsError ? self.statusBanner : nil
+          self.statusBanner = [summary, detail].compactMap { $0 }.joined(separator: "\n")
+          self.inlineReconnectFeedback = self.statusBanner
         }
       }
     }
@@ -2832,6 +2995,15 @@ export default {
             self.updateStatusText = msg
             return
           }
+          guard finalUrl.scheme?.lowercased() == "https",
+                let finalHost = finalUrl.host?.lowercased(),
+                finalHost == "github.com" || finalHost == "www.github.com" else {
+            let msg = "更新源重定向到不受信任的地址。"
+            self.updateStage = .failed
+            self.updateErrorDetail = msg
+            self.updateStatusText = msg
+            return
+          }
           let abs = finalUrl.absoluteString
           guard let range = abs.range(of: "/releases/tag/") else {
             let msg = "当前仓库尚未发布 GitHub Release（当前运行 v\(curVersion)）。"
@@ -2847,8 +3019,8 @@ export default {
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n")) } ?? ""
           let remoteVer = cleanTag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
           let repoPrefix = String(abs[..<range.lowerBound])
-          if remoteVer.isEmpty {
-            let msg = "当前仓库尚未发布版本标签。"
+          if remoteVer.isEmpty || cleanTag.contains("/") || cleanTag.contains("..") {
+            let msg = "当前仓库尚未发布有效版本标签。"
             self.updateStage = .failed
             self.updateErrorDetail = msg
             self.updateStatusText = msg
@@ -2903,13 +3075,15 @@ export default {
     let raw = availableUpdate?.releasePageUrl
       ?? updateFeedUrl
       ?? "https://github.com/shadow-qw/AI-Turn-Meter/releases/latest"
-    if let url = URL(string: raw) {
+    if let url = URL(string: raw), url.scheme?.lowercased() == "https" {
       NSWorkspace.shared.open(url)
     }
   }
 
   func openUpdateDirectDownload() {
-    if let raw = availableUpdate?.downloadUrl, let url = URL(string: raw) {
+    if let raw = availableUpdate?.downloadUrl,
+       let url = URL(string: raw),
+       url.scheme?.lowercased() == "https" {
       NSWorkspace.shared.open(url)
       return
     }
@@ -2928,7 +3102,15 @@ export default {
   }
 
   func downloadAndOpenUpdate(_ info: UpdateReleaseInfo) {
-    guard !updateDownloading, let url = URL(string: info.downloadUrl) else { return }
+    guard !updateDownloading,
+          let url = URL(string: info.downloadUrl),
+          url.scheme?.lowercased() == "https" else { return }
+    guard let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+      updateStage = .failed
+      updateErrorDetail = "无法定位「下载」文件夹。"
+      updateStatusText = "无法定位「下载」文件夹。"
+      return
+    }
     let knownTotalBytes = info.assetSizeBytes ?? 0
     updateDownloading = true
     updateStage = .downloading
@@ -2945,10 +3127,8 @@ export default {
       bundleUrl.path.hasSuffix(".app") &&
       FileManager.default.isWritableFile(atPath: bundleUrl.deletingLastPathComponent().path)
 
-    let urlLast = url.lastPathComponent
-    let dmgFilename = urlLast.lowercased().hasSuffix(".dmg") ? urlLast : "AI-Turn-Meter-\(info.version).dmg"
-    let assetFilename = urlLast.isEmpty ? dmgFilename : urlLast
-    let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+    let dmgFilename = CookieUtils.sanitizedDmgFilename(urlLastPathComponent: url.lastPathComponent, version: info.version)
+    let assetFilename = dmgFilename
     let dest = downloadsDir.appendingPathComponent(dmgFilename)
 
     let downloader = UpdateDownloader(
@@ -2991,6 +3171,10 @@ export default {
             self.updateStatusText = msg
 
           case .success(let downloadedUrl):
+            guard self.updateStage == .downloading else {
+              try? FileManager.default.removeItem(at: downloadedUrl)
+              return
+            }
             self.updateStage = .verifying
             self.updateDownloadProgress = nil
             self.updateSpeedBytesPerSec = nil
@@ -3077,11 +3261,12 @@ export default {
   ) -> String? {
     let hasDeclaredChecksum = (info.expectedSha256 != nil) || (info.sha256Url != nil)
     if !hasDeclaredChecksum {
-      return nil
+      return "更新源未提供 SHA-256 校验值，已拒绝自动安装（请手动在发布页核验）。"
     }
     var expected = info.expectedSha256?.lowercased()
     if expected == nil, let shaUrlStr = info.sha256Url {
-      guard let shaUrl = URL(string: shaUrlStr) else {
+      guard let shaUrl = URL(string: shaUrlStr),
+            shaUrl.scheme?.lowercased() == "https" else {
         return "无法获取或解析安装包 SHA-256 校验文件，已中止更新。"
       }
       let config = URLSessionConfiguration.ephemeral
@@ -3154,6 +3339,33 @@ export default {
     }
   }
 
+  private nonisolated static func codesignTeamIdentifier(at appUrl: URL) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    p.arguments = ["-dv", "--verbose=2", appUrl.path]
+    let errPipe = Pipe()
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = errPipe
+    do {
+      try p.run()
+    } catch {
+      return nil
+    }
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard let text = String(data: errData, encoding: .utf8) else { return nil }
+    for rawLine in text.components(separatedBy: .newlines) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.hasPrefix("TeamIdentifier=") {
+        let val = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !val.isEmpty && val.lowercased() != "not set" {
+          return val
+        }
+      }
+    }
+    return nil
+  }
+
   private nonisolated static func installAppUpdateAndRelaunch(dmgUrl: URL, targetAppUrl: URL) -> String? {
     let fm = FileManager.default
     let stageDir = fm.temporaryDirectory.appendingPathComponent("ai-turn-meter-upd-\(UUID().uuidString)", isDirectory: true)
@@ -3173,10 +3385,12 @@ export default {
     }
 
     let srcApp = mntDir.appendingPathComponent("AI Turn Meter.app", isDirectory: true)
-    guard fm.fileExists(atPath: srcApp.appendingPathComponent("Contents/MacOS/AITurnMeter").path) else {
+    let srcIsSymlink = (try? srcApp.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    guard !srcIsSymlink,
+          fm.fileExists(atPath: srcApp.appendingPathComponent("Contents/MacOS/AITurnMeter").path) else {
       detachDmg(at: mntDir.path)
       try? fm.removeItem(at: stageDir)
-      return "安装包内未找到应用文件"
+      return "安装包内未找到有效应用文件"
     }
 
     let copyRc = runSync("/usr/bin/ditto", [srcApp.path, stagedApp.path])
@@ -3186,6 +3400,23 @@ export default {
     guard copyRc == 0 else {
       try? fm.removeItem(at: stageDir)
       return "解压新版应用失败"
+    }
+
+    guard runSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp.path], timeoutSec: 20) == 0 else {
+      try? fm.removeItem(at: stageDir)
+      return "新版应用签名校验失败，已中止更新"
+    }
+    let expectedBundleId = Bundle.main.bundleIdentifier ?? "com.local.ai-turn-meter.app"
+    let stagedInfo = NSDictionary(contentsOf: stagedApp.appendingPathComponent("Contents/Info.plist"))
+    let stagedBundleId = stagedInfo?["CFBundleIdentifier"] as? String
+    guard stagedBundleId == expectedBundleId else {
+      try? fm.removeItem(at: stageDir)
+      return "新版应用 Bundle ID 不匹配，已中止更新"
+    }
+    if let currentTeam = codesignTeamIdentifier(at: targetAppUrl),
+       codesignTeamIdentifier(at: stagedApp) != currentTeam {
+      try? fm.removeItem(at: stageDir)
+      return "新版应用签名团队标识不匹配，已中止更新"
     }
 
     let pid = ProcessInfo.processInfo.processIdentifier
@@ -3286,5 +3517,9 @@ export default {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
       exit(0)
     }
+  }
+
+  deinit {
+    pollTimer?.invalidate()
   }
 }

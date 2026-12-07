@@ -34,6 +34,7 @@ import {
 } from '../packages/daemon/src/adapters/codebuddy.mjs';
 import { processCursorHookPayload, drainCursorSpool, syncCursorHistoryEvents } from '../packages/daemon/src/adapters/cursor.mjs';
 import {
+  CDP_RUNTIME_VERSION,
   CdpInlineInjector,
   buildInjectedRuntimeSource,
   isEligibleCdpTarget,
@@ -735,12 +736,19 @@ test('CdpInlineInjector resolves static ports and DevToolsActivePort files clean
 test('Injected popover script compiles and supports multi-turn non-clobbering pills', () => {
   const src = buildInjectedRuntimeSource();
   new Function(src);
-  assert.match(src, /RUNTIME_VERSION = 12/);
+  assert.ok(src.includes(`RUNTIME_VERSION = ${CDP_RUNTIME_VERSION};`));
   assert.match(src, /agent-transcript-turn-actions/);
   assert.match(src, /__aiTurnMeterUpdateTurns/);
   assert.match(src, /data-align/);
   assert.match(src, /atm-grid/);
+  assert.match(src, /atm-cost/);
+  assert.match(src, /atm-sep-dot/);
+  assert.match(src, /atm-seg/);
+  assert.doesNotMatch(src, /data-flash/);
+  assert.doesNotMatch(src, /var\(--primary/);
+  assert.doesNotMatch(src, /atm-dot/);
   assert.match(src, /缓存率/);
+  assert.match(src, /本次费用/);
   assert.doesNotMatch(src, /含思考/);
   assert.doesNotMatch(src, /TTFT /);
 
@@ -912,7 +920,17 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
     }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-    addEventListener() {}
+    addEventListener(type, fn) {
+      this._listeners ??= new Map();
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this._listeners?.get(type) || []) fn(ev);
+    }
+    get text() {
+      return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.text)).join('');
+    }
     getBoundingClientRect() { return this._rect; }
     contains(other) {
       if (other === this) return true;
@@ -1048,6 +1066,8 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
       outputTokens: 479,
       cacheRatePct: 36.6,
       tps: 59.6,
+      estimatedCostUsd: 0.0042,
+      cacheSavingsUsd: 0.0012,
       replyPreview: '我是 Grok 4.7，第一轮回答。',
     },
     {
@@ -1061,6 +1081,7 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
       outputTokens: 610,
       cacheRatePct: 50,
       tps: 64.2,
+      estimatedCostUsd: null,
       replyPreview: '第二轮已通过 **Remote-SSH** 验证完成。',
     },
     {
@@ -1080,12 +1101,44 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
   assert.equal(bar1.lastElementChild.classList.contains('ai-turn-meter-inline-pill'), true);
   assert.equal(bar1.lastElementChild.getAttribute('data-align'), 'right');
   assert.equal(bar1.lastElementChild.dataset.atmTurnUid, 'cursor:ssh-1:t1');
+  assert.equal(bar1.lastElementChild.querySelector('.atm-cost')?.text, '$0.0042');
+  assert.match(bar1.lastElementChild.text, /总17\.3ktok/);
+  assert.match(bar1.lastElementChild.text, /59\.6tok\/s/);
+  assert.doesNotMatch(bar1.lastElementChild.text, /输入|输出/);
+
+  bar1.lastElementChild.dispatch('mouseenter');
+  const pop = doc.getElementById('ai-turn-meter-inline-popover');
+  assert.ok(pop, 'hovering pill creates popover');
+  assert.match(pop.text, /输入/);
+  assert.match(pop.text, /输出/);
+  assert.match(pop.text, /缓存率/);
+  assert.match(pop.text, /本次费用/);
+  assert.match(pop.text, /\$0\.0042/);
+  assert.doesNotMatch(pop.text, /缓存省/);
+
+  bar1.lastElementChild.dispatch('click', { stopPropagation() {} });
+  assert.equal(pop.style.display, 'block');
+  bar1.lastElementChild.dispatch('click', { stopPropagation() {} });
+  assert.equal(pop.style.display, 'none');
 
   assert.equal(bar2.lastElementChild.classList.contains('ai-turn-meter-inline-pill'), true);
   assert.equal(bar2.lastElementChild.getAttribute('data-align'), 'right');
   assert.equal(bar2.lastElementChild.dataset.atmTurnUid, 'cursor:ssh-1:t2');
+  assert.equal(bar2.lastElementChild.querySelector('.atm-cost'), null);
+
+  // Updating cost alone (with identical tokens & tps) refreshes the pill via render sig
+  turns[1] = { ...turns[1], estimatedCostUsd: 0.42 };
+  win.__aiTurnMeterUpdateTurns(turns, 'cursor');
+  assert.equal(bar2.lastElementChild.querySelector('.atm-cost')?.text, '$0.42');
 
   assert.equal(barPending.querySelector('.ai-turn-meter-inline-pill'), null);
+  assert.deepEqual({ ...win.__aiTurnMeterMountReport() }, { replyCount: 2, mountedCount: 2, sessionId: 'ssh-1' });
+  const ambiguous = { ...turns[0], turnUid: 'cursor:other:t8', sessionId: 'other' };
+  win.__aiTurnMeterUpdateTurns([...turns, ambiguous], 'cursor');
+  assert.equal(bar1.querySelector('.ai-turn-meter-inline-pill'), null);
+  assert.equal(win.__aiTurnMeterMountReport().mountedCount, 1);
+  win.__aiTurnMeterUpdateTurns([], 'cursor');
+  assert.equal(win.__aiTurnMeterMountReport().mountedCount, 0);
 });
 
 test('Antigravity & CodeBuddy CLI extract replyPreview with Markdown link normalization and TurnStore skips no-op writes', async () => {
@@ -1275,7 +1328,17 @@ test('Injected runtime matches Markdown-cleaned replyPreview and bounds Pass 3 w
     }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-    addEventListener() {}
+    addEventListener(type, fn) {
+      this._listeners ??= new Map();
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this._listeners?.get(type) || []) fn(ev);
+    }
+    get text() {
+      return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.text)).join('');
+    }
     getBoundingClientRect() { return this._rect; }
     contains(other) {
       if (other === this) return true;
@@ -1499,7 +1562,17 @@ test('isEligibleCdpTarget, cleanTextWithoutPill style stripping, and batched app
     remove() { if (this.parentElement) this.parentElement.removeChild(this); }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-    addEventListener() {}
+    addEventListener(type, fn) {
+      this._listeners ??= new Map();
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this._listeners?.get(type) || []) fn(ev);
+    }
+    get text() {
+      return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.text)).join('');
+    }
     getBoundingClientRect() { return this._rect; }
     contains(other) { return other === this || this.children.some((c) => c.contains(other)); }
     closest(sel) {
@@ -2811,4 +2884,283 @@ test('Antigravity offline transcript extracts model + e2e_minus_tools TPS, detec
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Injected runtime mounts pills on all completed Antigravity turns without data-turn-content even while latest turn streams', () => {
+  class MiniEl {
+    constructor(tag, { className = '', attrs = {}, rect = {}, style = {}, text = '' } = {}) {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
+      this.className = className;
+      this.attrs = { ...attrs };
+      this.dataset = {};
+      this.style = { ...style };
+      this._rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, ...rect };
+      this._style = { display: 'flex', flexDirection: 'row', justifyContent: 'flex-start', visibility: 'visible', opacity: '1', overflowY: 'visible', ...style };
+      this.children = [];
+      this.childNodes = [];
+      this.parentElement = null;
+      if (text) this.childNodes.push({ nodeType: 3, nodeValue: text });
+      const self = this;
+      this.classList = {
+        contains: (c) => self.className.split(/\s+/).includes(c),
+      };
+    }
+    set textContent(v) {
+      this.children = [];
+      this.childNodes = v ? [{ nodeType: 3, nodeValue: String(v) }] : [];
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    appendChild(ch) {
+      ch.parentElement = this;
+      this.children.push(ch);
+      this.childNodes.push(ch);
+      return ch;
+    }
+    insertBefore(ch, ref) {
+      ch.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) return this.appendChild(ch);
+      this.children.splice(idx, 0, ch);
+      this.childNodes.splice(idx, 0, ch);
+      return ch;
+    }
+    removeChild(ch) {
+      this.children = this.children.filter((c) => c !== ch);
+      this.childNodes = this.childNodes.filter((c) => c !== ch);
+      ch.parentElement = null;
+    }
+    remove() {
+      if (this.parentElement) this.parentElement.removeChild(this);
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+    addEventListener() {}
+    getBoundingClientRect() { return this._rect; }
+    contains(other) {
+      if (other === this) return true;
+      return this.children.some((c) => c.contains(other));
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (MiniEl.matches(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (MiniEl.matches(c, sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    static matches(el, selList) {
+      return selList.split(',').some((raw) => {
+        const s = raw.replace(':scope >', '').trim();
+        if (!s) return false;
+        if (s.startsWith('.')) return el.classList.contains(s.slice(1));
+        if (s.startsWith('#')) return el.attrs.id === s.slice(1) || el.id === s.slice(1);
+        if (s.startsWith('[')) {
+          const m = s.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+          if (!m) return false;
+          const val = el.getAttribute(m[1]);
+          return m[2] !== undefined ? val === m[2] : val !== null;
+        }
+        return el.tagName === s.toUpperCase();
+      });
+    }
+  }
+
+  const body = new MiniEl('body');
+  const head = new MiniEl('head');
+  const thread = new MiniEl('div', { style: { display: 'flex', flexDirection: 'column' } });
+  body.appendChild(thread);
+
+  function addToolbar(turnWrap, y) {
+    const fieldset = new MiniEl('fieldset');
+    const inner = new MiniEl('div');
+    const toolbar = new MiniEl('div', {
+      attrs: { 'data-testid': 'cascade-system-message-toolbar' },
+      rect: { left: 486, top: y + 60, right: 1254, bottom: y + 96, width: 768, height: 36 },
+    });
+    const row = new MiniEl('div', {
+      rect: { left: 490, top: y + 60, right: 1250, bottom: y + 96, width: 760, height: 36 },
+    });
+    for (const lbl of ['Copy', 'Good response', 'Bad response']) {
+      row.appendChild(new MiniEl('button', { attrs: { 'aria-label': lbl } }));
+    }
+    toolbar.appendChild(row);
+    inner.appendChild(toolbar);
+    fieldset.appendChild(inner);
+    turnWrap.appendChild(fieldset);
+    return row;
+  }
+
+  function addAntigravityTurn(y, { isLatest = false, hasToolbar = true, stepIndex = '1', buildResponse }) {
+    const turnWrap = new MiniEl('div', {
+      attrs: isLatest ? { 'data-turn-content': 'latest' } : {},
+      rect: { left: 486, top: y, right: 1254, bottom: y + 100, width: 768, height: 100 },
+      style: { display: 'flex', flexDirection: 'column' },
+    });
+    const resp = new MiniEl('div', { attrs: { 'data-testid': 'agent-response' }, style: { display: 'block' } });
+    const step = new MiniEl('div', { attrs: { 'data-step-index': stepIndex }, style: { display: 'block' } });
+    buildResponse(step);
+    resp.appendChild(step);
+    turnWrap.appendChild(resp);
+    const barRow = hasToolbar ? addToolbar(turnWrap, y) : null;
+    thread.appendChild(turnWrap);
+    return { turnWrap, barRow, resp };
+  }
+
+  // Turn 1: earlier turn WITHOUT data-turn-content, contains inline <code> adjacent to Chinese punctuation
+  const t1 = addAntigravityTurn(100, {
+    stepIndex: '150',
+    buildResponse: (step) => {
+      step.appendChild(new MiniEl('p', { text: '当前终端沙箱拦截了本地 ' }));
+      step.firstElementChild.appendChild(new MiniEl('code', { text: 'ConversationService' }));
+      step.firstElementChild.childNodes.push({ nodeType: 3, nodeValue: ' 的 HTTP 请求（' });
+      step.firstElementChild.appendChild(new MiniEl('code', { text: 'GetConversation HTTP 403' }));
+      step.firstElementChild.childNodes.push({ nodeType: 3, nodeValue: '），因此无法自动执行。' });
+    },
+  });
+
+  // Turn 2: earlier turn WITHOUT data-turn-content, contains <strong> and <code>
+  const t2 = addAntigravityTurn(260, {
+    stepIndex: '159',
+    buildResponse: (step) => {
+      const p = new MiniEl('p', { text: '结合源码（' });
+      p.appendChild(new MiniEl('code', { text: 'src/eo-centralized-access-js' }));
+      p.childNodes.push({ nodeType: 3, nodeValue: '）与智研 ' });
+      p.appendChild(new MiniEl('code', { text: 'badjs_log_prod' }));
+      p.childNodes.push({ nodeType: 3, nodeValue: ' 近 7 日日志，' });
+      p.appendChild(new MiniEl('strong', { text: '精确去重 196,452 条' }));
+      p.childNodes.push({ nodeType: 3, nodeValue: '。' });
+      step.appendChild(p);
+    },
+  });
+
+  // Turn 3: latest turn WITH data-turn-content="latest", currently streaming (no toolbar yet)
+  const t3 = addAntigravityTurn(420, {
+    isLatest: true,
+    hasToolbar: false,
+    stepIndex: '165',
+    buildResponse: (step) => {
+      step.appendChild(new MiniEl('p', { text: 'Agent working 正在检查构建细节' }));
+    },
+  });
+
+  const sessionId = '0dfb595d-154e-407e-a25d-82c1f2474980';
+  const doc = {
+    title: '1204 | 研究 | 梳理前端报错日志 - Antigravity',
+    head,
+    body,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    getElementById: (id) => [...head.children, ...body.children].find((e) => e.id === id || e.attrs.id === id) || null,
+    createElement: (tag) => new MiniEl(tag),
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+  };
+  const win = {
+    location: { pathname: `/c/${sessionId}` },
+    innerWidth: 1400,
+    innerHeight: 960,
+    document: doc,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    getComputedStyle: (el) => el._style,
+  };
+  win.window = win;
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  new Function('window', 'document', 'MutationObserver', 'setTimeout', 'clearTimeout', buildInjectedRuntimeSource())(
+    win,
+    doc,
+    FakeMutationObserver,
+    () => 0,
+    () => {}
+  );
+
+  const turns = [
+    {
+      turnUid: `antigravity:${sessionId}:turn-0`,
+      tool: 'antigravity',
+      sessionId,
+      completedAtMs: 1000,
+      totalInputTokens: 3789789,
+      cacheReadTokens: 3000000,
+      outputTokens: 66172,
+      tps: 149,
+      replyPreview: '当前终端沙箱拦截了本地 `ConversationService` 的 HTTP 请求（`GetConversation HTTP 403`），因此无法自动执行。',
+    },
+    {
+      turnUid: `antigravity:${sessionId}:turn-151`,
+      tool: 'antigravity',
+      sessionId,
+      completedAtMs: 2000,
+      totalInputTokens: 1208703,
+      cacheReadTokens: 900000,
+      outputTokens: 11117,
+      tps: 139.1,
+      replyPreview: '这条被覆盖或不在当前 DOM 中的历史轮次不应错挂到任何回复上。',
+    },
+    {
+      turnUid: `antigravity:${sessionId}:turn-151-r2`,
+      tool: 'antigravity',
+      sessionId,
+      completedAtMs: 3000,
+      totalInputTokens: 951226,
+      cacheReadTokens: 500000,
+      outputTokens: 7070,
+      tps: 123.2,
+      replyPreview: '结合源码（`src/eo-centralized-access-js`）与智研 `badjs_log_prod` 近 7 日日志，**精确去重 196,452 条**。',
+    },
+  ];
+
+  // Phase 1: latest turn is still streaming, earlier turns must both get their pills
+  win.__aiTurnMeterUpdateTurns(turns, 'antigravity');
+  assert.equal(t1.barRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-0`);
+  assert.equal(t2.barRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-151-r2`);
+  assert.deepEqual({ ...win.__aiTurnMeterMountReport() }, {
+    sessionId,
+    replyCount: 2,
+    mountedCount: 2,
+  });
+
+  // Phase 2: latest turn completes and gains its toolbar
+  t3.resp.children[0].children = [];
+  t3.resp.children[0].childNodes = [];
+  t3.resp.children[0].appendChild(new MiniEl('h3', { text: '检查结论' }));
+  const ul = new MiniEl('ul');
+  ul.appendChild(new MiniEl('li', { text: '已完成检查：构建脚本通过全部验证。' }));
+  t3.resp.children[0].appendChild(ul);
+  const t3BarRow = addToolbar(t3.turnWrap, 420);
+  turns.push({
+    turnUid: `antigravity:${sessionId}:turn-160`,
+    tool: 'antigravity',
+    sessionId,
+    completedAtMs: 4000,
+    totalInputTokens: 45000,
+    cacheReadTokens: 20000,
+    outputTokens: 420,
+    tps: 168.4,
+    replyPreview: '### 检查结论\n- 已完成检查：构建脚本通过全部验证。',
+  });
+  win.__aiTurnMeterUpdateTurns(turns, 'antigravity');
+  assert.equal(t1.barRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-0`);
+  assert.equal(t2.barRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-151-r2`);
+  assert.equal(t3BarRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-160`);
+  assert.deepEqual({ ...win.__aiTurnMeterMountReport() }, {
+    sessionId,
+    replyCount: 3,
+    mountedCount: 3,
+  });
 });

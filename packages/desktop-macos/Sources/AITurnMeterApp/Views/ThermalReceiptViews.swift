@@ -511,7 +511,7 @@ struct DailyReceiptSectionView: View {
   }
 
   private var isReceiptOnToday: Bool {
-    vm.receiptDate >= MeterFormat.makeIsoDayFormatter().string(from: Date())
+    vm.receiptDate >= MeterFormat.isoDayString(from: Date())
   }
 
   var body: some View {

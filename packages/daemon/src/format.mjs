@@ -148,17 +148,27 @@ export function normalizeTurn(raw) {
   const ttftMs = toNonNegFloat(raw.ttftMs);
 
   let tps = toNonNegFloat(raw.tps);
+  if (tps !== null) {
+    const rounded = Number(tps.toFixed(1));
+    tps = rounded > 0 ? rounded : null;
+  }
   const minMsForTps = 150;
+  let usedE2eFallback = false;
   if (tps === null && outputTokens > 0) {
-    const denomMs = modelActiveMs !== null && modelActiveMs >= minMsForTps ? modelActiveMs : durationMs;
+    const useActive = modelActiveMs !== null && modelActiveMs >= minMsForTps;
+    const denomMs = useActive ? modelActiveMs : durationMs;
     if (denomMs !== null && denomMs >= minMsForTps) {
-      tps = Number((outputTokens / (denomMs / 1000)).toFixed(1));
+      const computed = Number((outputTokens / (denomMs / 1000)).toFixed(1));
+      if (computed > 0) {
+        tps = computed;
+        if (!useActive && modelActiveMs !== null) {
+          usedE2eFallback = true;
+        }
+      }
     }
-  } else if (tps !== null) {
-    tps = Number(tps.toFixed(1));
   }
 
-  const tpsMethod = tps !== null ? raw.tpsMethod || 'e2e_turn' : 'unavailable';
+  const tpsMethod = tps !== null ? (usedE2eFallback ? 'e2e_turn' : raw.tpsMethod || 'e2e_turn') : 'unavailable';
   const cacheRatePct =
     totalInputTokens > 0
       ? Number(Math.min(100, Math.max(0, (cacheReadTokens / totalInputTokens) * 100)).toFixed(1))

@@ -43,20 +43,28 @@
 
 ### 2.1 四家客户端回合监控位置
 
-| 客户端 | 常驻展示位置 | 可选聊天底栏内嵌胶囊（CDP） |
+| 客户端 | 展示位置 | 带调试口打开客户端 |
 |---|---|---|
-| **Antigravity Desktop** | 每条回复操作栏（`1m ago 📋 👍 👎` 左侧，优先检测 `DevToolsActivePort`，未开启时可带 `:47924` 调试口拉起） | 自动检测或 `ai-turn-meter open antigravity` |
-| **Codex Desktop (`ChatGPT.app`)** | 聊天回复操作栏左侧（`47921` 端口） | 运行 `ai-turn-meter open codex` 拉起 |
-| **Cursor** | 右下角状态栏（VSIX，含 Remote-SSH 本机 UI 运行） | 手动退出 Cursor 后运行 `ai-turn-meter open cursor`（`47922`） |
-| **CodeBuddy CN** | 右下角状态栏（VSIX） | 手动退出 CodeBuddy CN 后运行 `ai-turn-meter open codebuddy`（`47923`） |
+| **Antigravity Desktop** | 每条已采集回复的操作栏 | `ai-turn-meter open antigravity`（`47924`） |
+| **Codex Desktop (`ChatGPT.app`)** | 每条已采集回复的操作栏 | `ai-turn-meter open codex`（`47921`） |
+| **Cursor** | 右下角状态栏（VSIX，支持 Remote-SSH）及可匹配的回复操作栏 | `ai-turn-meter open cursor`（`47922`） |
+| **CodeBuddy CN** | 右下角状态栏（VSIX） | `ai-turn-meter open codebuddy`（`47923`） |
+
+回复旁胶囊随各条消息滚动，页面刷新或重新连接后由后台自动恢复。客户端已退出时，从 AI Turn Meter 菜单栏的「打开客户端」或客户端设置页的「打开」启动，会一并带上调试参数。通过原客户端图标直接启动时，调试参数取决于该客户端的启动方式。
+
+客户端正在运行但胶囊待接入时，点开 AI Turn Meter 菜单栏即可看到待接入的名称。点「重启并接入」会退出并重新打开列出的客户端，随后在原处显示各自的连接结果。在「概览」页可一起处理，切到某个待接入客户端的页签可单独处理。
+
+**日常从程序坞启动。** 在设置中选择 Antigravity 或 Cursor，点「程序坞启动器 → 在 Finder 中显示」，将选中的启动器拖进程序坞。启动器保存在 `~/Applications/AI Turn Meter/`，会遵循当前的采集与胶囊开关。客户端已运行时点击只切回窗口，已退出时点击会按设置启动。命令行也可运行 `ai-turn-meter dock-launcher cursor` 或 `ai-turn-meter dock-launcher antigravity` 获取启动器路径。
+
+菜单栏和客户端设置显示页面实际回报的挂载数。例如「胶囊已挂载 2/3」表示页面当前识别到三个回复操作栏，其中两个已有胶囊。多窗口会汇总已回报的页面，在设置中悬停可看各页计数。切换会话或滚动后，结果随下次状态刷新更新。
 
 > 安全约束：`ai-turn-meter open` 在目标进程已运行时仅通过 AppleScript 温和请求退出（最长等待 8 秒），绝不强制 `pkill`，也不会修改任何 `.app` 安装包签名。
 
 ### 2.2 展示格式与顶部菜单栏
 
-- **单行主摘要（内嵌胶囊 & 状态栏）**：只显示**当前这一轮**指标，不混入整场对话累计值：
-  `输入 1.13M (96%) · 输出 13.5k · 289 tok/s`
-- **悬浮详情卡 / 状态栏 Tooltip**：顶部模型名 + 调用数，中部四列（`输入` | `输出` | `缓存率` | `速度`），底部当前会话累计参考。
+- **单行主摘要（内嵌胶囊 & 状态栏）**：只显示**当前这一轮**指标，不混入整场对话累计值；已定价模型在回复旁内嵌胶囊末尾追加本轮估算费用（未定价模型自动省略）：
+  `输入 1.13M (96%) · 输出 13.5k · 289 tok/s · $0.42`
+- **悬浮详情卡 / 状态栏 Tooltip**：顶部模型名 + 调用数，中部四列（`输入` | `输出` | `缓存率` | `速度`），底部展示本次费用与当前会话累计参考。
 - **原生 macOS 菜单栏（可在「设置 → 菜单栏」自由开关与定制）**：
   - 图标样式支持 `配额进度条（自适应单/双栏，默认）`、`仪表盘` 以及 **`无图标（仅文字）`**（适合直接在顶栏展示 `Token · 金额`）；
   - 文本模式支持 `仅图标`、`配额百分比`、`今日费用`、`今日用量 + 费用`、`实时速度`、`最近一轮简报`；
@@ -136,8 +144,7 @@ export default {
 1. **存储与会话累计隔离**：
    SQLite 表 `turns`（`~/.local/share/ai-turn-meter/meter.db`）以带工具前缀的 `turn_uid` 为主键，所有轮次带独立 `tool` 字段，会话累计固定按 `WHERE tool = ? AND session_id = ?` 聚合。
 2. **CDP 内嵌胶囊隔离**：
-   四家绑定各自独立的本地调试端口，[CdpInlineInjector](packages/daemon/src/cdp-injector.mjs) 只向对应端口推送所属 `tool` 的最新主对话记录，不会跨软件推送。
-   （注：同一款软件同时打开多个窗口时，CDP 内嵌胶囊按工具维度推送该软件最新一轮。）
+   每个客户端使用独立端口。Codex 按页面中的会话和回合 ID 取数，Antigravity 优先按会话地址查询并用正文片段匹配。Cursor 使用最近 60 条本地回合，仅在记录与页面回复能唯一对应时挂载。相同回复、多会话冲突或缺少可识别文本时，对应操作栏留空。
 3. **IDE 右下角状态栏严格隔离**：
    [getMatchForIde](packages/daemon/src/store.mjs) 在传入 `tool` 时严格按 `同 tool + workspace_path` -> `同 tool + workspace_hash` -> `同 tool 最新记录` 顺序匹配；若该软件尚未产生任何记录，直接返回 `null`（状态栏显示 `等待首轮回复`），不会跨软件兜底显示其他工具在同一目录的记录。
 
@@ -209,7 +216,7 @@ ai-turn-meter fingerprint [--mode=.] # 手动运行降智检测（one_click|pass
 ai-turn-meter doctor                 # 诊断 Node、LaunchAgent、Cursor Hooks、VSIX 与 CDP 状态（含版本一致性告警）
 ai-turn-meter install                # 注册 LaunchAgent、合并 Cursor Hooks、装入 VSIX 与 CLI 软链
 ai-turn-meter uninstall              # 清理 LaunchAgent、VSIX、Cursor Hooks 与 CLI 软链
-ai-turn-meter open <app|all>         # 带调试口拉起 codex | cursor | codebuddy | antigravity | all
+ai-turn-meter open <app|all>         # 带调试口打开客户端
 ai-turn-meter ssh-info [host]        # 输出 Remote-SSH 所需 RemoteForward 与远端 hooks.json 配置
 ai-turn-meter ssh-apply <host> [--remote] # 一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端 hooks.json）
 ai-turn-meter app-autostart <enable|disable|status> # 管理菜单栏应用开机自启（兼容 on|true / off|false）

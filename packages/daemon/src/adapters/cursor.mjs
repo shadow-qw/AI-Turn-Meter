@@ -254,8 +254,8 @@ export function drainCursorSpool(store, stateDir = defaultStateDir()) {
     const hasTx = Boolean(store?.db && typeof store.db.exec === 'function');
     let txStarted = false;
     try {
-      if (hasTx) {
-        store.db.exec('BEGIN');
+      if (hasTx && !store.db.isTransaction) {
+        store.db.exec('BEGIN IMMEDIATE');
         txStarted = true;
       }
       for (const turn of validTurns) {
@@ -453,6 +453,7 @@ export async function syncCursorHistoryEvents(
     }
 
     const batchRecords = [];
+    const parsedBatch = [];
     for (const ev of events) {
       const ts = Number(ev?.timestamp);
       if (Number.isFinite(ts) && ts > newestSeenMs) newestSeenMs = ts;
@@ -464,10 +465,19 @@ export async function syncCursorHistoryEvents(
         }
         continue;
       }
-      const upserted = store.upsertTurn(parsed);
-      if (upserted.changed) {
-        totalChanged += 1;
-        batchRecords.push(upserted.record);
+      parsedBatch.push(parsed);
+    }
+    if (typeof store.upsertTurnsBatch === 'function') {
+      const res = store.upsertTurnsBatch(parsedBatch, { enrichChanged: Boolean(onBatch) });
+      totalChanged += res.changedCount;
+      if (res.changedRecords.length > 0) batchRecords.push(...res.changedRecords);
+    } else {
+      for (const parsed of parsedBatch) {
+        const upserted = store.upsertTurn(parsed);
+        if (upserted.changed) {
+          totalChanged += 1;
+          batchRecords.push(upserted.record);
+        }
       }
     }
 

@@ -4,6 +4,22 @@ import Testing
 
 @Suite("AITurnMeterCore Tests")
 struct AITurnMeterCoreTests {
+  @Test("Inline status distinguishes missing ports, pending pages and actual mounted replies")
+  func inlinePageStatus() throws {
+    func entry(_ fields: String) throws -> StatusAppEntry {
+      let json = #"{"name":"Cursor","installed":true,"running":true,"# + fields + "}"
+      return try JSONDecoder().decode(StatusAppEntry.self, from: Data(json.utf8))
+    }
+    #expect(try entry(#""cdpPort":null"#).needsInlineRestart)
+    #expect(try !entry(#""cdpListeningPort":47922"#).needsInlineRestart)
+    #expect(try entry(#""cdpPort":47922"#).inlineStatusText == "调试页已就绪，等待页面回报")
+    #expect(try entry(#""cdpPort":47922,"inlinePages":[{"replyCount":0,"mountedCount":0}]"#).inlineStatusText == "等待识别回复操作栏")
+    let unmatched = try entry(#""cdpPort":47922,"inlinePages":[{"replyCount":2,"mountedCount":0}]"#)
+    #expect(unmatched.inlineStatusText == "2 条回复待匹配")
+    let partial = try entry(#""cdpPort":47922,"inlinePages":[{"replyCount":3,"mountedCount":2},null]"#)
+    #expect(partial.inlineStatusText == "1/2 页已回报 · 胶囊已挂载 2/3")
+  }
+
   @Test("DaemonSSEParser handles chunked CRLF, comments, and multi-line data")
   func sseParserChunkedCRLFAndComments() {
     var parser = DaemonSSEParser()
@@ -1208,5 +1224,76 @@ struct AITurnMeterCoreTests {
     #expect(UsageFetchGate.canExportCsv(data: respAll7, activeScope: codex7) == false)
     #expect(UsageFetchGate.canExportCsv(data: respCodex7, activeScope: codex7) == true)
     #expect(UsageQueryKey(response: respAll7) == all7)
+  }
+
+  @Test("CookieUtils strict weak ordering, host matching, dmg filename sanitization, and HTTPS-only updates")
+  func cookieUtilsAndUpdateHardening() throws {
+    let propsA: [HTTPCookiePropertyKey: Any] = [
+      .domain: "example.co",
+      .path: "/a/b/c",
+      .name: "sid",
+      .value: "1",
+    ]
+    let propsB: [HTTPCookiePropertyKey: Any] = [
+      .domain: "sub.example.com",
+      .path: "/",
+      .name: "sid",
+      .value: "2",
+    ]
+    let cA = try #require(HTTPCookie(properties: propsA))
+    let cB = try #require(HTTPCookie(properties: propsB))
+    let sortedAB = CookieUtils.sortCookiesBySpecificity([cA, cB])
+    let sortedBA = CookieUtils.sortCookiesBySpecificity([cB, cA])
+    #expect(sortedAB.map(\.domain) == ["example.co", "sub.example.com"])
+    #expect(sortedBA.map(\.domain) == ["example.co", "sub.example.com"])
+
+    #expect(CookieUtils.hostMatches("app.claude.ai", domain: "claude.ai") == true)
+    #expect(CookieUtils.hostMatches(".claude.ai", domain: "claude.ai") == true)
+    #expect(CookieUtils.hostMatches("claude.ai.evil.com", domain: "claude.ai") == false)
+    #expect(CookieUtils.hostMatches("evil-cursor.com", domain: "cursor.com") == false)
+
+    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "../../etc/passwd", version: "../../1.0") == "AI-Turn-Meter-1.0.dmg")
+    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "bad", version: "../../../") == "AI-Turn-Meter-update.dmg")
+    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "AI-Turn-Meter-0.2.40-arm64.dmg", version: "0.2.40") == "AI-Turn-Meter-0.2.40-arm64.dmg")
+
+    let httpPayload: [String: Any] = [
+      "version": "9.9.9",
+      "url": "http://example.com/app.dmg",
+    ]
+    let httpOutcome = UpdateChecker.parseReleaseJson(try JSONSerialization.data(withJSONObject: httpPayload), currentVersion: "0.2.39")
+    if case .invalidResponse = httpOutcome {
+      // expected
+    } else {
+      Issue.record("Expected .invalidResponse for http:// download URL, got \(httpOutcome)")
+    }
+
+    let mixedPayload: [String: Any] = [
+      "version": "9.9.9",
+      "dmgUrl": "https://example.com/app.dmg",
+      "sha256Url": "http://example.com/app.dmg.sha256",
+      "html_url": "file:///etc/passwd",
+    ]
+    let mixedOutcome = UpdateChecker.parseReleaseJson(try JSONSerialization.data(withJSONObject: mixedPayload), currentVersion: "0.2.39")
+    guard case .updateAvailable(let info) = mixedOutcome else {
+      Issue.record("Expected .updateAvailable for https dmgUrl")
+      return
+    }
+    #expect(info.sha256Url == nil)
+    #expect(info.releasePageUrl == nil)
+  }
+
+  @Test("MeterFormat always emits POSIX dot decimals and strips .0 consistently")
+  func meterFormatPosixLocale() {
+    #expect(MeterFormat.tokens(1_200) == "1.2k")
+    #expect(MeterFormat.tokens(2_000) == "2k")
+    #expect(MeterFormat.tokens(1_500_000) == "1.5M")
+    #expect(MeterFormat.bytes(1_536) == "1.5 KB")
+    #expect(MeterFormat.bytes(2_097_152) == "2 MB")
+    #expect(MeterFormat.money(0.0042) == "$0.0042")
+    #expect(MeterFormat.money(12.3) == "$12.30")
+    #expect(MeterFormat.tps(45.0) == "45 tok/s")
+    #expect(MeterFormat.tps(45.6) == "45.6 tok/s")
+    #expect(MeterFormat.pct(80.0) == "80%")
+    #expect(MeterFormat.pct(80.4) == "80.4%")
   }
 }

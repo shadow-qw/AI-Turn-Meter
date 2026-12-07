@@ -18,13 +18,17 @@ export function toLocalDateString(ms = Date.now()) {
 export function formatZhDate(dateStr) {
   if (typeof dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
     const [y, m, d] = dateStr.trim().split('-').map(Number);
-    return `${y}年${m}月${d}日`;
+    const probe = new Date(y, m - 1, d);
+    if (probe.getFullYear() === y && probe.getMonth() === m - 1 && probe.getDate() === d) {
+      return `${y}年${m}月${d}日`;
+    }
   }
   return String(dateStr || '-');
 }
 
 export function formatZhDateTime(ms = Date.now()) {
-  const d = new Date(ms);
+  const safeMs = typeof ms === 'number' && Number.isFinite(ms) ? ms : Date.now();
+  const d = new Date(safeMs);
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
@@ -37,12 +41,17 @@ export function formatZhDateTime(ms = Date.now()) {
  * @param {number} [fallbackMs]
  */
 export function parseLocalDateRange(dateStr, scope = 'day', fallbackMs = Date.now()) {
-  let anchor;
+  const safeFallbackMs = typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) ? fallbackMs : Date.now();
+  let anchor = null;
   if (typeof dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
     const [y, m, d] = dateStr.trim().split('-').map(Number);
-    anchor = new Date(y, m - 1, d);
-  } else {
-    const now = new Date(fallbackMs);
+    const candidate = new Date(y, m - 1, d);
+    if (candidate.getFullYear() === y && candidate.getMonth() === m - 1 && candidate.getDate() === d) {
+      anchor = candidate;
+    }
+  }
+  if (!anchor) {
+    const now = new Date(safeFallbackMs);
     anchor = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   }
 
@@ -147,9 +156,11 @@ function fmtMoneyCore(n) {
 export function formatReceiptMoney(usd, { currency = 'both', usdToCny = 7 } = {}) {
   if (typeof usd !== 'number' || !Number.isFinite(usd)) return 'N/A';
   const rate = Number.isFinite(Number(usdToCny)) && Number(usdToCny) > 0 ? Number(usdToCny) : 7;
-  const sign = usd < 0 ? '-' : '';
-  const usdStr = `${sign}$${fmtMoneyCore(usd)}`;
-  const cnyStr = `${sign}¥${fmtMoneyCore(usd * rate)}`;
+  const snappedUsd = Math.abs(usd) < 0.00005 ? 0 : usd;
+  const cny = snappedUsd * rate;
+  const snappedCny = Math.abs(cny) < 0.00005 ? 0 : cny;
+  const usdStr = `${snappedUsd < 0 ? '-' : ''}$${fmtMoneyCore(snappedUsd)}`;
+  const cnyStr = `${snappedCny < 0 ? '-' : ''}¥${fmtMoneyCore(snappedCny)}`;
   if (currency === 'usd') return usdStr;
   if (currency === 'cny') return cnyStr;
   return `${usdStr} (${cnyStr})`;
@@ -170,9 +181,13 @@ function padRow(left, right, width = 46) {
 }
 
 function truncateText(text, maxChars = 28) {
-  const str = String(text || '');
-  if (str.length <= maxChars) return str;
-  return `${str.slice(0, Math.max(4, maxChars - 1))}…`;
+  const clean = String(text || '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const points = Array.from(clean);
+  if (points.length <= maxChars) return clean;
+  return `${points.slice(0, Math.max(4, maxChars - 1)).join('')}…`;
 }
 
 function receiptTitleForScope(scope) {
@@ -206,10 +221,18 @@ export function renderReceiptAscii(
   const issuedDisplay = formatZhDateTime(receipt.generatedAtMs || Date.now());
   const rate = Number.isFinite(Number(usdToCny)) && Number(usdToCny) > 0 ? Number(usdToCny) : 7;
 
+  const subtitleTag =
+    receipt.scope === 'week'
+      ? 'WEEKLY RECEIPT'
+      : receipt.scope === 'month'
+        ? 'MONTHLY RECEIPT'
+        : 'DAILY RECEIPT';
+  const emptyText = receipt.scope === 'day' ? '(当日暂无消费记录)' : '(该时段暂无消费记录)';
+
   const lines = [
     '================================================',
     `                  ${title}`,
-    '              AI TURN METER · DAILY RECEIPT',
+    `              AI TURN METER · ${subtitleTag}`,
     '               由 AI Turn Meter 统计',
     '',
     padRow('单号', receipt.receiptNo || '-', W),
@@ -242,8 +265,9 @@ export function renderReceiptAscii(
     lines.push(padRow('AGENT / 模型', '费用', W));
     lines.push('');
     for (const ag of receipt.agentBreakdown) {
-      lines.push(padRow(`■ ${ag.label}`, ag.priced ? fmtLine(ag.estimatedCostUsd) : '未定价', W));
-      for (const m of ag.models.slice(0, 8)) {
+      lines.push(padRow(`■ ${truncateText(ag.label, 28)}`, ag.priced ? fmtLine(ag.estimatedCostUsd) : '未定价', W));
+      const agModels = Array.isArray(ag.models) ? ag.models.slice(0, 8) : [];
+      for (const m of agModels) {
         lines.push(padRow(`  • ${truncateText(m.label, 28)}`, m.priced ? fmtLine(m.estimatedCostUsd) : '未定价', W));
       }
       lines.push('');
@@ -253,7 +277,7 @@ export function renderReceiptAscii(
     lines.push('');
     const items = Array.isArray(receipt.items) ? receipt.items : [];
     if (items.length === 0) {
-      lines.push('  (当日暂无消费记录)');
+      lines.push(`  ${emptyText}`);
     } else {
       items.slice(0, 14).forEach((item, idx) => {
         const name =
@@ -277,7 +301,7 @@ export function renderReceiptAscii(
       W
     )
   );
-  if (totals.cacheSavingsUsd > 0) {
+  if (typeof totals.cacheSavingsUsd === 'number' && totals.cacheSavingsUsd >= 0.00005) {
     lines.push(padRow('缓存节省', fmt(totals.cacheSavingsUsd), W));
   }
   if (currency !== 'usd') {
@@ -294,6 +318,8 @@ export function renderReceiptAscii(
 
 function escapeXml(str) {
   return String(str ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -349,7 +375,8 @@ export function renderReceiptSvg(
   let ledgerHeight = 36;
   if (useHierarchy) {
     for (const ag of agents) {
-      ledgerHeight += 28 + ag.models.slice(0, 8).length * 22 + 12;
+      const agModels = Array.isArray(ag.models) ? ag.models.slice(0, 8) : [];
+      ledgerHeight += 28 + agModels.length * 22 + 12;
     }
   } else if (flatItems.length === 0) {
     ledgerHeight += 36;
@@ -477,14 +504,15 @@ export function renderReceiptSvg(
   if (useHierarchy) {
     for (const ag of agents) {
       parts.push(`<circle cx="${padX + 5}" cy="${y - 4}" r="4" fill="${ink}"/>`);
-      addText(padX + 16, y, ag.label, { size: 12.5, weight: 700 });
+      addText(padX + 16, y, truncateText(ag.label, 24), { size: 12.5, weight: 700 });
       addText(rightX, y, ag.priced ? fmtSingle(ag.estimatedCostUsd) : '未定价', {
         size: 12.5,
         weight: 700,
         anchor: 'end',
       });
       y += 23;
-      for (const m of ag.models.slice(0, 8)) {
+      const agModels = Array.isArray(ag.models) ? ag.models.slice(0, 8) : [];
+      for (const m of agModels) {
         parts.push(`<circle cx="${padX + 20}" cy="${y - 3.5}" r="2.2" fill="${muted}"/>`);
         addText(padX + 30, y, truncateText(m.label, 24), { size: 11, fill: ink });
         addText(rightX, y, m.priced ? fmtSingle(m.estimatedCostUsd) : '未定价', {
@@ -497,7 +525,8 @@ export function renderReceiptSvg(
       y += 10;
     }
   } else if (flatItems.length === 0) {
-    addText(totalW / 2, y + 6, '当日暂无消费记录', { size: 11.5, fill: muted, anchor: 'middle', family: sans });
+    const svgEmpty = receipt.scope === 'day' ? '当日暂无消费记录' : '该时段暂无消费记录';
+    addText(totalW / 2, y + 6, svgEmpty, { size: 11.5, fill: muted, anchor: 'middle', family: sans });
     y += 32;
   } else {
     flatItems.forEach((item, idx) => {

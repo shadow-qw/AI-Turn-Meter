@@ -7,6 +7,8 @@ import Module from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { findReadyCdpPort, isCdpHttpReady } from '../packages/daemon/src/apps.mjs';
+import { createDockLauncher } from '../packages/daemon/src/dock-launcher.mjs';
 import {
   APP_LAUNCH_AGENT_LABEL,
   buildLaunchAgentPlist,
@@ -20,6 +22,7 @@ import {
   buildCleanLaunchEnv,
   formatDoctorReport,
   formatFingerprintOutput,
+  openPendingApps,
   openSingleApp,
   parseAppAutostartAction,
 } from '../packages/daemon/bin/cli.mjs';
@@ -317,6 +320,7 @@ test('cmdOpen strips AI_TURN_METER_STABLE_ROOT and AI_TURN_METER_NODE_BIN from c
   const openCalls = [];
   const ok = await openSingleApp('antigravity', {
     exitOnError: false,
+    restartIfRunning: false,
     baseEnv: dirtyEnv,
     resolveAppPathsFn: (spec) => ({
       ...spec,
@@ -328,7 +332,7 @@ test('cmdOpen strips AI_TURN_METER_STABLE_ROOT and AI_TURN_METER_NODE_BIN from c
     readRunningProcessArgsFn: () => [],
     isAppRunningFn: () => false,
     hasAppHelpersRunningFn: () => false,
-    isPortListeningFn: () => true,
+    isPortListeningFn: () => openCalls.length > 0,
     isCdpHttpReadyFn: async () => true,
     sleepFn: async () => {},
     execFileSyncFn: (cmd, args, opts) => {
@@ -339,11 +343,102 @@ test('cmdOpen strips AI_TURN_METER_STABLE_ROOT and AI_TURN_METER_NODE_BIN from c
   assert.equal(ok, true);
   assert.equal(openCalls.length, 1);
   assert.equal(openCalls[0].cmd, 'open');
-  assert.equal(openCalls[0].args[0], '-na');
+  assert.deepEqual(openCalls[0].args, ['-a', '/Applications/Antigravity.app', '--args', '--remote-debugging-port=47924']);
   assert.equal(openCalls[0].opts.env.AI_TURN_METER_STABLE_ROOT, undefined);
   assert.equal(openCalls[0].opts.env.AI_TURN_METER_NODE_BIN, undefined);
   assert.equal(openCalls[0].opts.env.AI_TURN_METER_MANAGED_BY, undefined);
   assert.equal(openCalls[0].opts.env.KEEP_ME, 'yes');
+});
+
+test('TPS launch focuses a running client, and batch restart skips closed and ready clients', async () => {
+  const calls = [];
+  let running = true;
+  let ready = false;
+  const options = {
+    exitOnError: false,
+    resolveAppPathsFn: (spec) => ({ ...spec, installed: true, appPath: '/Applications/ChatGPT.app' }),
+    isAppRunningFn: () => running,
+    hasAppHelpersRunningFn: () => false,
+    readRunningProcessArgsFn: () => ['--keep-flag'],
+    readActivePortFn: ({ port }) => ready ? port : null,
+    isPortListeningFn: () => ready,
+    isCdpHttpReadyFn: async () => ready,
+    sleepFn: async () => {},
+    execFileSyncFn: (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'osascript') running = false;
+      if (args[0] === '-gna') running = ready = true;
+    },
+  };
+
+  assert.equal(await openSingleApp('codex', { ...options, restartIfRunning: false }), true);
+  assert.deepEqual(calls.splice(0), [['open', ['-a', '/Applications/ChatGPT.app']]]);
+
+  assert.equal(await openSingleApp('codex', { ...options, onlyPending: true }), true);
+  assert.deepEqual(calls.splice(0).map(([cmd, args]) => [cmd, args[0]]), [['osascript', '-e'], ['open', '-gna']]);
+  assert.equal(await openSingleApp('codex', { ...options, onlyPending: true }), true);
+  running = false;
+  ready = false;
+  assert.equal(await openSingleApp('codex', { ...options, onlyPending: true }), true);
+  assert.deepEqual(calls, []);
+  assert.equal(await openSingleApp('codex', { ...options, restartIfRunning: false, withInline: false }), true);
+  assert.deepEqual(calls, [['open', ['-a', '/Applications/ChatGPT.app']]]);
+});
+
+test('Dock launchers are signed, reuse their path and preserve unrelated files', { skip: process.platform !== 'darwin' }, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'atm-dock-test-'));
+  const options = { directory, resolveClient: spec => ({ ...spec, appPath: directory }) };
+  try {
+    const app = createDockLauncher('cursor', options);
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', app]);
+    const script = execFileSync('/usr/bin/osadecompile', [app], { encoding: 'utf8' });
+    assert.match(script, /open cursor --no-restart --respect-settings/);
+    assert.equal(createDockLauncher('cursor', options), app);
+    const occupied = join(directory, 'Antigravity（胶囊）.app');
+    writeFileSync(occupied, 'user file');
+    assert.throws(() => createDockLauncher('antigravity', options), /同名文件/);
+    assert.equal(readFileSync(occupied, 'utf8'), 'user file');
+    assert.throws(() => createDockLauncher('invalid', options), /请选择/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('batch TPS restart honors display preferences and continues after a client fails', async () => {
+  const targets = [];
+  const result = await openPendingApps(['antigravity', 'codex', 'cursor', 'codebuddy', 'claude', 'antigravity'], {
+    config: { tools: { codebuddy: false }, inlineTools: { cursor: false } },
+    openApp: async (target, options) => {
+      targets.push(target);
+      assert.deepEqual(options, { exitOnError: false, onlyPending: true });
+      return target !== 'antigravity';
+    },
+  });
+  assert.equal(result, false);
+  assert.deepEqual(targets, ['antigravity', 'codex']);
+});
+
+test('CDP readiness rejects empty and unrelated targets and skips a stale active-port file', async () => {
+  let list = [];
+  const good = http.createServer((_req, res) => res.end(JSON.stringify(list)));
+  const stale = http.createServer((_req, res) => res.writeHead(401).end());
+  const work = mkdtempSync(join(tmpdir(), 'atm-target-readiness-'));
+  try {
+    const [port, stalePort] = await Promise.all([listenServer(good), listenServer(stale)]);
+    const portFile = join(work, 'DevToolsActivePort');
+    writeFileSync(portFile, `${stalePort}\n`);
+    const spec = { portFile, port };
+    const listening = new Set([port, stalePort]);
+    assert.equal(await findReadyCdpPort(spec, work, listening), null);
+    list = [
+      { type: 'page', url: 'about:blank', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/1` },
+      { type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: `ws://127.0.0.1:${stalePort}/devtools/page/2` },
+    ];
+    assert.equal(await isCdpHttpReady(port), false);
+    list.push({ type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/3` });
+    assert.equal(await findReadyCdpPort(spec, work, listening), port);
+  } finally {
+    await Promise.all([closeServer(good), closeServer(stale)]);
+    rmSync(work, { recursive: true, force: true });
+  }
 });
 
 test('cmdFingerprint prints one_click completely and surfaces daemon HTTP errors without offline fallback', async () => {

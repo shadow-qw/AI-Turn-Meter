@@ -6,23 +6,26 @@ import WebKit
 /// The plugin declares `auth` (loginUrl / cookieDomains / ...); the app only captures
 /// what the user's own interactive login produces and hands it to the local daemon.
 struct ExternalProviderAuthWebView: NSViewRepresentable {
+  let providerKey: String
   let auth: ExternalProviderAuth
   let manualCheckToken: Int
   let reloadToken: Int
   let onStatusChanged: (String) -> Void
   let onCaptured: ([String: Any]) -> Void
 
-  private static let userAgent =
+  static let userAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
   final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     var parent: ExternalProviderAuthWebView
     weak var webView: WKWebView?
     var didCapture = false
+    var finishedNavigation = false
     var lastManualToken = 0
     var lastReloadToken = 0
     var pollTimer: Timer?
     var popupWindows: [WKWebView: NSWindow] = [:]
+    var popupCloseObservers: [WKWebView: NSObjectProtocol] = [:]
 
     init(_ parent: ExternalProviderAuthWebView) {
       self.parent = parent
@@ -30,12 +33,23 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
       self.lastReloadToken = parent.reloadToken
     }
 
-    deinit { pollTimer?.invalidate() }
+    deinit {
+      pollTimer?.invalidate()
+      for obs in popupCloseObservers.values {
+        NotificationCenter.default.removeObserver(obs)
+      }
+      popupCloseObservers.removeAll()
+    }
 
     func closeAllPopups() {
+      for obs in popupCloseObservers.values {
+        NotificationCenter.default.removeObserver(obs)
+      }
+      popupCloseObservers.removeAll()
       for (popup, win) in popupWindows {
         popup.navigationDelegate = nil
         popup.uiDelegate = nil
+        win.contentView = nil
         win.close()
       }
       popupWindows.removeAll()
@@ -64,13 +78,6 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
       }
     }
 
-    func cookieAppliesForClear(_ cookie: HTTPCookie) -> Bool {
-      let cd = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-      return domains.contains { t in
-        cd == t || cd.hasSuffix("." + t)
-      }
-    }
-
     private func onTargetPage(_ url: URL?) -> Bool {
       guard let url = url, let host = url.host?.lowercased() else { return false }
       let hostOk = domains.contains { host == $0 || host.hasSuffix("." + $0) }
@@ -85,8 +92,8 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
     }
 
     func check(force: Bool) {
-      guard !didCapture, let wv = webView else { return }
-      guard force || onTargetPage(wv.url) else { return }
+      guard !didCapture, finishedNavigation, let wv = webView, !wv.isLoading,
+            let page = wv.url, force || onTargetPage(page) else { return }
       let store = wv.configuration.websiteDataStore.httpCookieStore
       let now = Date()
       store.getAllCookies { [weak self] all in
@@ -96,7 +103,7 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
           return self.cookieAppliesForRead(c) && notExpired && !c.value.isEmpty
         }
         var deduped: [String: HTTPCookie] = [:]
-        for c in rawCookies.sorted(by: { $0.domain.count < $1.domain.count || $0.path.count < $1.path.count }) {
+        for c in CookieUtils.sortCookiesBySpecificity(rawCookies) {
           deduped[c.name] = c
         }
         let cookies = Array(deduped.values).sorted { $0.name < $1.name }
@@ -115,7 +122,7 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
         for c in cookies { cookieMap[c.name] = c.value }
         let header = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         self.captureStorage(from: wv) { storage in
-          guard !self.didCapture else { return }
+          guard !self.didCapture, self.finishedNavigation, !wv.isLoading, wv.url == page else { return }
           self.didCapture = true
           var creds: [String: Any] = [
             "cookie": header,
@@ -162,6 +169,7 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
       guard webView === self.webView else { return }
+      finishedNavigation = false
       if let host = webView.url?.host {
         parent.onStatusChanged("正在打开 \(host)…")
       }
@@ -172,6 +180,7 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
         check(force: false)
         return
       }
+      finishedNavigation = true
       parent.onStatusChanged("请在下方完成登录；登录成功后将自动同步。")
       check(force: false)
     }
@@ -216,6 +225,22 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
         win.center()
         win.contentView = popup
         win.makeKeyAndOrderFront(nil)
+        let observer = NotificationCenter.default.addObserver(
+          forName: NSWindow.willCloseNotification,
+          object: win,
+          queue: .main
+        ) { [weak self, weak popup, weak win] _ in
+          if let popup = popup {
+            if let obs = self?.popupCloseObservers.removeValue(forKey: popup) {
+              NotificationCenter.default.removeObserver(obs)
+            }
+            self?.popupWindows.removeValue(forKey: popup)
+            popup.navigationDelegate = nil
+            popup.uiDelegate = nil
+          }
+          win?.contentView = nil
+        }
+        popupCloseObservers[popup] = observer
         popupWindows[popup] = win
         return popup
       }
@@ -223,9 +248,13 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
     }
 
     func webViewDidClose(_ webView: WKWebView) {
+      if let obs = popupCloseObservers.removeValue(forKey: webView) {
+        NotificationCenter.default.removeObserver(obs)
+      }
       if let win = popupWindows.removeValue(forKey: webView) {
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        win.contentView = nil
         win.close()
       }
     }
@@ -233,30 +262,35 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+  private static var inMemoryStores: [String: WKWebsiteDataStore] = [:]
+
+  static func isolatedDataStore(for providerKey: String) -> WKWebsiteDataStore {
+    if #available(macOS 14.0, *) {
+      return WKWebsiteDataStore(forIdentifier: CookieUtils.deterministicUUID(for: "ext-provider:\(providerKey)"))
+    }
+    if let store = inMemoryStores[providerKey] { return store }
+    let store = WKWebsiteDataStore.nonPersistent()
+    inMemoryStores[providerKey] = store
+    return store
+  }
+
   func makeNSView(context: Context) -> WKWebView {
     let cfg = WKWebViewConfiguration()
-    cfg.websiteDataStore = .default()
+    cfg.websiteDataStore = Self.isolatedDataStore(for: providerKey)
     let wv = WKWebView(frame: .zero, configuration: cfg)
     wv.customUserAgent = Self.userAgent
     wv.navigationDelegate = context.coordinator
     wv.uiDelegate = context.coordinator
     context.coordinator.webView = wv
-    context.coordinator.startPolling()
 
-    guard let raw = auth.loginUrl, let target = URL(string: raw) else { return wv }
-    // Drop stale exact/subdomain target cookies so re-login re-authenticates without wiping shared parent SSO cookies.
-    let store = cfg.websiteDataStore.httpCookieStore
-    store.getAllCookies { cookies in
-      let stale = cookies.filter { context.coordinator.cookieAppliesForClear($0) }
-      let group = DispatchGroup()
-      for c in stale {
-        group.enter()
-        store.delete(c) { group.leave() }
-      }
-      group.notify(queue: .main) {
-        wv.load(URLRequest(url: target))
-      }
+    guard let raw = auth.loginUrl,
+          let target = URL(string: raw),
+          CookieUtils.isAllowedExternalUrl(target) else {
+      context.coordinator.parent.onStatusChanged("插件登录地址无效（仅支持 HTTPS 或本机回环地址）。")
+      return wv
     }
+    context.coordinator.startPolling()
+    wv.load(URLRequest(url: target))
     return wv
   }
 
@@ -270,17 +304,90 @@ struct ExternalProviderAuthWebView: NSViewRepresentable {
       context.coordinator.lastReloadToken = reloadToken
       if nsView.url != nil {
         nsView.reload()
-      } else if let raw = auth.loginUrl, let target = URL(string: raw) {
+      } else if let raw = auth.loginUrl,
+                let target = URL(string: raw),
+                CookieUtils.isAllowedExternalUrl(target) {
         nsView.load(URLRequest(url: target))
       }
     }
   }
 
   static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+    coordinator.didCapture = true
     coordinator.stopPolling()
     coordinator.closeAllPopups()
     nsView.navigationDelegate = nil
     nsView.uiDelegate = nil
+  }
+}
+
+/// Give the provider's existing browser session one normal navigation through SSO.
+/// Interactive challenges stay in the login sheet, which the user can open explicitly.
+@MainActor
+final class ProviderSessionResume: NSObject, WKNavigationDelegate {
+  private let dashboard: URL
+  private let webView: WKWebView
+  private var deadline: Task<Void, Never>?
+  private var completion: (([String: String]?) -> Void)?
+
+  init(key: String, dashboard: URL) {
+    self.dashboard = dashboard
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = ExternalProviderAuthWebView.isolatedDataStore(for: key)
+    webView = WKWebView(frame: .zero, configuration: config)
+    super.init()
+    webView.customUserAgent = ExternalProviderAuthWebView.userAgent
+    webView.navigationDelegate = self
+  }
+
+  func start(completion: @escaping ([String: String]?) -> Void) {
+    self.completion = completion
+    deadline = Task { [weak self] in
+      do { try await Task.sleep(nanoseconds: 12_000_000_000) } catch { return }
+      self?.finish(nil)
+    }
+    webView.load(URLRequest(url: dashboard, cachePolicy: .reloadIgnoringLocalCacheData))
+  }
+
+  func cancel() {
+    completion = nil
+    finish(nil)
+  }
+
+  private func finish(_ cookies: [String: String]?) {
+    let callback = completion
+    completion = nil
+    deadline?.cancel()
+    deadline = nil
+    webView.navigationDelegate = nil
+    webView.stopLoading()
+    callback?(cookies)
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    guard let page = webView.url, let host = dashboard.host?.lowercased(),
+          page.scheme == dashboard.scheme, page.host?.lowercased() == host,
+          page.port == dashboard.port, page.path == dashboard.path else { return }
+    let now = Date()
+    webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+      guard let self, self.completion != nil, !webView.isLoading, webView.url == page else { return }
+      var values: [String: String] = [:]
+      for cookie in CookieUtils.sortCookiesBySpecificity(cookies) {
+        let domain = cookie.domain.lowercased()
+        let cookieHost = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard host == cookieHost || (domain.hasPrefix(".") && host.hasSuffix("." + cookieHost)),
+              cookie.path == "/" || page.path == cookie.path ||
+                page.path.hasPrefix(cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/"),
+              !cookie.isSecure || page.scheme == "https",
+              (cookie.expiresDate ?? .distantFuture) > now, !cookie.value.isEmpty else { continue }
+        values[cookie.name] = cookie.value
+      }
+      self.finish(values.isEmpty ? nil : values)
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    if (error as NSError).code != NSURLErrorCancelled { finish(nil) }
   }
 }
 
@@ -336,6 +443,7 @@ struct ExternalProviderLoginSheetView: View {
 
       if let auth = meta?.auth, auth.isWebCookie {
         ExternalProviderAuthWebView(
+          providerKey: key,
           auth: auth,
           manualCheckToken: manualCheckToken,
           reloadToken: reloadToken,

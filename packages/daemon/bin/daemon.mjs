@@ -4,7 +4,7 @@ import { needsExperimentalSqliteFlag } from '../src/installer.mjs';
 
 const hasSqliteFlag =
   process.execArgv.includes('--experimental-sqlite') ||
-  String(process.env.NODE_OPTIONS || '').includes('--experimental-sqlite');
+  /(?:^|\s)--experimental-sqlite(?:\s|$)/.test(String(process.env.NODE_OPTIONS || ''));
 
 if (
   needsExperimentalSqliteFlag(process.versions.node) &&
@@ -19,14 +19,20 @@ if (
       env: { ...process.env, AI_TURN_METER_SQLITE_REEXEC: '1' },
     }
   );
+  const signalHandlers = new Map();
   for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => {
+    const handler = () => {
       try {
         child.kill(sig);
       } catch {}
-    });
+    };
+    signalHandlers.set(sig, handler);
+    process.on(sig, handler);
   }
   child.on('exit', (code, signal) => {
+    for (const [sig, handler] of signalHandlers) {
+      process.off(sig, handler);
+    }
     if (signal) process.kill(process.pid, signal);
     process.exit(code ?? 1);
   });
@@ -35,7 +41,13 @@ if (
 
   const args = new Set(process.argv.slice(2));
   const portArg = process.argv.find((a) => a.startsWith('--port='));
-  const port = portArg ? Number(portArg.split('=')[1]) : Number(process.env.AI_TURN_METER_PORT || 47831);
+  const rawPort = portArg ? portArg.slice('--port='.length) : (process.env.AI_TURN_METER_PORT || '47831');
+  const parsedPort = Number(rawPort);
+  if (portArg && (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
+    console.error(`[ai-turn-meter] invalid --port value: ${rawPort}`);
+    process.exit(1);
+  }
+  const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 47831;
 
   const ts = () => new Date().toISOString();
 

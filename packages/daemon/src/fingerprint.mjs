@@ -44,6 +44,7 @@ export function computeJsDivergence(distA, distB) {
     sumA += Math.max(0, Number(distA?.[k]) || 0);
     sumB += Math.max(0, Number(distB?.[k]) || 0);
   }
+  if (sumA <= 0 && sumB <= 0) return 0;
   if (sumA <= 0 || sumB <= 0) return 1;
 
   let klAM = 0;
@@ -85,16 +86,32 @@ export function normalizeSingleTokenAnswer(raw, kind = 'word') {
  * @param {{ days?: number, tool?: string | null, nowMs?: number }} [opts]
  */
 export function analyzePassiveTelemetry(store, { days = 7, tool = null, nowMs = Date.now() } = {}) {
-  const sinceMs = nowMs - Math.max(1, Number(days) || 7) * 86_400_000;
+  const safeDays = Math.max(1, Number(days) || 7);
+  const minuteBucket = Math.floor(nowMs / 60_000);
+  const cacheKey = `${store.writeGeneration ?? 0}|${safeDays}|${tool || ''}|${minuteBucket}`;
+  if (store._passiveTelemetryCache instanceof Map) {
+    const cached = store._passiveTelemetryCache.get(cacheKey);
+    if (cached && Math.abs(nowMs - cached.scannedAtMs) < 30_000) {
+      return { ...cached, scannedAtMs: nowMs };
+    }
+  }
+
+  const sinceMs = nowMs - safeDays * 86_400_000;
   const rawRows = tool
     ? store.db
         .prepare(
-          `SELECT * FROM turns WHERE tool = ? AND completed_at_ms >= ? AND COALESCE(host, '') NOT IN ('cursor-cloud', 'antigravity-subagent') ORDER BY completed_at_ms ASC`
+          `SELECT tool, host, session_id, model, completed_at_ms, output_tokens, thinking_tokens, tps
+           FROM turns
+           WHERE tool = ? AND completed_at_ms >= ? AND host NOT IN ('cursor-cloud', 'antigravity-subagent')
+           ORDER BY completed_at_ms ASC`
         )
         .all(tool, sinceMs)
     : store.db
         .prepare(
-          `SELECT * FROM turns WHERE completed_at_ms >= ? AND COALESCE(host, '') NOT IN ('cursor-cloud', 'antigravity-subagent') ORDER BY completed_at_ms ASC`
+          `SELECT tool, host, session_id, model, completed_at_ms, output_tokens, thinking_tokens, tps
+           FROM turns
+           WHERE completed_at_ms >= ? AND host NOT IN ('cursor-cloud', 'antigravity-subagent')
+           ORDER BY completed_at_ms ASC`
         )
         .all(sinceMs);
 
@@ -154,7 +171,15 @@ export function analyzePassiveTelemetry(store, { days = 7, tool = null, nowMs = 
   baselines.sort((a, b) => b.turnCount - a.turnCount);
 
   const anomalies = [];
-  const recentRows = rawRows.slice(-80);
+  const startIdx = Math.max(0, rawRows.length - 80);
+  for (let i = 0; i < startIdx; i += 1) {
+    const prevRow = rawRows[i];
+    const m = prevRow.model || 'unknown';
+    if (m !== 'unknown') {
+      sessionModels.set(`${prevRow.tool}\0${prevRow.session_id}`, m);
+    }
+  }
+  const recentRows = rawRows.slice(startIdx);
   for (const r of recentRows) {
     const model = r.model || 'unknown';
     const b = baselineIndex.get(`${r.tool}\0${model}`);
@@ -244,7 +269,7 @@ export function analyzePassiveTelemetry(store, { days = 7, tool = null, nowMs = 
 
   anomalies.sort((a, b) => b.completedAtMs - a.completedAtMs);
 
-  const tools = ['codex', 'antigravity', 'cursor', 'codebuddy'];
+  const tools = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy'];
   const byTool = {};
   for (const t of tools) {
     const tRows = rawRows.filter((r) => r.tool === t);
@@ -277,7 +302,7 @@ export function analyzePassiveTelemetry(store, { days = 7, tool = null, nowMs = 
         ? 'healthy'
         : 'insufficient_data';
 
-  return {
+  const res = {
     scannedAtMs: nowMs,
     days,
     totalTurnsScanned: rawRows.length,
@@ -286,6 +311,14 @@ export function analyzePassiveTelemetry(store, { days = 7, tool = null, nowMs = 
     baselines: baselines.slice(0, 24),
     anomalies: anomalies.slice(0, 30),
   };
+  if (!(store._passiveTelemetryCache instanceof Map)) {
+    store._passiveTelemetryCache = new Map();
+  }
+  if (store._passiveTelemetryCache.size >= 16) {
+    store._passiveTelemetryCache.clear();
+  }
+  store._passiveTelemetryCache.set(cacheKey, res);
+  return res;
 }
 
 /**
@@ -379,11 +412,21 @@ export function inspectLocalCodexConfig(codexHome = process.env.CODEX_HOME?.trim
     }
   }
 
-  // Never send official ChatGPT OAuth token or ChatGPT-Account-Id to a custom third-party providerBaseUrl.
-  const accessToken = providerBaseUrl ? null : rawAccessToken;
-  const accountId = providerBaseUrl ? null : rawAccountId;
-
   const { baseUrl: chatgptBaseUrl } = resolveCodexUsageUrl(codexHome, configText);
+  let allowOauth = false;
+  if (!providerBaseUrl && chatgptBaseUrl) {
+    try {
+      const host = new URL(chatgptBaseUrl).hostname.toLowerCase();
+      allowOauth =
+        host === 'chatgpt.com' ||
+        host.endsWith('.chatgpt.com') ||
+        host === 'chat.openai.com' ||
+        host === 'api.openai.com';
+    } catch {}
+  }
+  // Never send official ChatGPT OAuth token or ChatGPT-Account-Id to a custom third-party host.
+  const accessToken = allowOauth ? rawAccessToken : null;
+  const accountId = allowOauth ? rawAccountId : null;
   const effectiveBaseUrl = providerBaseUrl || (accessToken ? `${chatgptBaseUrl}/codex` : 'https://api.openai.com/v1');
   const authMode = providerBaseUrl
     ? apiKey
@@ -411,6 +454,43 @@ export function inspectLocalCodexConfig(codexHome = process.env.CODEX_HOME?.trim
     accountId,
     apiKey,
   };
+}
+
+export function validateEndpointBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, error: 'Base URL 不能为空' };
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') {
+      return { ok: false, error: '仅支持 http:// 或 https:// 协议的端点地址' };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === '169.254.169.254' ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata'
+    ) {
+      return { ok: false, error: '不支持该端点主机地址' };
+    }
+    return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
+  } catch {
+    return { ok: false, error: '无效的端点 Base URL' };
+  }
+}
+
+const LIGHTWEIGHT_QUALIFIER_RE = /(?:^|-)(mini|nano|lite|haiku|flash|small)(?:-|$)/;
+
+export function modelsMatchSlug(requested, actual) {
+  const reqNorm = String(requested || '').trim().toLowerCase();
+  const actNorm = String(actual || '').trim().toLowerCase();
+  if (!reqNorm || !actNorm) return true;
+  const actQual = actNorm.match(LIGHTWEIGHT_QUALIFIER_RE)?.[1] || null;
+  const reqQual = reqNorm.match(LIGHTWEIGHT_QUALIFIER_RE)?.[1] || null;
+  if (actQual && actQual !== reqQual) return false;
+  return actNorm.includes(reqNorm) || reqNorm.includes(actNorm);
 }
 
 /**
@@ -444,7 +524,11 @@ async function callModelOnce(
   { protocol = 'openai', baseUrl, apiKey, accessToken, accountId, model, prompt, maxTokens = 160, temperature = 0, wireApi = 'chat', timeoutMs = 20000 },
   fetchImpl = globalThis.fetch
 ) {
-  const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
+  const validatedUrl = validateEndpointBaseUrl(String(baseUrl || ''));
+  if (!validatedUrl.ok) {
+    throw new Error(validatedUrl.error);
+  }
+  const cleanBase = validatedUrl.url;
   const token = apiKey || accessToken || '';
   if (!cleanBase || !token) {
     throw new Error('缺少端点 Base URL 或鉴权密钥（API Key / Token）');
@@ -578,14 +662,18 @@ async function callModelOnce(
         }
         if (ev?.type === 'response.output_text.delta' && typeof ev.delta === 'string') {
           deltas.push(ev.delta);
+        } else if (typeof ev?.choices?.[0]?.delta?.content === 'string') {
+          deltas.push(ev.choices[0].delta.content);
         } else if (ev?.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
           completedText = ev.text;
         } else if (ev?.type === 'response.completed' && Array.isArray(ev?.response?.output)) {
           if (ev.response.model) responseModel = ev.response.model;
           const pieces = [];
           for (const item of ev.response.output) {
+            if (item?.type && item.type !== 'message') continue;
             if (Array.isArray(item?.content)) {
               for (const c of item.content) {
+                if (c?.type && c.type !== 'output_text' && c.type !== 'text') continue;
                 if (typeof c?.text === 'string') pieces.push(c.text);
               }
             }
@@ -601,8 +689,10 @@ async function callModelOnce(
     } else if (Array.isArray(json?.output)) {
       const pieces = [];
       for (const item of json.output) {
+        if (item?.type && item.type !== 'message') continue;
         if (Array.isArray(item?.content)) {
           for (const c of item.content) {
+            if (c?.type && c.type !== 'output_text' && c.type !== 'text') continue;
             if (typeof c?.text === 'string') pieces.push(c.text);
           }
         }
@@ -655,7 +745,7 @@ export function evaluateCodexProtocolSignals({
   const actNorm = normalizeSlug(actualModel);
 
   let modelMismatch = false;
-  if (reqNorm && actNorm && !actNorm.includes(reqNorm) && !reqNorm.includes(actNorm)) {
+  if (reqNorm && actNorm && !modelsMatchSlug(reqNorm, actNorm)) {
     modelMismatch = true;
     findings.push({
       severity: 'high',
@@ -1110,7 +1200,7 @@ export async function runQuickCapabilityProbes({
   const pctScore = Math.round((totalScore / maxScore) * 100);
   const reqNorm = String(conn?.model || '').trim().toLowerCase();
   const actNorm = String(responseModel || '').trim().toLowerCase();
-  const modelMismatch = Boolean(reqNorm && actNorm && !actNorm.includes(reqNorm) && !reqNorm.includes(actNorm));
+  const modelMismatch = Boolean(reqNorm && actNorm && !modelsMatchSlug(reqNorm, actNorm));
   const passedCount = results.filter((r) => r.passed).length;
   const avgLatencyMs = Math.round(latencySum / successCalls);
 
@@ -1394,6 +1484,7 @@ export async function runTokenDistributionFingerprint({
   const clampedTotal = Math.min(150, Math.max(10, Number(sampleCount) || 50));
   const perProbe = Math.max(2, Math.round(clampedTotal / SINGLE_TOKEN_PROBES.length));
 
+  const tokenMaxTokens = OPENAI_REASONING_MODEL_RE.test(String(conn?.model || '')) ? 64 : 6;
   const tasks = [];
   for (const probe of SINGLE_TOKEN_PROBES) {
     for (let i = 0; i < perProbe; i += 1) {
@@ -1403,7 +1494,7 @@ export async function runTokenDistributionFingerprint({
             {
               ...conn,
               prompt: probe.prompt,
-              maxTokens: 6,
+              maxTokens: tokenMaxTokens,
               temperature: 1.0,
               timeoutMs: 18000,
             },
@@ -1504,10 +1595,16 @@ export async function runTokenDistributionFingerprint({
     }
   }
 
+  const nonEmptySamples = okSamples.filter((s) => s.token && s.token !== '<empty>').length;
+  const minValidSamples = Math.max(3, Math.ceil(samples.length * 0.25));
   let verdict = 'baseline_recorded';
   let score = 100;
   let summary = '';
-  if (savedBaseline) {
+  if (okSamples.length < minValidSamples || nonEmptySamples === 0) {
+    verdict = 'insufficient_data';
+    score = null;
+    summary = `有效采样样本不足（仅 ${okSamples.length}/${samples.length} 成功，非空 ${nonEmptySamples}），无法可靠判定分布偏移`;
+  } else if (savedBaseline) {
     verdict = 'baseline_recorded';
     score = 100;
     summary = `已录制参考基线「${savedBaseline.name}」（成功采样 ${okSamples.length}/${samples.length} 次）`;

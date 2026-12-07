@@ -4,8 +4,25 @@ import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { isCodexOpenAiModel } from './adapters/codex.mjs';
 import { formatCacheRate, formatInlineSummary, formatTps, normalizeTurn, TOOL_LABELS } from './format.mjs';
-import { defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, sanitizeUsageBuckets } from './pricing.mjs';
+import { defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
 import { buildReceiptPunchlines, parseLocalDateRange } from './receipt.mjs';
+
+function currentTzSig() {
+  let tz = '';
+  try {
+    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch {}
+  return `${process.env.TZ || ''}|${tz}|${new Date(2025, 0, 1).getTimezoneOffset()}|${new Date(2025, 6, 1).getTimezoneOffset()}`;
+}
+
+function buildEnabledToolsKey(enabledTools) {
+  if (!enabledTools || typeof enabledTools !== 'object') return '';
+  return Object.entries(enabledTools)
+    .filter(([, enabled]) => enabled === false)
+    .map(([k]) => k)
+    .sort()
+    .join(',');
+}
 
 function setBoundedCache(map, key, val, maxSize = 16) {
   if (map.has(key)) map.delete(key);
@@ -162,6 +179,69 @@ function addTurnToAccumulator(acc, row, customRates) {
   }
 }
 
+function addCachedRowToAccumulator(acc, row) {
+  const totalIn = Number(row.total_input_tokens) || 0;
+  const uncachedIn = Number(row.uncached_input_tokens) || 0;
+  const cacheRead = Number(row.cache_read_tokens) || 0;
+  const cacheWrite = Number(row.cache_write_tokens) || 0;
+  const out = Number(row.output_tokens) || 0;
+  const thinking = Number(row.thinking_tokens) || 0;
+  const calls = Math.max(1, Number(row.call_count) || 1);
+  const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
+
+  acc.turnCount += 1;
+  acc.callCount += calls;
+  acc.totalInputTokens += totalIn;
+  acc.uncachedInputTokens += uncachedIn;
+  acc.cacheReadTokens += cacheRead;
+  acc.cacheWriteTokens += cacheWrite;
+  acc.outputTokens += out;
+  acc.thinkingTokens += thinking;
+  if (tps !== null && out > 0) {
+    acc.tpsOutputSum += out;
+    acc.tpsDurationSecSum += out / tps;
+  }
+
+  if (Number(row.cached_cost_priced) === 1) {
+    acc.pricedTurnCount += 1;
+    acc.estimatedCostUsd += Number(row.cached_cost_usd) || 0;
+    acc.cacheSavingsUsd += Number(row.cached_savings_usd) || 0;
+    if (Number(row.cached_cost_partial) === 1) acc.unpricedTurnCount += 1;
+  } else {
+    acc.unpricedTurnCount += 1;
+  }
+}
+
+function addRollupToAccumulator(acc, r) {
+  acc.turnCount += Number(r.turn_count) || 0;
+  acc.callCount += Number(r.call_count) || 0;
+  acc.totalInputTokens += Number(r.total_input_tokens) || 0;
+  acc.uncachedInputTokens += Number(r.uncached_input_tokens) || 0;
+  acc.cacheReadTokens += Number(r.cache_read_tokens) || 0;
+  acc.cacheWriteTokens += Number(r.cache_write_tokens) || 0;
+  acc.outputTokens += Number(r.output_tokens) || 0;
+  acc.thinkingTokens += Number(r.thinking_tokens) || 0;
+  acc.tpsOutputSum += Math.max(0, Number(r.tps_output_sum) || 0);
+  acc.tpsDurationSecSum += Math.max(0, Number(r.tps_duration_sec_sum) || 0);
+  acc.estimatedCostUsd += Math.max(0, Number(r.cost_usd_sum) || 0);
+  acc.cacheSavingsUsd += Math.max(0, Number(r.savings_usd_sum) || 0);
+  acc.pricedTurnCount += Number(r.priced_turn_count) || 0;
+  acc.unpricedTurnCount += Number(r.unpriced_turn_count) || 0;
+}
+
+function computeCachedCostFields(turnObj, customRates) {
+  const cost = estimateTurnCost(turnObj, customRates);
+  if (cost.priced && cost.costUsd !== null) {
+    return {
+      costUsd: cost.costUsd,
+      savingsUsd: cost.savingsUsd || 0,
+      priced: 1,
+      partial: cost.partial ? 1 : 0,
+    };
+  }
+  return { costUsd: 0, savingsUsd: 0, priced: 0, partial: 0 };
+}
+
 function finalizeAccumulator(acc) {
   const totalTokens = acc.totalInputTokens + acc.outputTokens;
   const cacheRatePct =
@@ -227,8 +307,11 @@ export class TurnStore {
     this.customPricingPath =
       customPricingPath !== undefined ? customPricingPath : dbPath === ':memory:' ? null : defaultCustomPricingPath();
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA temp_store = MEMORY;');
+    this.db.exec('PRAGMA cache_size = -32000;');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS turns (
         turn_uid TEXT PRIMARY KEY,
@@ -256,7 +339,13 @@ export class TurnStore {
         tps_method TEXT NOT NULL,
         reply_preview TEXT,
         explicit_cost_usd REAL,
-        usage_buckets_json TEXT
+        usage_buckets_json TEXT,
+        cached_cost_usd REAL NOT NULL DEFAULT 0,
+        cached_savings_usd REAL NOT NULL DEFAULT 0,
+        cached_cost_priced INTEGER NOT NULL DEFAULT 0,
+        cached_cost_partial INTEGER NOT NULL DEFAULT 0,
+        cached_pricing_sig TEXT NOT NULL DEFAULT '',
+        local_day TEXT NOT NULL DEFAULT ''
       );
 
       CREATE INDEX IF NOT EXISTS idx_turns_completed ON turns(completed_at_ms DESC);
@@ -448,6 +537,225 @@ export class TurnStore {
       this.db.exec('PRAGMA user_version = 4;');
     }
 
+    const turnCols = new Set(this.db.prepare('PRAGMA table_info(turns)').all().map((c) => c.name));
+    const rollupColumns = [
+      ['cached_cost_usd', 'ALTER TABLE turns ADD COLUMN cached_cost_usd REAL NOT NULL DEFAULT 0;'],
+      ['cached_savings_usd', 'ALTER TABLE turns ADD COLUMN cached_savings_usd REAL NOT NULL DEFAULT 0;'],
+      ['cached_cost_priced', 'ALTER TABLE turns ADD COLUMN cached_cost_priced INTEGER NOT NULL DEFAULT 0;'],
+      ['cached_cost_partial', 'ALTER TABLE turns ADD COLUMN cached_cost_partial INTEGER NOT NULL DEFAULT 0;'],
+      ['cached_pricing_sig', "ALTER TABLE turns ADD COLUMN cached_pricing_sig TEXT NOT NULL DEFAULT '';"],
+      ['local_day', "ALTER TABLE turns ADD COLUMN local_day TEXT NOT NULL DEFAULT '';"],
+    ];
+    for (const [colName, sql] of rollupColumns) {
+      if (!turnCols.has(colName)) {
+        try {
+          this.db.exec(sql);
+        } catch {
+          // Column already exists on initialized databases
+        }
+      }
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_turns_tool_host_excl_cloud_completed
+        ON turns(tool, completed_at_ms DESC)
+        WHERE host != 'cursor-cloud';
+      CREATE INDEX IF NOT EXISTS idx_turns_tool_workspace_completed
+        ON turns(tool, workspace_path, completed_at_ms DESC)
+        WHERE host != 'cursor-cloud' AND workspace_path IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_turns_tool_wshash_completed
+        ON turns(tool, workspace_hash, completed_at_ms DESC)
+        WHERE host != 'cursor-cloud' AND workspace_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_turns_unmaterialized
+        ON turns(turn_uid)
+        WHERE local_day = '';
+
+      CREATE TABLE IF NOT EXISTS daily_rollup (
+        local_day TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        model TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        call_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0,
+        uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+        tps_output_sum REAL NOT NULL DEFAULT 0,
+        tps_duration_sec_sum REAL NOT NULL DEFAULT 0,
+        cost_usd_sum REAL NOT NULL DEFAULT 0,
+        savings_usd_sum REAL NOT NULL DEFAULT 0,
+        priced_turn_count INTEGER NOT NULL DEFAULT 0,
+        unpriced_turn_count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (local_day, tool, model, workspace_path)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_daily_rollup_tool_day
+        ON daily_rollup(tool, local_day);
+
+      CREATE TRIGGER IF NOT EXISTS tr_turns_rollup_ai
+      AFTER INSERT ON turns
+      WHEN NEW.local_day != ''
+      BEGIN
+        INSERT INTO daily_rollup (
+          local_day, tool, model, workspace_path,
+          turn_count, call_count, total_input_tokens, uncached_input_tokens,
+          cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+          tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+          priced_turn_count, unpriced_turn_count
+        ) VALUES (
+          NEW.local_day,
+          NEW.tool,
+          COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown'),
+          COALESCE(TRIM(NEW.workspace_path), ''),
+          1,
+          MAX(1, COALESCE(NEW.call_count, 1)),
+          COALESCE(NEW.total_input_tokens, 0),
+          COALESCE(NEW.uncached_input_tokens, 0),
+          COALESCE(NEW.cache_read_tokens, 0),
+          COALESCE(NEW.cache_write_tokens, 0),
+          COALESCE(NEW.output_tokens, 0),
+          COALESCE(NEW.thinking_tokens, 0),
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) ELSE 0.0 END,
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) / NEW.tps ELSE 0.0 END,
+          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_cost_usd, 0.0) ELSE 0.0 END,
+          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_savings_usd, 0.0) ELSE 0.0 END,
+          CASE WHEN NEW.cached_cost_priced = 1 THEN 1 ELSE 0 END,
+          CASE WHEN NEW.cached_cost_priced = 0 OR NEW.cached_cost_partial = 1 THEN 1 ELSE 0 END
+        )
+        ON CONFLICT(local_day, tool, model, workspace_path) DO UPDATE SET
+          turn_count = daily_rollup.turn_count + excluded.turn_count,
+          call_count = daily_rollup.call_count + excluded.call_count,
+          total_input_tokens = daily_rollup.total_input_tokens + excluded.total_input_tokens,
+          uncached_input_tokens = daily_rollup.uncached_input_tokens + excluded.uncached_input_tokens,
+          cache_read_tokens = daily_rollup.cache_read_tokens + excluded.cache_read_tokens,
+          cache_write_tokens = daily_rollup.cache_write_tokens + excluded.cache_write_tokens,
+          output_tokens = daily_rollup.output_tokens + excluded.output_tokens,
+          thinking_tokens = daily_rollup.thinking_tokens + excluded.thinking_tokens,
+          tps_output_sum = daily_rollup.tps_output_sum + excluded.tps_output_sum,
+          tps_duration_sec_sum = daily_rollup.tps_duration_sec_sum + excluded.tps_duration_sec_sum,
+          cost_usd_sum = daily_rollup.cost_usd_sum + excluded.cost_usd_sum,
+          savings_usd_sum = daily_rollup.savings_usd_sum + excluded.savings_usd_sum,
+          priced_turn_count = daily_rollup.priced_turn_count + excluded.priced_turn_count,
+          unpriced_turn_count = daily_rollup.unpriced_turn_count + excluded.unpriced_turn_count;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS tr_turns_rollup_ad
+      AFTER DELETE ON turns
+      WHEN OLD.local_day != ''
+      BEGIN
+        UPDATE daily_rollup SET
+          turn_count = turn_count - 1,
+          call_count = call_count - MAX(1, COALESCE(OLD.call_count, 1)),
+          total_input_tokens = total_input_tokens - COALESCE(OLD.total_input_tokens, 0),
+          uncached_input_tokens = uncached_input_tokens - COALESCE(OLD.uncached_input_tokens, 0),
+          cache_read_tokens = cache_read_tokens - COALESCE(OLD.cache_read_tokens, 0),
+          cache_write_tokens = cache_write_tokens - COALESCE(OLD.cache_write_tokens, 0),
+          output_tokens = output_tokens - COALESCE(OLD.output_tokens, 0),
+          thinking_tokens = thinking_tokens - COALESCE(OLD.thinking_tokens, 0),
+          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) ELSE 0.0 END),
+          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) / OLD.tps ELSE 0.0 END),
+          cost_usd_sum = cost_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_cost_usd, 0.0) ELSE 0.0 END),
+          savings_usd_sum = savings_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_savings_usd, 0.0) ELSE 0.0 END),
+          priced_turn_count = priced_turn_count - (CASE WHEN OLD.cached_cost_priced = 1 THEN 1 ELSE 0 END),
+          unpriced_turn_count = unpriced_turn_count - (CASE WHEN OLD.cached_cost_priced = 0 OR OLD.cached_cost_partial = 1 THEN 1 ELSE 0 END)
+        WHERE local_day = OLD.local_day
+          AND tool = OLD.tool
+          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
+          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '');
+        DELETE FROM daily_rollup
+        WHERE local_day = OLD.local_day
+          AND tool = OLD.tool
+          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
+          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '')
+          AND turn_count <= 0;
+      END;
+
+      DROP TRIGGER IF EXISTS tr_turns_rollup_au_old;
+      DROP TRIGGER IF EXISTS tr_turns_rollup_au_new;
+      DROP TRIGGER IF EXISTS tr_turns_rollup_au;
+
+      CREATE TRIGGER tr_turns_rollup_au
+      AFTER UPDATE OF
+        tool, model, workspace_path, call_count, total_input_tokens, uncached_input_tokens,
+        cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, tps,
+        cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial, local_day
+      ON turns
+      BEGIN
+        UPDATE daily_rollup SET
+          turn_count = turn_count - 1,
+          call_count = call_count - MAX(1, COALESCE(OLD.call_count, 1)),
+          total_input_tokens = total_input_tokens - COALESCE(OLD.total_input_tokens, 0),
+          uncached_input_tokens = uncached_input_tokens - COALESCE(OLD.uncached_input_tokens, 0),
+          cache_read_tokens = cache_read_tokens - COALESCE(OLD.cache_read_tokens, 0),
+          cache_write_tokens = cache_write_tokens - COALESCE(OLD.cache_write_tokens, 0),
+          output_tokens = output_tokens - COALESCE(OLD.output_tokens, 0),
+          thinking_tokens = thinking_tokens - COALESCE(OLD.thinking_tokens, 0),
+          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) ELSE 0.0 END),
+          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) / OLD.tps ELSE 0.0 END),
+          cost_usd_sum = cost_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_cost_usd, 0.0) ELSE 0.0 END),
+          savings_usd_sum = savings_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_savings_usd, 0.0) ELSE 0.0 END),
+          priced_turn_count = priced_turn_count - (CASE WHEN OLD.cached_cost_priced = 1 THEN 1 ELSE 0 END),
+          unpriced_turn_count = unpriced_turn_count - (CASE WHEN OLD.cached_cost_priced = 0 OR OLD.cached_cost_partial = 1 THEN 1 ELSE 0 END)
+        WHERE OLD.local_day != ''
+          AND local_day = OLD.local_day
+          AND tool = OLD.tool
+          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
+          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '');
+        DELETE FROM daily_rollup
+        WHERE OLD.local_day != ''
+          AND local_day = OLD.local_day
+          AND tool = OLD.tool
+          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
+          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '')
+          AND turn_count <= 0;
+        INSERT INTO daily_rollup (
+          local_day, tool, model, workspace_path,
+          turn_count, call_count, total_input_tokens, uncached_input_tokens,
+          cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+          tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+          priced_turn_count, unpriced_turn_count
+        )
+        SELECT
+          NEW.local_day,
+          NEW.tool,
+          COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown'),
+          COALESCE(TRIM(NEW.workspace_path), ''),
+          1,
+          MAX(1, COALESCE(NEW.call_count, 1)),
+          COALESCE(NEW.total_input_tokens, 0),
+          COALESCE(NEW.uncached_input_tokens, 0),
+          COALESCE(NEW.cache_read_tokens, 0),
+          COALESCE(NEW.cache_write_tokens, 0),
+          COALESCE(NEW.output_tokens, 0),
+          COALESCE(NEW.thinking_tokens, 0),
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) ELSE 0.0 END,
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) / NEW.tps ELSE 0.0 END,
+          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_cost_usd, 0.0) ELSE 0.0 END,
+          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_savings_usd, 0.0) ELSE 0.0 END,
+          CASE WHEN NEW.cached_cost_priced = 1 THEN 1 ELSE 0 END,
+          CASE WHEN NEW.cached_cost_priced = 0 OR NEW.cached_cost_partial = 1 THEN 1 ELSE 0 END
+        FROM (SELECT 1)
+        WHERE NEW.local_day != ''
+        ON CONFLICT(local_day, tool, model, workspace_path) DO UPDATE SET
+          turn_count = daily_rollup.turn_count + excluded.turn_count,
+          call_count = daily_rollup.call_count + excluded.call_count,
+          total_input_tokens = daily_rollup.total_input_tokens + excluded.total_input_tokens,
+          uncached_input_tokens = daily_rollup.uncached_input_tokens + excluded.uncached_input_tokens,
+          cache_read_tokens = daily_rollup.cache_read_tokens + excluded.cache_read_tokens,
+          cache_write_tokens = daily_rollup.cache_write_tokens + excluded.cache_write_tokens,
+          output_tokens = daily_rollup.output_tokens + excluded.output_tokens,
+          thinking_tokens = daily_rollup.thinking_tokens + excluded.thinking_tokens,
+          tps_output_sum = daily_rollup.tps_output_sum + excluded.tps_output_sum,
+          tps_duration_sec_sum = daily_rollup.tps_duration_sec_sum + excluded.tps_duration_sec_sum,
+          cost_usd_sum = daily_rollup.cost_usd_sum + excluded.cost_usd_sum,
+          savings_usd_sum = daily_rollup.savings_usd_sum + excluded.savings_usd_sum,
+          priced_turn_count = daily_rollup.priced_turn_count + excluded.priced_turn_count,
+          unpriced_turn_count = daily_rollup.unpriced_turn_count + excluded.unpriced_turn_count;
+      END;
+    `);
+
     // Purge any legacy third-party gateway proxy turns (e.g. workbuddy/claude-opus-5.5) recorded under Codex.
     const codexModels = this.db.prepare(`SELECT DISTINCT model FROM turns WHERE tool = 'codex'`).all();
     const staleCodexModels = codexModels.map((r) => r.model).filter((m) => !isCodexOpenAiModel(m));
@@ -463,6 +771,7 @@ export class TurnStore {
     this._cardsCache = new Map();
     this._receiptCache = new Map();
     this._recentSessionsCache = new Map();
+    this._stateCache = new Map();
 
     this.upsertStmt = this.db.prepare(`
       INSERT INTO turns (
@@ -471,14 +780,18 @@ export class TurnStore {
         call_count, total_input_tokens, uncached_input_tokens,
         cache_read_tokens, cache_write_tokens, output_tokens,
         thinking_tokens, cache_rate_pct, duration_ms, model_active_ms,
-        ttft_ms, tps, tps_method, reply_preview, explicit_cost_usd, usage_buckets_json
+        ttft_ms, tps, tps_method, reply_preview, explicit_cost_usd, usage_buckets_json,
+        cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial,
+        cached_pricing_sig, local_day
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?
       )
       ON CONFLICT(turn_uid) DO UPDATE SET
         host = excluded.host,
@@ -521,8 +834,54 @@ export class TurnStore {
         END,
         reply_preview = COALESCE(excluded.reply_preview, turns.reply_preview),
         explicit_cost_usd = COALESCE(excluded.explicit_cost_usd, turns.explicit_cost_usd),
-        usage_buckets_json = COALESCE(excluded.usage_buckets_json, turns.usage_buckets_json)
+        usage_buckets_json = COALESCE(excluded.usage_buckets_json, turns.usage_buckets_json),
+        cached_cost_usd = excluded.cached_cost_usd,
+        cached_savings_usd = excluded.cached_savings_usd,
+        cached_cost_priced = excluded.cached_cost_priced,
+        cached_cost_partial = excluded.cached_cost_partial,
+        cached_pricing_sig = excluded.cached_pricing_sig,
+        local_day = excluded.local_day
     `);
+
+    this.cursorCloudBySessionStmt = this.db.prepare(
+      `SELECT turn_uid, completed_at_ms, total_input_tokens, output_tokens, explicit_cost_usd
+       FROM turns
+       WHERE tool = 'cursor' AND host = 'cursor-cloud' AND session_id = ?`
+    );
+    this.hasUnmaterializedStmt = this.db.prepare(
+      `SELECT 1 FROM turns WHERE local_day = '' LIMIT 1`
+    );
+    this.updateMaterializedStmt = this.db.prepare(
+      `UPDATE turns SET
+         cached_cost_usd = ?,
+         cached_savings_usd = ?,
+         cached_cost_priced = ?,
+         cached_cost_partial = ?,
+         cached_pricing_sig = ?,
+         local_day = ?
+       WHERE turn_uid = ?`
+    );
+    this.latestNonCloudByToolStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE tool = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`
+    );
+    this.latestAnyByToolStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE tool = ? ORDER BY completed_at_ms DESC LIMIT 1`
+    );
+    this.matchToolWsStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE tool = ? AND workspace_path = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`
+    );
+    this.matchToolHashStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE tool = ? AND workspace_hash = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`
+    );
+    this.matchToolStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE tool = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`
+    );
+    this.matchAnyWsStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE workspace_path = ? ORDER BY completed_at_ms DESC LIMIT 1`
+    );
+    this.matchAnyHashStmt = this.db.prepare(
+      `SELECT * FROM turns WHERE workspace_hash = ? ORDER BY completed_at_ms DESC LIMIT 1`
+    );
 
     this.getExistingStmt = this.db.prepare(`SELECT * FROM turns WHERE turn_uid = ?`);
 
@@ -574,13 +933,24 @@ export class TurnStore {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
 
+    this._materializedPricingSig = this.getMeta('rollup_pricing_sig') || null;
+    this._materializedTzSig = this.getMeta('rollup_tz_sig') || null;
+    if (!this._materializedPricingSig && !this.db.prepare('SELECT 1 FROM turns LIMIT 1').get()) {
+      const pSig = `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
+      const tzSig = currentTzSig();
+      this.setMeta('rollup_pricing_sig', pSig);
+      this.setMeta('rollup_tz_sig', tzSig);
+      this._materializedPricingSig = pSig;
+      this._materializedTzSig = tzSig;
+    }
+
     // A parser revision bump re-parses every session file; call ownership is rebuilt alongside it so
     // it follows the current rules (oldest-created file first). Keep ownership records whose source
     // files were already pruned from disk so surviving forks never re-claim deleted originals' calls.
     this.ingestResetPending = this.getMeta('ingest_parser_rev') !== String(INGEST_PARSER_REV);
     if (this.ingestResetPending && allowIngestReset) {
       if (this.getMeta('ingest_reset_cleared_rev') !== String(INGEST_PARSER_REV)) {
-        this.db.exec('BEGIN');
+        this.db.exec('BEGIN IMMEDIATE');
         try {
           const ownerFiles = this.db.prepare('SELECT DISTINCT file_path FROM call_owner').all();
           const delOwnerByFile = this.db.prepare('DELETE FROM call_owner WHERE file_path = ?');
@@ -627,11 +997,141 @@ export class TurnStore {
     `);
   }
 
+  getPricingSig(customRates = undefined) {
+    if (customRates !== undefined) {
+      return `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}:${customRates ? 'c' : 'd'}`;
+    }
+    return `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
+  }
+
+  _invalidateWriteCaches() {
+    this.writeGeneration += 1;
+    this._recentSessionsCache.clear();
+    this._stateCache.clear();
+  }
+
+  ensureRollupsReady(customRates = undefined) {
+    const pSig = `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
+    const tzSig = currentTzSig();
+    if (this._materializedPricingSig === null) {
+      this._materializedPricingSig = this.getMeta('rollup_pricing_sig') || '';
+    }
+    if (this._materializedTzSig === null) {
+      this._materializedTzSig = this.getMeta('rollup_tz_sig') || '';
+    }
+    const sigChanged = this._materializedPricingSig !== pSig || this._materializedTzSig !== tzSig;
+    const hasUnmat = !sigChanged && Boolean(this.hasUnmaterializedStmt.get());
+    if (!sigChanged && !hasUnmat) {
+      return;
+    }
+
+    const effectiveCustomRates =
+      customRates !== undefined
+        ? customRates
+        : this.customPricingPath
+          ? loadCustomPricing(this.customPricingPath)
+          : null;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (sigChanged) {
+        this.db.exec('DELETE FROM daily_rollup;');
+        const rows = this.db
+          .prepare(
+            `SELECT turn_uid, host, model, completed_at_ms, total_input_tokens,
+                    uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                    output_tokens, call_count, explicit_cost_usd, usage_buckets_json, local_day
+             FROM turns`
+          )
+          .all();
+        for (const r of rows) {
+          const buckets = sanitizeUsageBuckets(r.usage_buckets_json);
+          const cc = computeCachedCostFields(
+            {
+              host: r.host,
+              model: r.model,
+              completedAtMs: r.completed_at_ms,
+              totalInputTokens: Number(r.total_input_tokens) || 0,
+              uncachedInputTokens: Number(r.uncached_input_tokens) || 0,
+              cacheReadTokens: Number(r.cache_read_tokens) || 0,
+              cacheWriteTokens: Number(r.cache_write_tokens) || 0,
+              outputTokens: Number(r.output_tokens) || 0,
+              callCount: Math.max(1, Number(r.call_count) || 1),
+              explicitCostUsd: r.explicit_cost_usd,
+              usageBuckets: buckets,
+            },
+            effectiveCustomRates
+          );
+          const dayKey = toLocalDateKey(Number(r.completed_at_ms) || 0);
+          this.updateMaterializedStmt.run(
+            cc.costUsd,
+            cc.savingsUsd,
+            cc.priced,
+            cc.partial,
+            pSig,
+            dayKey,
+            r.turn_uid
+          );
+        }
+        this.setMeta('rollup_pricing_sig', pSig);
+        this.setMeta('rollup_tz_sig', tzSig);
+        this._materializedPricingSig = pSig;
+        this._materializedTzSig = tzSig;
+      } else {
+        const rows = this.db
+          .prepare(
+            `SELECT turn_uid, host, model, completed_at_ms, total_input_tokens,
+                    uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                    output_tokens, call_count, explicit_cost_usd, usage_buckets_json
+             FROM turns
+             WHERE local_day = ''`
+          )
+          .all();
+        for (const r of rows) {
+          const buckets = sanitizeUsageBuckets(r.usage_buckets_json);
+          const cc = computeCachedCostFields(
+            {
+              host: r.host,
+              model: r.model,
+              completedAtMs: r.completed_at_ms,
+              totalInputTokens: Number(r.total_input_tokens) || 0,
+              uncachedInputTokens: Number(r.uncached_input_tokens) || 0,
+              cacheReadTokens: Number(r.cache_read_tokens) || 0,
+              cacheWriteTokens: Number(r.cache_write_tokens) || 0,
+              outputTokens: Number(r.output_tokens) || 0,
+              callCount: Math.max(1, Number(r.call_count) || 1),
+              explicitCostUsd: r.explicit_cost_usd,
+              usageBuckets: buckets,
+            },
+            effectiveCustomRates
+          );
+          const dayKey = toLocalDateKey(Number(r.completed_at_ms) || 0);
+          this.updateMaterializedStmt.run(
+            cc.costUsd,
+            cc.savingsUsd,
+            cc.priced,
+            cc.partial,
+            pSig,
+            dayKey,
+            r.turn_uid
+          );
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    this._invalidateWriteCaches();
+  }
+
   /**
    * Insert or update a turn; returns `{ changed, record }`.
    * @param {object} rawTurn
+   * @param {{ enrich?: boolean, customRates?: Record<string, any> | null, pricingSig?: string, inTransaction?: boolean }} [opts]
    */
-  upsertTurn(rawTurn) {
+  upsertTurn(rawTurn, opts = {}) {
+    const enrich = opts.enrich !== false;
     const t = normalizeTurn(rawTurn);
     const prev = this.getExistingStmt.get(t.turnUid);
 
@@ -640,13 +1140,7 @@ export class TurnStore {
     // Bidirectional deduplication: if a local Cursor hook turn arrives after a cursor-cloud API event
     // for the same session, remove the overlapping cloud placeholder while preserving its billed explicitCostUsd.
     if (t.tool === 'cursor' && t.host !== 'cursor-cloud' && t.sessionId) {
-      const cloudRows = this.db
-        .prepare(
-          `SELECT turn_uid, completed_at_ms, total_input_tokens, output_tokens, explicit_cost_usd
-           FROM turns
-           WHERE tool = 'cursor' AND host = 'cursor-cloud' AND session_id = ?`
-        )
-        .all(t.sessionId);
+      const cloudRows = this.cursorCloudBySessionStmt.all(t.sessionId);
       if (cloudRows.length > 0) {
         let recoveredCost = 0;
         let hasRecoveredCost = false;
@@ -703,6 +1197,15 @@ export class TurnStore {
       t.tpsMethod !== 'streaming_decode' &&
       prev.output_tokens === t.outputTokens;
 
+    const customRates =
+      opts.customRates !== undefined
+        ? opts.customRates
+        : this.customPricingPath
+          ? loadCustomPricing(this.customPricingPath)
+          : null;
+    const pSig = opts.pricingSig || `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
+    const localDay = toLocalDateKey(t.completedAtMs);
+
     const changed =
       !prev ||
       prev.completed_at_ms !== t.completedAtMs ||
@@ -719,49 +1222,97 @@ export class TurnStore {
       (!preserveStreaming && t.model !== 'unknown' && prev.model !== t.model) ||
       (!prev.workspace_path && Boolean(t.workspacePath)) ||
       (resolvedExplicitCostUsd !== null && prev.explicit_cost_usd !== resolvedExplicitCostUsd) ||
-      (effectiveUsageBucketsJson !== null && prev.usage_buckets_json !== effectiveUsageBucketsJson);
-
-    if (changed) {
-      this.upsertStmt.run(
-        t.turnUid,
-        t.tool,
-        t.host,
-        t.sessionId,
-        t.turnId,
-        t.model,
-        t.workspacePath,
-        t.workspaceHash,
-        t.startedAtMs,
-        t.completedAtMs,
-        t.callCount,
-        t.totalInputTokens,
-        t.uncachedInputTokens,
-        t.cacheReadTokens,
-        t.cacheWriteTokens,
-        t.outputTokens,
-        t.thinkingTokens,
-        t.cacheRatePct,
-        t.durationMs,
-        t.modelActiveMs,
-        t.ttftMs,
-        t.tps,
-        t.tpsMethod,
-        t.replyPreview,
-        resolvedExplicitCostUsd,
-        effectiveUsageBucketsJson
-      );
-    }
-
-    if (matchedCloudUids.length > 0) {
-      const delCloudStmt = this.db.prepare(`DELETE FROM turns WHERE turn_uid = ?`);
-      for (const uid of matchedCloudUids) {
-        delCloudStmt.run(uid);
-      }
-    }
+      (effectiveUsageBucketsJson !== null && prev.usage_buckets_json !== effectiveUsageBucketsJson) ||
+      !prev.local_day ||
+      prev.cached_pricing_sig !== pSig;
 
     if (changed || matchedCloudUids.length > 0) {
-      this.writeGeneration += 1;
-      this._recentSessionsCache.clear();
+      const manageTx = !opts.inTransaction && !this.db.isTransaction;
+      if (manageTx) this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (changed) {
+          const effectiveModel = t.model !== 'unknown' ? t.model : prev ? prev.model : t.model;
+          const effectiveExplicitCost =
+            resolvedExplicitCostUsd !== null ? resolvedExplicitCostUsd : prev ? prev.explicit_cost_usd : null;
+          const effectiveBucketsObj =
+            effectiveUsageBucketsJson !== null
+              ? preserveBuckets
+                ? prevBuckets
+                : nextBuckets
+              : prevBuckets;
+          const cc = computeCachedCostFields(
+            {
+              host: t.host,
+              model: effectiveModel,
+              completedAtMs: t.completedAtMs,
+              totalInputTokens: t.totalInputTokens,
+              uncachedInputTokens: t.uncachedInputTokens,
+              cacheReadTokens: t.cacheReadTokens,
+              cacheWriteTokens: t.cacheWriteTokens,
+              outputTokens: t.outputTokens,
+              callCount: t.callCount,
+              explicitCostUsd: effectiveExplicitCost,
+              usageBuckets: effectiveBucketsObj,
+            },
+            customRates
+          );
+
+          this.upsertStmt.run(
+            t.turnUid,
+            t.tool,
+            t.host,
+            t.sessionId,
+            t.turnId,
+            t.model,
+            t.workspacePath,
+            t.workspaceHash,
+            t.startedAtMs,
+            t.completedAtMs,
+            t.callCount,
+            t.totalInputTokens,
+            t.uncachedInputTokens,
+            t.cacheReadTokens,
+            t.cacheWriteTokens,
+            t.outputTokens,
+            t.thinkingTokens,
+            t.cacheRatePct,
+            t.durationMs,
+            t.modelActiveMs,
+            t.ttftMs,
+            t.tps,
+            t.tpsMethod,
+            t.replyPreview,
+            resolvedExplicitCostUsd,
+            effectiveUsageBucketsJson,
+            cc.costUsd,
+            cc.savingsUsd,
+            cc.priced,
+            cc.partial,
+            pSig,
+            localDay
+          );
+        }
+
+        if (matchedCloudUids.length > 0) {
+          for (const uid of matchedCloudUids) {
+            this.deleteTurnStmt.run(uid);
+            this.deleteTurnSourceStmt.run(uid);
+          }
+        }
+        if (manageTx) this.db.exec('COMMIT');
+      } catch (err) {
+        if (manageTx) this.db.exec('ROLLBACK');
+        throw err;
+      }
+      this._invalidateWriteCaches();
+    }
+
+    if (!enrich) {
+      return {
+        changed: changed || matchedCloudUids.length > 0,
+        record: null,
+        turnUid: t.turnUid,
+      };
     }
 
     const mergedRow = prev ? (changed ? this.getExistingStmt.get(t.turnUid) : prev) : null;
@@ -771,16 +1322,56 @@ export class TurnStore {
         : t;
     return {
       changed: changed || matchedCloudUids.length > 0,
-      record: mergedRow ? this.rowToTurn(mergedRow) : this.enrichRecord(finalRecordInput),
+      record: mergedRow ? this.rowToTurn(mergedRow) : this.enrichRecord(finalRecordInput, { customRates }),
     };
   }
 
-  getPricingVersionTag() {
-    if (!this.customPricingPath || !existsSync(this.customPricingPath)) return 0;
+  /**
+   * Batch insert/update many turns in a single transaction.
+   * @param {Array<object>} rawTurns
+   * @param {{ enrichChanged?: boolean }} [opts]
+   */
+  upsertTurnsBatch(rawTurns, { enrichChanged = false } = {}) {
+    if (!Array.isArray(rawTurns) || rawTurns.length === 0) {
+      return { changedCount: 0, changedRecords: [], total: 0 };
+    }
+    const customRates = this.customPricingPath ? loadCustomPricing(this.customPricingPath) : null;
+    const pSig = `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
+    const changedUids = [];
+    let changedCount = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      return statSync(this.customPricingPath).mtimeMs || 0;
+      for (const raw of rawTurns) {
+        const res = this.upsertTurn(raw, {
+          enrich: false,
+          customRates,
+          pricingSig: pSig,
+          inTransaction: true,
+        });
+        if (res.changed) {
+          changedCount += 1;
+          if (enrichChanged && res.turnUid) changedUids.push(res.turnUid);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const changedRecords =
+      enrichChanged && changedUids.length > 0 ? this.getTurnsByUid(changedUids) : [];
+    return { changedCount, changedRecords, total: rawTurns.length };
+  }
+
+  getPricingVersionTag() {
+    if (!this.customPricingPath || !existsSync(this.customPricingPath)) return '0';
+    try {
+      const st = statSync(this.customPricingPath);
+      return `${st.mtimeMs || 0}:${st.size || 0}`;
     } catch {
-      return 0;
+      return '0';
     }
   }
 
@@ -939,7 +1530,7 @@ export class TurnStore {
   /** First file to contain a call owns it; later claims by other files are ignored. */
   claimCallKeys(filePath, callKeys) {
     if (!callKeys || callKeys.size === 0) return;
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const key of callKeys) this.claimCallStmt.run(key, filePath);
       this.db.exec('COMMIT');
@@ -973,7 +1564,7 @@ export class TurnStore {
   /** Codex counterpart of claimCallKeys: the first file to contain a call owns it. */
   claimCodexCallKeys(filePath, callKeys) {
     if (!callKeys || callKeys.size === 0) return;
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       const fileId = this._ingestFileId(filePath, { create: true });
       for (const key of callKeys) this.claimCodexCallStmt.run(key, fileId);
@@ -989,13 +1580,20 @@ export class TurnStore {
   deleteTurns(turnUids) {
     if (!Array.isArray(turnUids) || turnUids.length === 0) return 0;
     let removed = 0;
-    for (const uid of turnUids) {
-      removed += Number(this.deleteTurnStmt.run(uid).changes) || 0;
-      this.deleteTurnSourceStmt.run(uid);
+    const manageTx = !this.db.isTransaction;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const uid of turnUids) {
+        removed += Number(this.deleteTurnStmt.run(uid).changes) || 0;
+        this.deleteTurnSourceStmt.run(uid);
+      }
+      if (manageTx) this.db.exec('COMMIT');
+    } catch (err) {
+      if (manageTx) this.db.exec('ROLLBACK');
+      throw err;
     }
     if (removed > 0) {
-      this.writeGeneration += 1;
-      this._recentSessionsCache.clear();
+      this._invalidateWriteCaches();
     }
     return removed;
   }
@@ -1006,26 +1604,33 @@ export class TurnStore {
    */
   syncFileTurns(filePath, turnUids) {
     const keep = new Set(turnUids || []);
-    const stale = this.listFileTurnsStmt
-      .all(filePath)
-      .map((r) => r.turn_uid)
-      .filter((uid) => !keep.has(uid));
+    const existingRows = this.listFileTurnsStmt.all(filePath);
+    const existing = new Set(existingRows.map((r) => r.turn_uid));
+    const stale = [];
+    for (const uid of existing) {
+      if (!keep.has(uid)) stale.push(uid);
+    }
+    const toAdd = [];
+    for (const uid of keep) {
+      if (!existing.has(uid)) toAdd.push(uid);
+    }
+    if (stale.length === 0 && toAdd.length === 0) return 0;
+
     let removed = 0;
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const uid of stale) {
         removed += Number(this.deleteTurnStmt.run(uid).changes) || 0;
         this.deleteTurnSourceStmt.run(uid);
       }
-      for (const uid of keep) this.setTurnSourceStmt.run(uid, filePath);
+      for (const uid of toAdd) this.setTurnSourceStmt.run(uid, filePath);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
     if (removed > 0) {
-      this.writeGeneration += 1;
-      this._recentSessionsCache.clear();
+      this._invalidateWriteCaches();
     }
     return removed;
   }
@@ -1109,8 +1714,7 @@ export class TurnStore {
       .run();
     const removed = Number(info?.changes) || 0;
     if (removed > 0) {
-      this.writeGeneration += 1;
-      this._recentSessionsCache.clear();
+      this._invalidateWriteCaches();
     }
     return removed;
   }
@@ -1127,10 +1731,11 @@ export class TurnStore {
 
   deleteTurnByUid(turnUid) {
     if (typeof turnUid !== 'string' || !turnUid.trim()) return false;
-    const info = this.db.prepare(`DELETE FROM turns WHERE turn_uid = ?`).run(turnUid.trim());
+    const cleanUid = turnUid.trim();
+    const info = this.db.prepare(`DELETE FROM turns WHERE turn_uid = ?`).run(cleanUid);
     if (info && info.changes > 0) {
-      this.writeGeneration += 1;
-      this._recentSessionsCache.clear();
+      this.deleteTurnSourceStmt.run(cleanUid);
+      this._invalidateWriteCaches();
       return true;
     }
     return false;
@@ -1138,14 +1743,10 @@ export class TurnStore {
 
   getLatestByTool() {
     const tools = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy'];
-    const stmt = this.db.prepare(
-      `SELECT * FROM turns WHERE tool = ?
-       ORDER BY (CASE WHEN host = 'cursor-cloud' THEN 0 ELSE 1 END) DESC, completed_at_ms DESC LIMIT 1`
-    );
     const rawByTool = new Map();
     const rowsToEnrich = [];
     for (const tool of tools) {
-      const row = stmt.get(tool) || null;
+      const row = this.latestNonCloudByToolStmt.get(tool) || this.latestAnyByToolStmt.get(tool) || null;
       rawByTool.set(tool, row);
       if (row) rowsToEnrich.push(row);
     }
@@ -1159,7 +1760,7 @@ export class TurnStore {
     return result;
   }
 
-  getRecentTurns(limit = 20, tool = null, { excludeHosts = null } = {}) {
+  getRecentTurns(limit = 20, tool = null, { excludeHosts = null, sessionId = null } = {}) {
     const excluded = Array.isArray(excludeHosts)
       ? excludeHosts.filter((h) => typeof h === 'string' && h.length > 0)
       : [];
@@ -1168,6 +1769,10 @@ export class TurnStore {
     if (tool) {
       clauses.push('tool = ?');
       params.push(tool);
+    }
+    if (sessionId) {
+      clauses.push('session_id = ?');
+      params.push(sessionId);
     }
     if (excluded.length > 0) {
       clauses.push(`host NOT IN (${excluded.map(() => '?').join(', ')})`);
@@ -1178,6 +1783,23 @@ export class TurnStore {
       .prepare(`SELECT * FROM turns ${whereSql} ORDER BY completed_at_ms DESC LIMIT ?`)
       .all(...params, limit);
     return this.batchEnrichRows(rows);
+  }
+
+  getTurnsByUid(turnUids) {
+    if (!Array.isArray(turnUids) || turnUids.length === 0) return [];
+    const rowByUid = new Map();
+    const chunkSize = 500;
+    for (let i = 0; i < turnUids.length; i += chunkSize) {
+      const chunk = turnUids.slice(i, i + chunkSize).filter(Boolean);
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT * FROM turns WHERE turn_uid IN (${placeholders})`)
+        .all(...chunk);
+      for (const r of rows) rowByUid.set(r.turn_uid, r);
+    }
+    const orderedRows = turnUids.map((uid) => rowByUid.get(uid)).filter(Boolean);
+    return this.batchEnrichRows(orderedRows);
   }
 
   /**
@@ -1203,14 +1825,16 @@ export class TurnStore {
             .sort()
         : [];
     const titleMap = sessionTitles instanceof Map ? sessionTitles : null;
-    let parentEdgeCount = 0;
+    const parentEdges = [];
     if (titleMap) {
-      for (const entry of titleMap.values()) {
+      for (const [sid, entry] of titleMap.entries()) {
         if (typeof entry?.parentSessionId === 'string' && entry.parentSessionId.trim()) {
-          parentEdgeCount += 1;
+          parentEdges.push(`${sid}->${entry.parentSessionId.trim()}`);
         }
       }
     }
+    const parentEdgeCount = parentEdges.length;
+    const parentEdgeSig = parentEdgeCount > 0 ? parentEdges.sort().join('|') : '0';
 
     const resolveRootSessionId = (sTool, sid) => {
       if (sTool !== 'antigravity' || !titleMap || parentEdgeCount === 0) return sid;
@@ -1230,7 +1854,7 @@ export class TurnStore {
     };
 
     const pricingVer = this.getPricingVersionTag();
-    const cacheKey = `${this.writeGeneration}|${pricingVer}|${effectiveTool || ''}|${resolvedLimit}|${disabledTools.join(',')}|${parentEdgeCount}`;
+    const cacheKey = `${this.writeGeneration}|${pricingVer}|${effectiveTool || ''}|${resolvedLimit}|${disabledTools.join(',')}|${parentEdgeSig}`;
     const nowWallMs = Date.now();
 
     const applyOverlay = (baseItems) => {
@@ -1281,6 +1905,8 @@ export class TurnStore {
     ) {
       return applyOverlay(cached.items);
     }
+
+    this.ensureRollupsReady();
 
     const clauses = [];
     const params = [];
@@ -1368,7 +1994,8 @@ export class TurnStore {
             tool, host, session_id, model, workspace_path, completed_at_ms,
             call_count, total_input_tokens, uncached_input_tokens,
             cache_read_tokens, cache_write_tokens, output_tokens,
-            thinking_tokens, tps, reply_preview, explicit_cost_usd, usage_buckets_json
+            thinking_tokens, tps, reply_preview,
+            cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
            FROM turns
            WHERE ${pairClauses}
            ORDER BY completed_at_ms ASC, rowid ASC`
@@ -1389,8 +2016,6 @@ export class TurnStore {
       list.push(r);
     }
 
-    const customRates = this.customPricingPath ? loadCustomPricing(this.customPricingPath) : null;
-
     const baseItems = grouped.map((g) => {
       const sTool = g.tool;
       const sessionId = g.session_id;
@@ -1405,7 +2030,7 @@ export class TurnStore {
       let lastActiveAtMs = Number(g.last_active_at_ms) || 0;
 
       for (const row of sessionRows) {
-        addTurnToAccumulator(acc, row, customRates);
+        addCachedRowToAccumulator(acc, row);
         if (row.session_id !== sessionId) {
           subagentSet.add(row.session_id);
         }
@@ -1455,57 +2080,57 @@ export class TurnStore {
   getMatchForIde({ tool = null, workspacePath = null, workspaceHash = null } = {}) {
     if (tool) {
       if (workspacePath) {
-        const r = this.db
-          .prepare(
-            `SELECT * FROM turns WHERE tool = ? AND workspace_path = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`
-          )
-          .get(tool, workspacePath);
+        const r = this.matchToolWsStmt.get(tool, workspacePath);
         if (r) return this.rowToTurn(r);
       }
       if (workspaceHash) {
-        const r = this.db
-          .prepare(
-            `SELECT * FROM turns WHERE tool = ? AND workspace_hash = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`
-          )
-          .get(tool, workspaceHash);
+        const r = this.matchToolHashStmt.get(tool, workspaceHash);
         if (r) return this.rowToTurn(r);
       }
-      const r = this.db
-        .prepare(`SELECT * FROM turns WHERE tool = ? AND host != 'cursor-cloud' ORDER BY completed_at_ms DESC LIMIT 1`)
-        .get(tool);
+      const r = this.matchToolStmt.get(tool);
       return r ? this.rowToTurn(r) : null;
     }
 
     if (workspacePath) {
-      const r = this.db
-        .prepare(`SELECT * FROM turns WHERE workspace_path = ? ORDER BY completed_at_ms DESC LIMIT 1`)
-        .get(workspacePath);
+      const r = this.matchAnyWsStmt.get(workspacePath);
       if (r) return this.rowToTurn(r);
     }
     if (workspaceHash) {
-      const r = this.db
-        .prepare(`SELECT * FROM turns WHERE workspace_hash = ? ORDER BY completed_at_ms DESC LIMIT 1`)
-        .get(workspaceHash);
+      const r = this.matchAnyHashStmt.get(workspaceHash);
       if (r) return this.rowToTurn(r);
     }
     return this.getRecentTurns(1)[0] || null;
   }
 
   getTodaySummary(nowMs = Date.now(), tool = null, enabledTools = null) {
-    const startMs = startOfLocalDayMs(nowMs);
-    const customRates = this.customPricingPath ? loadCustomPricing(this.customPricingPath) : null;
-    const rawRows = tool
+    this.ensureRollupsReady();
+    const todayKey = toLocalDateKey(nowMs);
+    const rollupRows = tool
       ? this.db
-          .prepare(`SELECT * FROM turns WHERE tool = ? AND completed_at_ms >= ?`)
-          .all(tool, startMs)
+          .prepare(
+            `SELECT tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+                    cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+                    tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+                    priced_turn_count, unpriced_turn_count
+             FROM daily_rollup
+             WHERE tool = ? AND local_day = ?`
+          )
+          .all(tool, todayKey)
       : this.db
-          .prepare(`SELECT * FROM turns WHERE completed_at_ms >= ?`)
-          .all(startMs);
+          .prepare(
+            `SELECT tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+                    cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+                    tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+                    priced_turn_count, unpriced_turn_count
+             FROM daily_rollup
+             WHERE local_day = ?`
+          )
+          .all(todayKey);
     const rows =
-      !tool && enabledTools ? rawRows.filter((r) => enabledTools[r.tool] !== false) : rawRows;
+      !tool && enabledTools ? rollupRows.filter((r) => enabledTools[r.tool] !== false) : rollupRows;
     const acc = createUsageAccumulator();
     for (const row of rows) {
-      addTurnToAccumulator(acc, row, customRates);
+      addRollupToAccumulator(acc, row);
     }
     return finalizeAccumulator(acc);
   }
@@ -1524,14 +2149,15 @@ export class TurnStore {
     sessionTitles = null,
   } = {}) {
     const todayStartMs = startOfLocalDayMs(nowMs);
+    const parsedDays = Number(days);
     const resolvedDays =
       days === 'all' || days === 0 || days === '0' || days === null
         ? 0
-        : Math.max(1, Math.round(Number(days) || 7));
+        : Number.isFinite(parsedDays) && parsedDays > 0
+          ? Math.min(36500, Math.max(1, Math.round(parsedDays)))
+          : 7;
 
-    const enabledKey = ['codex', 'claude', 'cursor', 'antigravity', 'codebuddy']
-      .map((k) => (!enabledTools || enabledTools[k] !== false ? '1' : '0'))
-      .join('');
+    const enabledKey = buildEnabledToolsKey(enabledTools);
     const pricingVer = this.getPricingVersionTag();
     const localDayKey = toLocalDateKey(nowMs);
     const minuteBucket = Math.floor(nowMs / 60_000);
@@ -1540,6 +2166,8 @@ export class TurnStore {
     // them out of the per-minute cache bucket so all-history scans are not repeated every minute.
     const baseCacheKey = `${this.writeGeneration}|${pricingVer}|${localDayKey}|${resolvedDays}|${tool || ''}|${enabledKey}`;
     const cardsCacheKey = `${this.writeGeneration}|${pricingVer}|${localDayKey}|${minuteBucket}|${enabledKey}`;
+
+    this.ensureRollupsReady();
 
     let customRatesLoaded = false;
     let customRatesCache = null;
@@ -1641,6 +2269,7 @@ export class TurnStore {
     }
 
     let sinceMs = 0;
+    let sinceDayKey = null;
     if (resolvedDays > 0) {
       const nowDate = new Date(nowMs);
       sinceMs = new Date(
@@ -1648,18 +2277,26 @@ export class TurnStore {
         nowDate.getMonth(),
         nowDate.getDate() - (resolvedDays - 1)
       ).getTime();
+      sinceDayKey = toLocalDateKey(sinceMs);
     }
 
-    const customRates = getCustomRates();
-    const rawRows = tool
-      ? this.db
-          .prepare(`SELECT * FROM turns WHERE tool = ? AND completed_at_ms >= ? ORDER BY completed_at_ms ASC`)
-          .all(tool, sinceMs)
-      : this.db
-          .prepare(`SELECT * FROM turns WHERE completed_at_ms >= ? ORDER BY completed_at_ms ASC`)
-          .all(sinceMs);
+    const rollupRows = tool
+      ? sinceDayKey
+        ? this.db
+            .prepare(
+              `SELECT * FROM daily_rollup WHERE tool = ? AND local_day >= ? ORDER BY local_day ASC`
+            )
+            .all(tool, sinceDayKey)
+        : this.db
+            .prepare(`SELECT * FROM daily_rollup WHERE tool = ? ORDER BY local_day ASC`)
+            .all(tool)
+      : sinceDayKey
+        ? this.db
+            .prepare(`SELECT * FROM daily_rollup WHERE local_day >= ? ORDER BY local_day ASC`)
+            .all(sinceDayKey)
+        : this.db.prepare(`SELECT * FROM daily_rollup ORDER BY local_day ASC`).all();
     const rows =
-      !tool && enabledTools ? rawRows.filter((r) => enabledTools[r.tool] !== false) : rawRows;
+      !tool && enabledTools ? rollupRows.filter((r) => enabledTools[r.tool] !== false) : rollupRows;
 
     const totalsAcc = createUsageAccumulator();
     const todayAcc = createUsageAccumulator();
@@ -1679,21 +2316,21 @@ export class TurnStore {
     }
 
     for (const row of rows) {
-      addTurnToAccumulator(totalsAcc, row, customRates);
-      if (row.completed_at_ms >= todayStartMs) {
-        addTurnToAccumulator(todayAcc, row, customRates);
+      addRollupToAccumulator(totalsAcc, row);
+      if (row.local_day === localDayKey) {
+        addRollupToAccumulator(todayAcc, row);
       }
 
       const tKey = row.tool;
       if (!toolMap.has(tKey)) toolMap.set(tKey, createUsageAccumulator());
-      addTurnToAccumulator(toolMap.get(tKey), row, customRates);
+      addRollupToAccumulator(toolMap.get(tKey), row);
 
       const mName = row.model || 'unknown';
       const mKey = `${tKey}\0${mName}`;
       if (!modelMap.has(mKey)) {
         modelMap.set(mKey, { tool: tKey, model: mName, acc: createUsageAccumulator() });
       }
-      addTurnToAccumulator(modelMap.get(mKey).acc, row, customRates);
+      addRollupToAccumulator(modelMap.get(mKey).acc, row);
 
       const rawWs = typeof row.workspace_path === 'string' ? row.workspace_path.trim() : '';
       const projKey = rawWs || '__independent__';
@@ -1705,7 +2342,7 @@ export class TurnStore {
           acc: createUsageAccumulator(),
         });
       }
-      addTurnToAccumulator(projectMap.get(projKey).acc, row, customRates);
+      addRollupToAccumulator(projectMap.get(projKey).acc, row);
 
       const normWs = normalizeWorkspacePath(row.workspace_path);
       const wsKey = normWs || UNBOUND_WORKSPACE_LABEL;
@@ -1718,12 +2355,12 @@ export class TurnStore {
         });
       }
       const wsEntry = workspaceMap.get(wsKey);
-      addTurnToAccumulator(wsEntry.acc, row, customRates);
+      addRollupToAccumulator(wsEntry.acc, row);
       if (tKey) wsEntry.tools.add(tKey);
 
-      const dayKey = toLocalDateKey(row.completed_at_ms);
+      const dayKey = row.local_day;
       if (!dailyMap.has(dayKey)) dailyMap.set(dayKey, createUsageAccumulator());
-      addTurnToAccumulator(dailyMap.get(dayKey), row, customRates);
+      addRollupToAccumulator(dailyMap.get(dayKey), row);
     }
 
     const totals = finalizeAccumulator(totalsAcc);
@@ -2065,48 +2702,321 @@ export class TurnStore {
     };
   }
 
-  buildCardsByTool(nowMs = Date.now(), customRates = null, quotasByTool = null, enabledTools = null) {
+  _buildCardSnapshotFromRollups({
+    rollupRows,
+    windowAccs,
+    latestRows,
+    nowMs = Date.now(),
+    quotaInfo = null,
+  }) {
+    const todayKey = toLocalDateKey(nowMs);
+    const nowDate = new Date(nowMs);
+    const weekMs = 7 * 86_400_000;
+
+    const todayAcc = createUsageAccumulator();
+    const days30Acc = createUsageAccumulator();
+    const dailyMap = new Map();
+    for (let i = 29; i >= 0; i -= 1) {
+      const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - i);
+      const ms = d.getTime();
+      dailyMap.set(toLocalDateKey(ms), {
+        label: toZhMonthDay(ms),
+        acc: createUsageAccumulator(),
+        models: new Map(),
+      });
+    }
+    const modelMap = new Map();
+    const projectMap = new Map();
+
+    for (const row of rollupRows) {
+      if (row.local_day === todayKey) {
+        addRollupToAccumulator(todayAcc, row);
+      }
+      addRollupToAccumulator(days30Acc, row);
+
+      const bucket = dailyMap.get(row.local_day);
+      const mName = row.model && row.model !== 'unknown' ? row.model : null;
+      if (bucket) {
+        addRollupToAccumulator(bucket.acc, row);
+        if (mName) {
+          if (!bucket.models.has(mName)) bucket.models.set(mName, createUsageAccumulator());
+          addRollupToAccumulator(bucket.models.get(mName), row);
+        }
+      }
+      if (mName) {
+        if (!modelMap.has(mName)) modelMap.set(mName, createUsageAccumulator());
+        addRollupToAccumulator(modelMap.get(mName), row);
+      }
+      const rawWs = typeof row.workspace_path === 'string' ? row.workspace_path.trim() : '';
+      const projKey = rawWs || '__independent__';
+      if (!projectMap.has(projKey)) {
+        const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : '独立对话';
+        projectMap.set(projKey, {
+          name,
+          path: rawWs || '未绑定工作区目录',
+          acc: createUsageAccumulator(),
+        });
+      }
+      addRollupToAccumulator(projectMap.get(projKey).acc, row);
+    }
+
+    const todayFin = finalizeAccumulator(todayAcc);
+    const days30Fin = finalizeAccumulator(days30Acc);
+    const winFinals = windowAccs.map((a) => finalizeAccumulator(a));
+
+    let topModel = null;
+    let topScore = null;
+    for (const [modelName, acc] of modelMap.entries()) {
+      const fin = finalizeAccumulator(acc);
+      const score = [fin.totalTokens, fin.turnCount, fin.estimatedCostUsd ?? -1];
+      if (
+        !topScore ||
+        score[0] > topScore[0] ||
+        (score[0] === topScore[0] && score[1] > topScore[1]) ||
+        (score[0] === topScore[0] && score[1] === topScore[1] && score[2] > topScore[2])
+      ) {
+        topModel = modelName;
+        topScore = score;
+      }
+    }
+
+    const daily30 = Array.from(dailyMap.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, { label, acc, models }]) => {
+        const fin = finalizeAccumulator(acc);
+        const dayModels = Array.from(models.entries())
+          .map(([model, mAcc]) => {
+            const mFin = finalizeAccumulator(mAcc);
+            return {
+              model,
+              costUsd: mFin.estimatedCostUsd,
+              totalTokens: mFin.totalTokens,
+            };
+          })
+          .sort((a, b) => ((b.costUsd ?? -1) - (a.costUsd ?? -1)) || (b.totalTokens - a.totalTokens))
+          .slice(0, 4);
+        return {
+          date,
+          label,
+          totalTokens: fin.totalTokens,
+          costUsd: fin.estimatedCostUsd,
+          turnCount: fin.turnCount,
+          models: dayModels,
+        };
+      });
+
+    const projects = Array.from(projectMap.values())
+      .map(({ name, path, acc }) => {
+        const fin = finalizeAccumulator(acc);
+        return {
+          name,
+          path,
+          costUsd: fin.estimatedCostUsd,
+          totalTokens: fin.totalTokens,
+          turnCount: fin.turnCount,
+        };
+      })
+      .sort((a, b) => ((b.costUsd ?? -1) - (a.costUsd ?? -1)) || (b.totalTokens - a.totalTokens))
+      .slice(0, 6);
+
+    const recentWindows = winFinals.map((fin, idx) => {
+      const endMs = nowMs - idx * weekMs;
+      const startMs = endMs - weekMs;
+      return {
+        index: idx,
+        title: CARD_WINDOW_TITLES[idx],
+        rangeText: formatZhRange(startMs, endMs),
+        costUsd: fin.estimatedCostUsd,
+        totalTokens: fin.totalTokens,
+        turnCount: fin.turnCount,
+      };
+    });
+
+    const latestMetrics = this.buildLatestTurnMetrics(latestRows, todayFin);
+
+    return {
+      accountEmail: quotaInfo?.accountEmail ?? null,
+      planTitle: quotaInfo?.planTitle ?? null,
+      quotaWindows: Array.isArray(quotaInfo?.quotaWindows) ? quotaInfo.quotaWindows : [],
+      resetCreditsText: quotaInfo?.resetCreditsText ?? null,
+      quotaHint: quotaInfo?.quotaHint ?? null,
+      latestTpsText: latestMetrics.latestTpsText,
+      latestCacheText: latestMetrics.latestCacheText,
+      latestTurnSubline: latestMetrics.latestTurnSubline,
+      today: {
+        costUsd: todayFin.estimatedCostUsd,
+        totalTokens: todayFin.totalTokens,
+        totalInputTokens: todayFin.totalInputTokens,
+        outputTokens: todayFin.outputTokens,
+        turnCount: todayFin.turnCount,
+        callCount: todayFin.callCount,
+        cacheRatePct: todayFin.cacheRatePct,
+        avgTps: todayFin.avgTps,
+        cacheSavingsUsd: todayFin.cacheSavingsUsd,
+      },
+      currentWindow: {
+        costUsd: winFinals[0].estimatedCostUsd,
+        totalTokens: winFinals[0].totalTokens,
+        turnCount: winFinals[0].turnCount,
+      },
+      days30: {
+        costUsd: days30Fin.estimatedCostUsd,
+        totalTokens: days30Fin.totalTokens,
+        turnCount: days30Fin.turnCount,
+      },
+      daily30,
+      projects,
+      recentWindows,
+      recentSessions: [],
+      topModel,
+    };
+  }
+
+  buildCardsByTool(nowMs = Date.now(), _customRates = null, quotasByTool = null, enabledTools = null) {
+    this.ensureRollupsReady(_customRates !== null ? _customRates : undefined);
     const nowDate = new Date(nowMs);
     const days30StartMs = new Date(
       nowDate.getFullYear(),
       nowDate.getMonth(),
       nowDate.getDate() - 29
     ).getTime();
+    const days30StartKey = toLocalDateKey(days30StartMs);
     const minMs = Math.min(days30StartMs, nowMs - 28 * 86_400_000);
-    const rows = this.db
-      .prepare(`SELECT * FROM turns WHERE completed_at_ms >= ? ORDER BY completed_at_ms ASC`)
-      .all(minMs);
+    const winStartMs = nowMs - 28 * 86_400_000;
 
-    const byTool = new Map(CARD_TOOL_KEYS.map((k) => [k, []]));
-    for (const r of rows) {
-      if (byTool.has(r.tool)) byTool.get(r.tool).push(r);
+    const rollupRows = this.db
+      .prepare(`SELECT * FROM daily_rollup WHERE local_day >= ? ORDER BY local_day ASC`)
+      .all(days30StartKey);
+
+    const rollupsByTool = new Map(CARD_TOOL_KEYS.map((k) => [k, []]));
+    const enabledRollups = [];
+    for (const r of rollupRows) {
+      if (rollupsByTool.has(r.tool)) rollupsByTool.get(r.tool).push(r);
+      if (!enabledTools || enabledTools[r.tool] !== false) enabledRollups.push(r);
     }
 
-    const enabledRows = enabledTools ? rows.filter((r) => enabledTools[r.tool] !== false) : rows;
+    const winRows = this.db
+      .prepare(
+        `SELECT
+          tool,
+          CAST((? - completed_at_ms) / 604800000 AS INTEGER) AS win_idx,
+          COUNT(*) AS turn_count,
+          COALESCE(SUM(MAX(1, call_count)), 0) AS call_count,
+          COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
+          COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) AS thinking_tokens,
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) ELSE 0.0 END), 0.0) AS tps_output_sum,
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) / tps ELSE 0.0 END), 0.0) AS tps_duration_sec_sum,
+          COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd ELSE 0.0 END), 0.0) AS cost_usd_sum,
+          COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_savings_usd ELSE 0.0 END), 0.0) AS savings_usd_sum,
+          COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN 1 ELSE 0 END), 0) AS priced_turn_count,
+          COALESCE(SUM(CASE WHEN cached_cost_priced = 0 OR cached_cost_partial = 1 THEN 1 ELSE 0 END), 0) AS unpriced_turn_count
+        FROM turns
+        WHERE completed_at_ms >= ? AND completed_at_ms <= ?
+        GROUP BY tool, win_idx
+        HAVING win_idx >= 0 AND win_idx < 4`
+      )
+      .all(nowMs, winStartMs, nowMs);
+
+    const makeWinAccs = () => [
+      createUsageAccumulator(),
+      createUsageAccumulator(),
+      createUsageAccumulator(),
+      createUsageAccumulator(),
+    ];
+    const winAccsByTool = new Map(CARD_TOOL_KEYS.map((k) => [k, makeWinAccs()]));
+    const allWinAccs = makeWinAccs();
+    for (const wr of winRows) {
+      const idx = Number(wr.win_idx);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= 4) continue;
+      const toolAccs = winAccsByTool.get(wr.tool);
+      if (toolAccs) addRollupToAccumulator(toolAccs[idx], wr);
+      if (!enabledTools || enabledTools[wr.tool] !== false) {
+        addRollupToAccumulator(allWinAccs[idx], wr);
+      }
+    }
+
+    const latestTpsStmt = this.db.prepare(
+      `SELECT tool, host, completed_at_ms, tps, cache_read_tokens, total_input_tokens, rowid AS _rid
+       FROM turns WHERE tool = ? AND completed_at_ms >= ? AND tps > 0
+       ORDER BY completed_at_ms DESC, rowid DESC LIMIT 1`
+    );
+    const latestLocalStmt = this.db.prepare(
+      `SELECT tool, host, completed_at_ms, tps, cache_read_tokens, total_input_tokens, rowid AS _rid
+       FROM turns WHERE tool = ? AND completed_at_ms >= ? AND host != 'cursor-cloud'
+       ORDER BY completed_at_ms DESC, rowid DESC LIMIT 1`
+    );
+    const latestFallbackStmt = this.db.prepare(
+      `SELECT tool, host, completed_at_ms, tps, cache_read_tokens, total_input_tokens, rowid AS _rid
+       FROM turns WHERE tool = ? AND completed_at_ms >= ?
+       ORDER BY completed_at_ms DESC, rowid DESC LIMIT 1`
+    );
+
+    const latestRowsByTool = new Map();
+    const allLatestPool = [];
+    for (const k of CARD_TOOL_KEYS) {
+      const tRows = [];
+      const rTps = latestTpsStmt.get(k, minMs);
+      const rLoc = latestLocalStmt.get(k, minMs);
+      if (rLoc) tRows.push(rLoc);
+      if (rTps && (!rLoc || rTps._rid !== rLoc._rid)) tRows.push(rTps);
+      if (tRows.length === 0) {
+        const rFb = latestFallbackStmt.get(k, minMs);
+        if (rFb) tRows.push(rFb);
+      }
+      tRows.sort((a, b) => (a.completed_at_ms - b.completed_at_ms) || (a._rid - b._rid));
+      latestRowsByTool.set(k, tRows);
+      if (!enabledTools || enabledTools[k] !== false) {
+        allLatestPool.push(...tRows);
+      }
+    }
+    allLatestPool.sort((a, b) => (a.completed_at_ms - b.completed_at_ms) || (a._rid - b._rid));
 
     const cards = {
-      all: this.buildCodexBarCardSnapshot(enabledRows, nowMs, customRates, quotasByTool?.all || null),
+      all: this._buildCardSnapshotFromRollups({
+        rollupRows: enabledRollups,
+        windowAccs: allWinAccs,
+        latestRows: allLatestPool,
+        nowMs,
+        quotaInfo: quotasByTool?.all || null,
+      }),
     };
     for (const k of CARD_TOOL_KEYS) {
-      cards[k] = this.buildCodexBarCardSnapshot(
-        byTool.get(k) || [],
+      cards[k] = this._buildCardSnapshotFromRollups({
+        rollupRows: rollupsByTool.get(k) || [],
+        windowAccs: winAccsByTool.get(k),
+        latestRows: latestRowsByTool.get(k) || [],
         nowMs,
-        customRates,
-        quotasByTool?.[k] || null
-      );
+        quotaInfo: quotasByTool?.[k] || null,
+      });
     }
     return cards;
   }
 
   getState(limit = 20, enabledTools = null) {
+    this.ensureRollupsReady();
+    const enabledKey = buildEnabledToolsKey(enabledTools);
+    const pricingVer = this.getPricingVersionTag();
+    const nowMs = Date.now();
+    const dayKey = toLocalDateKey(nowMs);
+    const cacheKey = `${this.writeGeneration}|${pricingVer}|${dayKey}|${limit}|${enabledKey}`;
+    const cached = this._stateCache.get(cacheKey);
+    if (cached) {
+      return { ...cached, updatedAtMs: nowMs };
+    }
     const recent = this.getRecentTurns(limit);
-    return {
-      updatedAtMs: Date.now(),
+    const state = {
+      updatedAtMs: nowMs,
       latest: recent[0] || null,
       byTool: this.getLatestByTool(),
-      todaySummary: this.getTodaySummary(Date.now(), null, enabledTools),
+      todaySummary: this.getTodaySummary(nowMs, null, enabledTools),
       recent,
     };
+    setBoundedCache(this._stateCache, cacheKey, state, 8);
+    return state;
   }
 
   /**
@@ -2122,26 +3032,36 @@ export class TurnStore {
   } = {}) {
     const range = parseLocalDateRange(date, scope, nowMs);
     const normalizedGroup = groupBy === 'tool' || groupBy === 'project' ? groupBy : 'model';
-    const enabledKey = ['codex', 'claude', 'cursor', 'antigravity', 'codebuddy']
-      .map((k) => (!enabledTools || enabledTools[k] !== false ? '1' : '0'))
-      .join('');
+    const enabledKey = buildEnabledToolsKey(enabledTools);
     const pricingVer = this.getPricingVersionTag();
     const cacheKey = `${this.writeGeneration}|${pricingVer}|${range.date}|${range.scope}|${tool || ''}|${normalizedGroup}|${enabledKey}|${toLocalDateKey(nowMs)}`;
+    this.ensureRollupsReady();
     const cached = this._receiptCache.get(cacheKey);
     if (cached) {
       return { ...cached, generatedAtMs: nowMs };
     }
-    const customRates = this.customPricingPath ? loadCustomPricing(this.customPricingPath) : null;
 
     const rawRows = tool
       ? this.db
           .prepare(
-            `SELECT * FROM turns WHERE tool = ? AND completed_at_ms >= ? AND completed_at_ms < ? ORDER BY completed_at_ms ASC`
+            `SELECT tool, model, workspace_path, completed_at_ms, call_count,
+                    total_input_tokens, uncached_input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, thinking_tokens, tps,
+                    cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
+             FROM turns
+             WHERE tool = ? AND completed_at_ms >= ? AND completed_at_ms < ?
+             ORDER BY completed_at_ms ASC`
           )
           .all(tool, range.startMs, range.endMs)
       : this.db
           .prepare(
-            `SELECT * FROM turns WHERE completed_at_ms >= ? AND completed_at_ms < ? ORDER BY completed_at_ms ASC`
+            `SELECT tool, model, workspace_path, completed_at_ms, call_count,
+                    total_input_tokens, uncached_input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, thinking_tokens, tps,
+                    cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
+             FROM turns
+             WHERE completed_at_ms >= ? AND completed_at_ms < ?
+             ORDER BY completed_at_ms ASC`
           )
           .all(range.startMs, range.endMs);
     const rows =
@@ -2159,7 +3079,7 @@ export class TurnStore {
 
     for (const row of rows) {
       const toolKey = typeof row.tool === 'string' && row.tool.trim() ? row.tool.trim() : 'unknown';
-      addTurnToAccumulator(totalsAcc, row, customRates);
+      addCachedRowToAccumulator(totalsAcc, row);
       toolSet.add(toolKey);
       const ts = Number(row.completed_at_ms) || 0;
       if (ts > 0 && Number.isFinite(ts)) {
@@ -2177,11 +3097,11 @@ export class TurnStore {
       if (!projectMap.has(projKey)) {
         projectMap.set(projKey, { name: projName, path: rawWs || '未绑定工作区目录', acc: createUsageAccumulator() });
       }
-      addTurnToAccumulator(projectMap.get(projKey).acc, row, customRates);
+      addCachedRowToAccumulator(projectMap.get(projKey).acc, row);
 
       const mName = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : 'unknown';
       if (!modelCostMap.has(mName)) modelCostMap.set(mName, createUsageAccumulator());
-      addTurnToAccumulator(modelCostMap.get(mName), row, customRates);
+      addCachedRowToAccumulator(modelCostMap.get(mName), row);
 
       if (!agentMap.has(toolKey)) {
         agentMap.set(toolKey, {
@@ -2192,11 +3112,11 @@ export class TurnStore {
         });
       }
       const ag = agentMap.get(toolKey);
-      addTurnToAccumulator(ag.acc, row, customRates);
+      addCachedRowToAccumulator(ag.acc, row);
       if (!ag.models.has(mName)) {
         ag.models.set(mName, { model: mName, label: mName.toUpperCase(), acc: createUsageAccumulator() });
       }
-      addTurnToAccumulator(ag.models.get(mName).acc, row, customRates);
+      addCachedRowToAccumulator(ag.models.get(mName).acc, row);
 
       let gKey;
       let gLabel;
@@ -2219,7 +3139,7 @@ export class TurnStore {
       if (!itemMap.has(gKey)) {
         itemMap.set(gKey, { id: gKey, label: gLabel, sublabel: gSublabel, tool: gTool, acc: createUsageAccumulator() });
       }
-      addTurnToAccumulator(itemMap.get(gKey).acc, row, customRates);
+      addCachedRowToAccumulator(itemMap.get(gKey).acc, row);
     }
 
     const totalsBase = finalizeAccumulator(totalsAcc);
@@ -2273,20 +3193,37 @@ export class TurnStore {
 
     // Also provide recent 90 days of active dates for Day Card navigation
     const since90Ms = nowMs - 90 * 86_400_000;
-    const histRows = tool
+    const since90DayKey = toLocalDateKey(since90Ms);
+    const histRollups = tool
       ? this.db
-          .prepare(`SELECT completed_at_ms, total_input_tokens, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, call_count, tps, model, explicit_cost_usd, tool, host, usage_buckets_json FROM turns WHERE tool = ? AND completed_at_ms >= ? ORDER BY completed_at_ms DESC`)
-          .all(tool, since90Ms)
+          .prepare(
+            `SELECT local_day, tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+                    cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+                    tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+                    priced_turn_count, unpriced_turn_count
+             FROM daily_rollup
+             WHERE tool = ? AND local_day >= ?
+             ORDER BY local_day DESC`
+          )
+          .all(tool, since90DayKey)
       : this.db
-          .prepare(`SELECT completed_at_ms, total_input_tokens, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, call_count, tps, model, explicit_cost_usd, tool, host, usage_buckets_json FROM turns WHERE completed_at_ms >= ? ORDER BY completed_at_ms DESC`)
-          .all(since90Ms);
+          .prepare(
+            `SELECT local_day, tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+                    cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+                    tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+                    priced_turn_count, unpriced_turn_count
+             FROM daily_rollup
+             WHERE local_day >= ?
+             ORDER BY local_day DESC`
+          )
+          .all(since90DayKey);
     const filteredHist =
-      !tool && enabledTools ? histRows.filter((r) => enabledTools[r.tool] !== false) : histRows;
+      !tool && enabledTools ? histRollups.filter((r) => enabledTools[r.tool] !== false) : histRollups;
     const availMap = new Map();
     for (const r of filteredHist) {
-      const dk = toLocalDateKey(r.completed_at_ms);
+      const dk = r.local_day;
       if (!availMap.has(dk)) availMap.set(dk, createUsageAccumulator());
-      addTurnToAccumulator(availMap.get(dk), r, customRates);
+      addRollupToAccumulator(availMap.get(dk), r);
     }
     const availableDates = Array.from(availMap.entries())
       .sort(([a], [b]) => b.localeCompare(a))
@@ -2339,25 +3276,26 @@ export class TurnStore {
           (b.estimatedCostUsd ?? -1) - (a.estimatedCostUsd ?? -1) || b.totalTokens - a.totalTokens
       );
 
-    // Compute consecutive active streak ending on range.date (querying 365 days ending at range.endMs)
+    // Compute consecutive active streak ending on range.date (querying 365 days ending on range.date)
     const [ay, am, ad] = range.date.split('-').map(Number);
     const streakStartMs = new Date(ay, am - 1, ad - 365, 0, 0, 0, 0).getTime();
+    const streakStartDayKey = toLocalDateKey(streakStartMs);
     const streakRows = tool
       ? this.db
           .prepare(
-            `SELECT completed_at_ms, tool FROM turns WHERE tool = ? AND completed_at_ms >= ? AND completed_at_ms < ?`
+            `SELECT DISTINCT local_day, tool FROM daily_rollup WHERE tool = ? AND local_day >= ? AND local_day <= ?`
           )
-          .all(tool, streakStartMs, range.endMs)
+          .all(tool, streakStartDayKey, range.date)
       : this.db
           .prepare(
-            `SELECT completed_at_ms, tool FROM turns WHERE completed_at_ms >= ? AND completed_at_ms < ?`
+            `SELECT DISTINCT local_day, tool FROM daily_rollup WHERE local_day >= ? AND local_day <= ?`
           )
-          .all(streakStartMs, range.endMs);
+          .all(streakStartDayKey, range.date);
     const filteredStreakRows =
       !tool && enabledTools ? streakRows.filter((r) => enabledTools[r.tool] !== false) : streakRows;
     const activeDateSet = new Set();
     for (const r of filteredStreakRows) {
-      activeDateSet.add(toLocalDateKey(r.completed_at_ms));
+      activeDateSet.add(r.local_day);
     }
     let streakDays = 0;
     for (let offset = 0; offset < 365; offset += 1) {
@@ -2472,9 +3410,11 @@ export class TurnStore {
   }
 
   listFingerprintRuns(limit = 30) {
+    const parsedLimit = Math.trunc(Number(limit));
+    const safeLimit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(100, parsedLimit) : 30;
     const rows = this.db
       .prepare(`SELECT * FROM fingerprint_runs ORDER BY created_at_ms DESC LIMIT ?`)
-      .all(Math.min(100, Math.max(1, Number(limit) || 30)));
+      .all(safeLimit);
     return rows.map((r) => {
       let details = {};
       try {

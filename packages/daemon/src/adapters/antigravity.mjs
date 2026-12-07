@@ -257,38 +257,44 @@ export function loadAntigravityConversationSpeedIndex(geminiRoot, sub, sessionId
   }
   if (!dbPath) return null;
 
-  let db = null;
-  try {
+  const tryReadDb = (openTarget, useTimeout = false) => {
+    let db = null;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-    } catch {
-      db = new DatabaseSync(`file:${dbPath}?mode=ro&immutable=1`, { readOnly: true });
-    }
-    const hasTable = db
-      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gen_metadata'`)
-      .get();
-    if (!hasTable) return null;
-
-    const rows = db.prepare(`SELECT data FROM gen_metadata ORDER BY idx ASC`).all();
-    const index = new Map();
-    for (const row of rows) {
-      if (!row?.data) continue;
-      const decoded = decodeAntigravityGenMetadataRow(row.data);
-      if (!decoded) continue;
-      for (const idx of decoded.stepIndices) {
-        index.set(idx, decoded.entry);
+      db = new DatabaseSync(openTarget, { readOnly: true });
+      if (useTimeout) {
+        try {
+          db.exec('PRAGMA busy_timeout = 1000;');
+        } catch {}
       }
-    }
-    return index.size > 0 ? index : null;
-  } catch {
-    return null;
-  } finally {
-    try {
-      db?.close();
+      const hasTable = db
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gen_metadata'`)
+        .get();
+      if (!hasTable) return { ok: true, index: null };
+
+      const rows = db.prepare(`SELECT data FROM gen_metadata ORDER BY idx ASC`).all();
+      const index = new Map();
+      for (const row of rows) {
+        if (!row?.data) continue;
+        const decoded = decodeAntigravityGenMetadataRow(row.data);
+        if (!decoded) continue;
+        for (const idx of decoded.stepIndices) {
+          index.set(idx, decoded.entry);
+        }
+      }
+      return { ok: true, index: index.size > 0 ? index : null };
     } catch {
-      // Ignore close error
+      return { ok: false, index: null };
+    } finally {
+      try {
+        db?.close();
+      } catch {}
     }
-  }
+  };
+
+  const first = tryReadDb(dbPath, true);
+  if (first.ok) return first.index;
+  const encodedPath = dbPath.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F');
+  return tryReadDb(`file:${encodedPath}?mode=ro&immutable=1`, false).index;
 }
 
 /**
@@ -677,6 +683,7 @@ export async function inspectAntigravityLanguageServers({ geminiRoot = join(home
     const uid = process.getuid?.();
     const { stdout: psOut } = await execFileAsync('ps', ['-axo', 'pid=,uid=,command='], {
       timeout: 2000,
+      maxBuffer: 8 * 1024 * 1024,
     });
     return await parseAntigravityLanguageServerPsOutput(psOut, { uid });
   } catch {
@@ -724,10 +731,12 @@ export async function parseAntigravityLanguageServerPsOutput(
           ['-Pan', '-p', String(c.pid), '-iTCP', '-sTCP:LISTEN', '-Fn'],
           { timeout: 2000 }
         );
+        const portSet = new Set();
         for (const l of lsofOut.split(/\r?\n/)) {
           const pm = l.startsWith('n') && l.match(/:(\d+)(?:\s|$)/);
-          if (pm) ports.push(Number(pm[1]));
+          if (pm) portSet.add(Number(pm[1]));
         }
+        ports = Array.from(portSet);
       }
       if (ports.length > 0) results.push({ pid: c.pid, csrf: c.csrf, ports });
     } catch {
@@ -890,15 +899,47 @@ const SUMMARY_CANDIDATE_COLUMNS = [
   'last_user_input_time',
 ];
 
+const summaryMapCache = new Map();
+
 function readConversationSummariesMap(geminiRoot = join(homedir(), '.gemini')) {
-  const map = new Map();
-  if (!geminiRoot || typeof geminiRoot !== 'string') return map;
-  for (const sub of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
+  if (!geminiRoot || typeof geminiRoot !== 'string') return new Map();
+  const subs = ['antigravity', 'antigravity-ide', 'antigravity-cli'];
+  const sigParts = [];
+  const existingDbs = [];
+  for (const sub of subs) {
     const dbPath = join(geminiRoot, sub, 'conversation_summaries.db');
-    if (!existsSync(dbPath)) continue;
+    if (!existsSync(dbPath)) {
+      sigParts.push('missing');
+      continue;
+    }
+    try {
+      const st = statSync(dbPath);
+      const walPath = `${dbPath}-wal`;
+      let walSig = 'nowal';
+      try {
+        const wst = statSync(walPath);
+        walSig = `${wst.mtimeMs}:${wst.size}`;
+      } catch {}
+      sigParts.push(`${st.mtimeMs}:${st.size}:${walSig}`);
+      existingDbs.push(dbPath);
+    } catch {
+      sigParts.push('err');
+    }
+  }
+  const cacheSig = sigParts.join('|');
+  const cachedEntry = summaryMapCache.get(geminiRoot);
+  if (cachedEntry && cachedEntry.sig === cacheSig) {
+    return cachedEntry.map;
+  }
+
+  const map = new Map();
+  for (const dbPath of existingDbs) {
     let db = null;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 2000;');
+      } catch {}
       const tableCols = db.prepare(`PRAGMA table_info(conversation_summaries)`).all();
       const colNames = new Set(
         tableCols.map((c) => (typeof c?.name === 'string' ? c.name : '')).filter(Boolean)
@@ -965,6 +1006,8 @@ function readConversationSummariesMap(geminiRoot = join(homedir(), '.gemini')) {
       }
     }
   }
+  if (summaryMapCache.size >= 16) summaryMapCache.clear();
+  summaryMapCache.set(geminiRoot, { sig: cacheSig, map });
   return map;
 }
 
@@ -1020,7 +1063,12 @@ export class AntigravityAdapter {
     this.lsServers = null;
     this.lsDiscoveredAt = 0;
     this._scanning = false;
+    this._scanPromise = null;
     this._stopped = false;
+  }
+
+  waitIdle() {
+    return this._scanPromise ? this._scanPromise.catch(() => {}) : Promise.resolve();
   }
 
   listTranscriptFiles() {
@@ -1066,8 +1114,9 @@ export class AntigravityAdapter {
     if (this.isEnabled && !this.isEnabled()) return [];
     if (this._scanning) return [];
     this._scanning = true;
-    try {
-      const effectiveNow = nowMs ?? Date.now();
+    const runPromise = (async () => {
+      try {
+        const effectiveNow = nowMs ?? Date.now();
       let listed = this.listTranscriptFiles();
       if (this.pendingOpenFiles.size > 0) {
         const livePaths = new Set(listed.map((f) => f.fp));
@@ -1140,9 +1189,14 @@ export class AntigravityAdapter {
           flushOpenTurns,
         });
 
-        for (const t of turns) {
-          const res = this.store.upsertTurn(t);
-          if (res.changed) changed.push(res.record);
+        if (typeof this.store.upsertTurnsBatch === 'function') {
+          const batch = this.store.upsertTurnsBatch(turns, { enrichChanged: Boolean(this.onTurns) || turns.length <= 200 });
+          if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+        } else {
+          for (const t of turns) {
+            const res = this.store.upsertTurn(t);
+            if (res.changed) changed.push(res.record);
+          }
         }
 
         if (hasOpenTurns && !flushOpenTurns) {
@@ -1159,8 +1213,17 @@ export class AntigravityAdapter {
         this.onTurns(changed);
       }
       return changed;
+      } finally {
+        this._scanning = false;
+      }
+    })();
+    this._scanPromise = runPromise;
+    try {
+      return await runPromise;
     } finally {
-      this._scanning = false;
+      if (this._scanPromise === runPromise) {
+        this._scanPromise = null;
+      }
     }
   }
 
@@ -1188,6 +1251,7 @@ export class AntigravityAdapter {
             this.scheduleScan();
           }
         });
+        w.on('error', () => {});
         this.watchers.push(w);
       } catch {
         // Poll covers fallback

@@ -13,6 +13,7 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
   private var task: URLSessionDownloadTask?
   private var didMoveFile = false
   private var finished = false
+  private var cancelled = false
   private var httpStatusError: Error?
   private var lastEmitAt: CFAbsoluteTime = 0
   private var lastSampleAt: CFAbsoluteTime = 0
@@ -67,6 +68,7 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
 
   func cancel() {
     lock.lock()
+    cancelled = true
     let t = task
     let s = session
     task = nil
@@ -75,6 +77,27 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
 
     t?.cancel()
     s?.invalidateAndCancel()
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    if request.url?.scheme?.lowercased() == "https" {
+      completionHandler(request)
+      return
+    }
+    lock.lock()
+    httpStatusError = NSError(
+      domain: "AITurnMeterUpdate",
+      code: -2,
+      userInfo: [NSLocalizedDescriptionKey: "更新下载重定向到非 HTTPS 地址，已阻止。"]
+    )
+    lock.unlock()
+    completionHandler(nil)
   }
 
   func urlSession(
@@ -114,6 +137,11 @@ final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked S
     downloadTask: URLSessionDownloadTask,
     didFinishDownloadingTo location: URL
   ) {
+    lock.lock()
+    let isCancelled = cancelled
+    lock.unlock()
+    if isCancelled { return }
+
     if let http = downloadTask.response as? HTTPURLResponse,
        !(200...299).contains(http.statusCode) {
       lock.lock()

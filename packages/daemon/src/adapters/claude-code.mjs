@@ -808,6 +808,7 @@ export class ClaudeCodeAdapter {
     this.isEnabled = isEnabled;
     this.fileMtimes = new Map();
     this.fileParsers = new Map();
+    this.stalledFiles = new Map();
     this._inPendingResetPass = false;
     this.watchers = [];
     this.timer = null;
@@ -930,7 +931,8 @@ export class ClaudeCodeAdapter {
       const canIncremental = Boolean(
         cachedParser &&
           cachedParser.ino === ino &&
-          sizeBytes >= cachedParser.byteOffset
+          (sizeBytes > cachedParser.byteOffset ||
+            (sizeBytes === cachedParser.byteOffset && mtimeMs === cachedParser.mtimeMs))
       );
 
       if (canIncremental && sizeBytes === cachedParser.byteOffset) {
@@ -968,6 +970,7 @@ export class ClaudeCodeAdapter {
           feedResult = res;
           parserEntry = cachedParser;
           parserEntry.byteOffset = nextOffset;
+          parserEntry.mtimeMs = mtimeMs;
           setBoundedParserCache(this.fileParsers, fp, parserEntry);
         } else {
           this.fileParsers.delete(fp);
@@ -996,14 +999,21 @@ export class ClaudeCodeAdapter {
           seenCallKeys,
           droppedTurnUids,
         });
-        parserEntry = { ino, byteOffset: nextOffset, parser };
+        parserEntry = { ino, byteOffset: nextOffset, mtimeMs, parser };
         setBoundedParserCache(this.fileParsers, fp, parserEntry);
       }
 
       this.store.claimCallKeys?.(fp, seenCallKeys);
-      for (const t of feedResult.turns) {
-        const res = this.store.upsertTurn(t);
-        if (res.changed) changed.push(res.record);
+      if (typeof this.store.upsertTurnsBatch === 'function') {
+        const batch = this.store.upsertTurnsBatch(feedResult.turns, {
+          enrichChanged: Boolean(this.onTurns) || feedResult.turns.length <= 200,
+        });
+        if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+      } else {
+        for (const t of feedResult.turns) {
+          const res = this.store.upsertTurn(t);
+          if (res.changed) changed.push(res.record);
+        }
       }
       // Rows written before turn provenance existed: turns of this file that only repeated calls
       // owned by another file were double counted.
@@ -1012,8 +1022,21 @@ export class ClaudeCodeAdapter {
         this.store.syncFileTurns?.(fp, Array.from(feedResult.allTurnUids));
       }
       if (nextOffset === sizeBytes) {
+        this.stalledFiles.delete(fp);
         this.fileMtimes.set(fp, { mtimeMs, sizeBytes });
         this.store.setIngestedFile?.(fp, mtimeMs, sizeBytes);
+      } else {
+        const now = Date.now();
+        const prevStall = this.stalledFiles.get(fp);
+        const firstSeenAtMs =
+          prevStall && prevStall.mtimeMs === mtimeMs && prevStall.sizeBytes === sizeBytes
+            ? prevStall.firstSeenAtMs
+            : now;
+        this.stalledFiles.set(fp, { mtimeMs, sizeBytes, firstSeenAtMs });
+        if (now - firstSeenAtMs >= 30_000) {
+          this.fileMtimes.set(fp, { mtimeMs, sizeBytes });
+          this.store.setIngestedFile?.(fp, mtimeMs, sizeBytes);
+        }
       }
     }
 
@@ -1043,6 +1066,7 @@ export class ClaudeCodeAdapter {
             this.scheduleScan();
           }
         });
+        w.on('error', () => {});
         this.watchers.push(w);
       } catch {
         // Poll fallback covers missing/unwatchable directory

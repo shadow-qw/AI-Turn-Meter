@@ -37,10 +37,22 @@ export function supportsNativeZstd() {
  */
 export function decompressZstdSync(
   buf,
-  { nativeImpl = nativeZstdDecompressSync, cliFallback, warn = (msg) => console.warn(msg) } = {}
+  {
+    nativeImpl = nativeZstdDecompressSync,
+    cliFallback,
+    maxOutputLength = 256 * 1024 * 1024,
+    warn = (msg) => console.warn(msg),
+  } = {}
 ) {
   if (typeof nativeImpl === 'function') {
-    return nativeImpl(buf);
+    try {
+      return nativeImpl === nativeZstdDecompressSync
+        ? nativeImpl(buf, { maxOutputLength })
+        : nativeImpl(buf);
+    } catch (err) {
+      warn(`[ai-turn-meter] zstd native decompress failed: ${err?.code || err?.message || err}`);
+      return null;
+    }
   }
   if (cliFallback === null) {
     return null;
@@ -75,6 +87,9 @@ export async function forEachZstdLine(
   {
     nativeStreamFactory = nativeCreateZstdDecompress,
     cliBin = undefined,
+    maxOutputBytes = 256 * 1024 * 1024,
+    maxLineChars = 16 * 1024 * 1024,
+    timeoutMs = 30_000,
     warn = (msg) => console.warn(msg),
   } = {}
 ) {
@@ -83,6 +98,7 @@ export async function forEachZstdLine(
     const decompressor = nativeStreamFactory();
     const rl = createInterface({ input: decompressor, crlfDelay: Infinity });
     let streamErr = null;
+    let totalBytes = 0;
     const onErr = (err) => {
       if (!streamErr) streamErr = err;
       rl.close();
@@ -91,9 +107,19 @@ export async function forEachZstdLine(
     };
     fileStream.on('error', onErr);
     decompressor.on('error', onErr);
+    decompressor.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxOutputBytes) {
+        onErr(new Error(`zstd output exceeds ${maxOutputBytes} bytes`));
+      }
+    });
     fileStream.pipe(decompressor);
     try {
       for await (const line of rl) {
+        if (line.length > maxLineChars) {
+          onErr(new Error(`zstd line exceeds ${maxLineChars} chars`));
+          break;
+        }
         await onLine(line);
       }
       if (streamErr) {
@@ -117,9 +143,27 @@ export async function forEachZstdLine(
     return false;
   }
 
-  const child = spawn(bin, ['-dc', '--quiet', filePath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(bin, ['-dc', '--quiet', '--', filePath], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderrSnippet = '';
   let spawnErr = null;
+  let timedOut = false;
+  let killTimer = null;
+  const timeoutTimer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            child.kill('SIGTERM');
+          } catch {}
+          killTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {}
+          }, 1000);
+          killTimer.unref?.();
+        }, timeoutMs)
+      : null;
+  timeoutTimer?.unref?.();
   child.stderr.on('data', (chunk) => {
     if (stderrSnippet.length < 1024) {
       stderrSnippet += chunk.toString('utf8', 0, Math.max(0, 1024 - stderrSnippet.length));
@@ -133,15 +177,23 @@ export async function forEachZstdLine(
     child.on('close', (code) => resolve(code ?? 1));
   });
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let totalBytes = 0;
   try {
     for await (const line of rl) {
+      if (line.length > maxLineChars) {
+        throw new Error(`zstd line exceeds ${maxLineChars} chars`);
+      }
+      totalBytes += Buffer.byteLength(line, 'utf8') + 1;
+      if (totalBytes > maxOutputBytes) {
+        throw new Error(`zstd output exceeds ${maxOutputBytes} bytes`);
+      }
       await onLine(line);
     }
     const exitCode = await closePromise;
-    if (spawnErr || exitCode !== 0) {
+    if (timedOut || spawnErr || exitCode !== 0) {
       warn(
         `[ai-turn-meter] zstd CLI failed for ${filePath} (code=${exitCode}): ${
-          spawnErr?.message || stderrSnippet.trim() || 'unknown error'
+          timedOut ? `timeout after ${timeoutMs}ms` : spawnErr?.message || stderrSnippet.trim() || 'unknown error'
         }`
       );
       return false;
@@ -154,6 +206,8 @@ export async function forEachZstdLine(
     warn(`[ai-turn-meter] zstd CLI failed for ${filePath}: ${err?.message || err}`);
     return false;
   } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    if (killTimer) clearTimeout(killTimer);
     rl.close();
   }
 }
@@ -169,17 +223,38 @@ export async function forEachFileLine(filePath, onLine, opts = {}) {
     return forEachZstdLine(filePath, onLine, opts);
   }
   const warn = opts.warn || ((msg) => console.warn(msg));
-  const stream = createReadStream(filePath, { encoding: 'utf8' });
-  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  const stream = createReadStream(filePath, { encoding: 'utf8', highWaterMark: 128 * 1024 });
   let streamErr = null;
   stream.on('error', (err) => {
     if (!streamErr) streamErr = err;
-    rl.close();
     stream.destroy();
   });
+  let carry = '';
   try {
-    for await (const line of rl) {
-      await onLine(line);
+    for await (const chunk of stream) {
+      let start = 0;
+      let idx = chunk.indexOf('\n');
+      if (idx === -1) {
+        carry += chunk;
+        continue;
+      }
+      while (idx !== -1) {
+        let line = start === 0 && carry ? carry + chunk.slice(0, idx) : chunk.slice(start, idx);
+        if (start === 0 && carry) carry = '';
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        const res = onLine(line);
+        if (res && typeof res.then === 'function') await res;
+        start = idx + 1;
+        idx = chunk.indexOf('\n', start);
+      }
+      if (start < chunk.length) {
+        carry = chunk.slice(start);
+      }
+    }
+    if (carry.length > 0) {
+      const lastLine = carry.endsWith('\r') ? carry.slice(0, -1) : carry;
+      const res = onLine(lastLine);
+      if (res && typeof res.then === 'function') await res;
     }
     if (streamErr) {
       warn(`[ai-turn-meter] stream read failed for ${filePath}: ${streamErr?.message || streamErr}`);
@@ -190,7 +265,6 @@ export async function forEachFileLine(filePath, onLine, opts = {}) {
     warn(`[ai-turn-meter] stream read failed for ${filePath}: ${err?.message || err}`);
     return false;
   } finally {
-    rl.close();
     stream.destroy();
   }
 }

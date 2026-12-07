@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { URL } from 'node:url';
@@ -29,6 +29,7 @@ import {
   runTokenDistributionFingerprint,
   sanitizeEndpoint,
   scoreManualProbeResponse,
+  validateEndpointBaseUrl,
 } from './fingerprint.mjs';
 import { CURSOR_EVENTS, getPackageMeta } from './installer.mjs';
 import { normalizeProxyUrl } from './net.mjs';
@@ -46,6 +47,7 @@ const PROTECTED_ROUTES = new Set([
   'POST /v1/providers/import',
   'DELETE /v1/providers',
   'POST /v1/providers/auth',
+  'POST /v1/providers/auth/resume',
   'DELETE /v1/providers/auth',
   'GET /v1/fingerprint/overview',
   'POST /v1/fingerprint/endpoints',
@@ -176,8 +178,16 @@ export function createMeterServer({
   // Keychain material handed over by「读取本机」. Kept in memory only (never persisted), so a
   // one-time keychain approval keeps quota sync working until the daemon restarts.
   let claudeLocalCreds = { passwords: [], cliCredentials: [] };
-  /** @type {Set<http.ServerResponse>} */
-  const sseClients = new Set();
+  /** @type {Map<http.ServerResponse, NodeJS.Timeout>} */
+  const sseClients = new Map();
+  const MAX_SSE_CLIENTS = 64;
+  const MAX_SSE_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+
+  function removeSseClient(res) {
+    const timer = sseClients.get(res);
+    if (timer) clearInterval(timer);
+    sseClients.delete(res);
+  }
 
   function quotaOptions(extra = {}) {
     return {
@@ -207,21 +217,37 @@ export function createMeterServer({
   function persistConfig() {
     if (!configPath) return;
     mkdirSync(dirname(configPath), { recursive: true });
-    const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmpPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmpPath, configPath);
+    const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
     try {
-      chmodSync(configPath, 0o600);
-    } catch {}
+      writeFileSync(tmpPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, configPath);
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {}
+      throw err;
+    }
   }
 
   function broadcast(event, data) {
+    if (sseClients.size === 0) return;
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of sseClients) {
+    for (const res of Array.from(sseClients.keys())) {
+      if (res.destroyed || res.writableEnded || res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+        removeSseClient(res);
+        try {
+          res.destroy();
+        } catch {}
+        continue;
+      }
       try {
         res.write(payload);
       } catch {
-        sseClients.delete(res);
+        removeSseClient(res);
+        try {
+          res.destroy();
+        } catch {}
       }
     }
   }
@@ -230,11 +256,13 @@ export function createMeterServer({
 
   function onTurnsChanged(records) {
     if (!records || records.length === 0) return;
-    const state = { ...store.getState(20, config.tools), config: publicConfig(config) };
-    broadcast('state', state);
-    if (records.length <= 15) {
-      for (const r of records) {
-        broadcast('turn', r);
+    if (sseClients.size > 0) {
+      const state = { ...store.getState(20, config.tools), config: publicConfig(config) };
+      broadcast('state', state);
+      if (records.length <= 15) {
+        for (const r of records) {
+          broadcast('turn', r);
+        }
       }
     }
     if (cdpInjector) {
@@ -318,6 +346,8 @@ export function createMeterServer({
   if (enableCdp) {
     cdpInjector = new CdpInlineInjector({
       shouldPushTool: (tool) => isInlineEnabled(tool),
+      getTurnsByUid: (uids) => store.getTurnsByUid(uids),
+      getTurnsForSession: (tool, sessionId) => store.getRecentTurns(-1, tool, { sessionId, excludeHosts: ['antigravity-subagent'] }),
       getTurnsForTool: (tool) => {
         if (tool === 'antigravity') {
           return store.getRecentTurns(60, tool, { excludeHosts: ['antigravity-subagent'] });
@@ -330,7 +360,7 @@ export function createMeterServer({
     });
   }
 
-  let appSnapshotCache = { atMs: 0, apps: null, inflight: null };
+  let appSnapshotCache = { atMs: 0, apps: null, inflight: null, seq: 0 };
   async function getCachedAppsStatus(forceRefresh = false) {
     const now = Date.now();
     if (!forceRefresh && appSnapshotCache.apps && now - appSnapshotCache.atMs < 5000) {
@@ -339,16 +369,23 @@ export function createMeterServer({
     if (!forceRefresh && appSnapshotCache.inflight) {
       return appSnapshotCache.inflight;
     }
-    appSnapshotCache.inflight = inspectAppsStatusAsync({ allowMdfind: false })
+    const seq = ++appSnapshotCache.seq;
+    let p;
+    p = inspectAppsStatusAsync({ allowMdfind: false })
       .then((apps) => {
-        appSnapshotCache.apps = apps;
-        appSnapshotCache.atMs = Date.now();
+        if (seq >= appSnapshotCache.seq) {
+          appSnapshotCache.apps = apps;
+          appSnapshotCache.atMs = Date.now();
+        }
         return apps;
       })
       .finally(() => {
-        appSnapshotCache.inflight = null;
+        if (appSnapshotCache.inflight === p) {
+          appSnapshotCache.inflight = null;
+        }
       });
-    return appSnapshotCache.inflight;
+    appSnapshotCache.inflight = p;
+    return p;
   }
 
   const server = http.createServer((req, res) => {
@@ -364,7 +401,15 @@ export function createMeterServer({
       return;
     }
 
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    let url;
+    try {
+      url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'invalid url' }));
+      return;
+    }
+    try {
     if (requireAuthToken && PROTECTED_ROUTES.has(`${req.method} ${url.pathname}`)) {
       if (!verifyDaemonToken(req, effectiveToken)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -381,7 +426,8 @@ export function createMeterServer({
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/state') {
-      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+      const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
+      const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(100, parsedLimit) : 20;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ...store.getState(limit, config.tools), config: publicConfig(config) }));
       return;
@@ -397,15 +443,17 @@ export function createMeterServer({
           ? externalProviders.listMetadata({ enabledTools: config.tools }).catch(() => [])
           : Promise.resolve([]),
       ])
-        .then(([baseApps, extList]) => {
+        .then(async ([baseApps, extList]) => {
           const state = { ...store.getState(30, config.tools), config: publicConfig(config) };
-          const apps = {};
-          for (const [k, entry] of Object.entries(baseApps)) {
-            apps[k] = {
+          const apps = Object.fromEntries(await Promise.all(Object.entries(baseApps).map(async ([k, entry]) => {
+            const inlinePages = cdpInjector && entry.cdpPort && isInlineEnabled(k)
+              ? await cdpInjector.getMountReports(k) : undefined;
+            return [k, {
               ...entry,
+              inlinePages,
               latestTurn: state.byTool?.[k] || null,
-            };
-          }
+            }];
+          })));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -526,7 +574,8 @@ export function createMeterServer({
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/turns') {
-      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 30));
+      const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
+      const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(200, parsedLimit) : 30;
       const tool = normalizeToolParam(url.searchParams.get('tool'));
       const rawExcludeCloud = (url.searchParams.get('excludeCloud') || '').trim().toLowerCase();
       const excludeCloud = rawExcludeCloud === '1' || rawExcludeCloud === 'true';
@@ -559,11 +608,12 @@ export function createMeterServer({
 
     if (req.method === 'GET' && url.pathname === '/v1/usage') {
       const rawDays = url.searchParams.get('days');
+      const parsedDays = Number(rawDays);
       const days =
         rawDays === 'all' || rawDays === '0'
           ? 0
-          : rawDays
-            ? Math.max(1, Math.round(Number(rawDays) || 7))
+          : rawDays && Number.isFinite(parsedDays) && parsedDays > 0
+            ? Math.min(36500, Math.max(1, Math.round(parsedDays)))
             : 7;
       const tool = normalizeToolParam(url.searchParams.get('tool'));
       const forceRefresh = url.searchParams.get('refresh') === '1';
@@ -656,7 +706,11 @@ export function createMeterServer({
           return;
         }
         if (format === 'svg') {
-          res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
+          res.writeHead(200, {
+            'Content-Type': 'image/svg+xml; charset=utf-8',
+            'Content-Security-Policy': 'sandbox',
+            'X-Content-Type-Options': 'nosniff',
+          });
           res.end(renderReceiptSvg(receipt, { theme, currency, usdToCny, hideProjects, punchlineIndex }));
           return;
         }
@@ -763,27 +817,36 @@ export function createMeterServer({
     }
 
     if (req.method === 'GET' && url.pathname === '/events') {
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'too many sse clients' }));
+        return;
+      }
+      const initialState = JSON.stringify({ ...store.getState(20, config.tools), config: publicConfig(config) });
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
-      sseClients.add(res);
-      res.write(
-        `event: state\ndata: ${JSON.stringify({ ...store.getState(20, config.tools), config: publicConfig(config) })}\n\n`
-      );
+      const cleanup = () => {
+        removeSseClient(res);
+      };
       const keepAlive = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          cleanup();
+          return;
+        }
         try {
           res.write(': keepalive\n\n');
         } catch {
-          clearInterval(keepAlive);
-          sseClients.delete(res);
+          cleanup();
         }
       }, 15000);
-      req.on('close', () => {
-        clearInterval(keepAlive);
-        sseClients.delete(res);
-      });
+      keepAlive.unref?.();
+      sseClients.set(res, keepAlive);
+      req.on('close', cleanup);
+      res.on('error', cleanup);
+      res.write(`event: state\ndata: ${initialState}\n\n`);
       return;
     }
 
@@ -797,6 +860,7 @@ export function createMeterServer({
         url.pathname === '/v1/providers/reload' ||
         url.pathname === '/v1/providers/import' ||
         url.pathname === '/v1/providers/auth' ||
+        url.pathname === '/v1/providers/auth/resume' ||
         url.pathname === '/v1/fingerprint/endpoints' ||
         url.pathname === '/v1/fingerprint/run')
     ) {
@@ -836,6 +900,12 @@ export function createMeterServer({
               res.end(JSON.stringify({ ok: false, error: '请填写 Base URL 和模型名称' }));
               return;
             }
+            const urlCheck = validateEndpointBaseUrl(baseUrl);
+            if (!urlCheck.ok) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: urlCheck.error }));
+              return;
+            }
             const id =
               typeof payload?.id === 'string' && payload.id.trim()
                 ? payload.id.trim()
@@ -848,7 +918,7 @@ export function createMeterServer({
                   ? payload.name.trim()
                   : model,
               protocol: payload?.protocol === 'anthropic' ? 'anthropic' : 'openai',
-              baseUrl,
+              baseUrl: urlCheck.url,
               model,
               apiKey:
                 typeof payload?.apiKey === 'string' && payload.apiKey.trim()
@@ -1086,6 +1156,18 @@ export function createMeterServer({
               safeStoragePasswords,
             })
               .then(async (q) => {
+                if (!config.claudeQuotaEnabled) {
+                  if (!res.headersSent) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(
+                      JSON.stringify({
+                        ok: false,
+                        error: 'Claude 联网配额同步已在请求期间被关闭',
+                      })
+                    );
+                  }
+                  return;
+                }
                 if (q?.resolvedCookieHeader) {
                   config.cursorCookie = q.resolvedCookieHeader;
                   persistConfig();
@@ -1148,6 +1230,18 @@ export function createMeterServer({
               cliCredentialsList,
             })
               .then(async (q) => {
+                if (!config.claudeQuotaEnabled) {
+                  if (!res.headersSent) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(
+                      JSON.stringify({
+                        ok: false,
+                        error: 'Claude 联网配额同步已在请求期间被关闭',
+                      })
+                    );
+                  }
+                  return;
+                }
                 if (q?.resolvedCookieHeader) {
                   config.claudeCookie = q.resolvedCookieHeader;
                   persistConfig();
@@ -1189,6 +1283,17 @@ export function createMeterServer({
                   res.writeHead(500, { 'Content-Type': 'application/json' });
                   res.end(JSON.stringify({ ok: false, error: '同步 Claude 本地登录态失败' }));
                 }
+              });
+            return;
+          }
+          if (url.pathname === '/v1/providers/auth/resume') {
+            const key = payload?.key;
+            externalProviders.resumeWebSession(key, payload?.credentials, payload?.savedAtMs,
+              () => enableExternalProviders && config.enabled !== false && config.tools[key] !== false)
+              .catch(() => false)
+              .then(ok => {
+                res.writeHead(ok ? 200 : 409, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok }));
               });
             return;
           }
@@ -1447,7 +1552,7 @@ export function createMeterServer({
               return;
             }
           }
-          if (!turn || !turn.turnUid || !turn.tool || !turn.sessionId) {
+          if (!turn || !turn.turnUid || !turn.tool || !turn.sessionId || !turn.turnId) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'invalid turn payload' }));
             return;
@@ -1473,6 +1578,12 @@ export function createMeterServer({
 
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'not found' }));
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'internal server error' }));
+      }
+    }
   });
 
   let spoolTimer = null;
@@ -1480,8 +1591,18 @@ export function createMeterServer({
   let cursorInitialSyncTimer = null;
 
   async function start() {
-    await new Promise((resolve) => {
-      server.listen(port, '127.0.0.1', resolve);
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, '127.0.0.1');
     });
 
     const spooled = drainCursorSpoolIfEnabled();
@@ -1535,8 +1656,22 @@ export function createMeterServer({
     if (spoolTimer) clearInterval(spoolTimer);
     if (cursorHistoryTimer) clearInterval(cursorHistoryTimer);
     if (cursorInitialSyncTimer) clearTimeout(cursorInitialSyncTimer);
-    for (const res of sseClients) res.end();
+    for (const [res, timer] of sseClients) {
+      clearInterval(timer);
+      try {
+        res.end();
+      } catch {}
+    }
     sseClients.clear();
+    await Promise.race([
+      Promise.allSettled([
+        codexAdapter.waitIdle?.(),
+        antigravityAdapter.waitIdle?.(),
+        cursorSyncInflight,
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]);
+    server.closeIdleConnections?.();
     await new Promise((resolve) => server.close(resolve));
     store.close();
   }

@@ -2,7 +2,7 @@
   "name": "ai-turn-meter",
   "displayName": "AI Turn Meter",
   "description": "Auto-updating per-turn input/output tokens, cache hit rate, and TPS in the status bar via local AI Turn Meter daemon.",
-  "version": "0.2.39",
+  "version": "0.2.40",
   "publisher": "local-ai-turn-meter",
   "extensionKind": [
     "ui"
@@ -38,7 +38,7 @@
         },
         "aiTurnMeter.toolFilter": {
           "type": "string",
-          "enum": ["auto", "cursor", "codebuddy", "antigravity", "codex"],
+          "enum": ["auto", "cursor", "claude", "codebuddy", "antigravity", "codex"],
           "default": "auto",
           "description": "Auto-detect host IDE or pin a specific tool."
         }

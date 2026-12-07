@@ -47,6 +47,23 @@ enum ToolGlyph {
     }
   }
 
+  private static let symbolLock = NSLock()
+  private static var symbolExistsCache: [String: Bool] = [:]
+
+  private static func hasSystemSymbol(_ name: String) -> Bool {
+    symbolLock.lock()
+    defer { symbolLock.unlock() }
+    if let cached = symbolExistsCache[name] {
+      return cached
+    }
+    let exists = NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil
+    if symbolExistsCache.count >= 256 {
+      symbolExistsCache.removeAll(keepingCapacity: true)
+    }
+    symbolExistsCache[name] = exists
+    return exists
+  }
+
   @ViewBuilder
   static func iconView(for key: String, sfSymbolOverride: String? = nil, size: CGFloat = 15) -> some View {
     if let img = brandImage(for: key) {
@@ -58,7 +75,7 @@ enum ToolGlyph {
         .frame(width: size, height: size)
     } else {
       let symbolName: String = {
-        if let custom = sfSymbolOverride, !custom.isEmpty, NSImage(systemSymbolName: custom, accessibilityDescription: nil) != nil {
+        if let custom = sfSymbolOverride, !custom.isEmpty, hasSystemSymbol(custom) {
           return custom
         }
         return iconName(for: key)

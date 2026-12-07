@@ -20,12 +20,11 @@ import {
   APP_SPECS,
   DEFAULT_DAEMON_PORT,
   hasAppHelpersRunning,
+  inspectAppsStatusAsync,
   isAppRunning,
   isCdpHttpReady,
   isPortListening,
   readActivePort,
-  readListeningTcpPorts,
-  readProcessCommandLines,
   readRunningProcessArgs,
   resolveAppPaths,
 } from '../src/apps.mjs';
@@ -149,7 +148,9 @@ Usage:
     --no-link                           跳过 ~/.local/bin/ai-turn-meter 软链
     --no-daemon                         跳过 LaunchAgent 注册与拉起
   ai-turn-meter uninstall [--dry-run]   卸载 LaunchAgent、VSIX、Cursor Hooks 与 CLI 软链
-  ai-turn-meter open <target|all>       开启调试口并打开指定软件 (codex|cursor|codebuddy|antigravity|all)
+  ai-turn-meter open <target|all>       带调试口打开客户端，可用 --no-restart 保留正在运行的实例
+  ai-turn-meter dock-launcher <target>  创建或定位 Antigravity、Cursor 的程序坞启动器
+  ai-turn-meter open <target...|all> --pending  批量重开已运行、启用消息旁 TPS 且尚未接入的客户端
   ai-turn-meter ssh-info [host]         输出 Cursor Remote-SSH 所需的 RemoteForward、hooks.json 与一键命令
   ai-turn-meter ssh-apply <host>        一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端）
   ai-turn-meter app-autostart <action>  管理菜单栏应用开机自启 (enable|disable|status)
@@ -157,39 +158,20 @@ Usage:
 }
 
 async function cmdStatus(jsonMode = false) {
-  let state = null;
-  let online = false;
+  let snapshot = null;
   try {
-    const res = await fetch(`http://127.0.0.1:${PORT}/v1/state`, { signal: AbortSignal.timeout(1500) });
-    if (res.ok) {
-      state = await res.json();
-      online = true;
-    }
+    const res = await fetch(`http://127.0.0.1:${PORT}/v1/apps?refresh=1`, { signal: AbortSignal.timeout(4000) });
+    if (res.ok) snapshot = await res.json();
   } catch {}
-
-  const listeningPorts = readListeningTcpPorts();
-  const processLines = readProcessCommandLines();
-  const apps = {};
-  for (const [key, spec] of Object.entries(APP_SPECS)) {
-    const resolved = resolveAppPaths(spec);
-    const cdpPort = resolved.installed ? readActivePort(resolved, undefined, listeningPorts) : null;
-    apps[key] = {
-      name: resolved.name,
-      appPath: resolved.appPath,
-      installed: resolved.installed,
-      running: isAppRunning(resolved, processLines),
-      cdpPort,
-      latestTurn: state?.byTool?.[key] || null,
-    };
-  }
-
-  let providersMeta = null;
-  if (online) {
+  let state = snapshot?.state ?? null;
+  if (!snapshot) {
     try {
-      const pRes = await fetch(`http://127.0.0.1:${PORT}/v1/providers`, { signal: AbortSignal.timeout(1500) });
-      if (pRes.ok) providersMeta = await pRes.json();
+      const res = await fetch(`http://127.0.0.1:${PORT}/v1/state`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) state = await res.json();
     } catch {}
   }
+  const online = Boolean(snapshot?.online || state);
+  const apps = snapshot?.apps ?? await inspectAppsStatusAsync({ byTool: state?.byTool });
 
   if (jsonMode) {
     const config = state?.config || readLocalPublicConfig();
@@ -200,8 +182,8 @@ async function cmdStatus(jsonMode = false) {
         online,
         config,
         apps,
-        externalProviders: online ? (providersMeta?.providers || []) : null,
-        providersDir: providersMeta?.providersDir || null,
+        externalProviders: snapshot?.externalProviders ?? null,
+        providersDir: snapshot?.providersDir ?? null,
         state,
       })
     );
@@ -224,7 +206,8 @@ async function cmdStatus(jsonMode = false) {
             ? 'CDP未检测到'
             : 'CDP未启用';
     const t = app.latestTurn;
-    console.log(`- ${key.padEnd(11)} [${cdpLabel}]  ${t ? `${t.model} | ${t.inlineText}` : '暂无记录'}`);
+    const counts = app.inlinePages?.map(p => p ? `${p.mountedCount}/${p.replyCount}` : '待确认').join('、');
+    console.log(`- ${key.padEnd(11)} [${cdpLabel}${counts ? ` · 胶囊/回复栏 ${counts}` : ''}]  ${t ? `${t.model} | ${t.inlineText}` : '暂无记录'}`);
   }
 }
 
@@ -319,6 +302,9 @@ export async function openSingleApp(
   target,
   {
     exitOnError = true,
+    restartIfRunning = true,
+    withInline = true,
+    onlyPending = false,
     execFileSyncFn = execFileSync,
     resolveAppPathsFn = resolveAppPaths,
     readActivePortFn = readActivePort,
@@ -337,49 +323,65 @@ export async function openSingleApp(
     return false;
   };
 
-  const baseSpec = APP_SPECS[target];
+  const baseSpec = Object.hasOwn(APP_SPECS, target) ? APP_SPECS[target] : null;
   if (!baseSpec) {
     return fail(`Unknown app "${target}". Choose: codex | claude | cursor | codebuddy | antigravity | all`);
   }
   const spec = resolveAppPathsFn(baseSpec);
   if (!spec.installed || !spec.appPath) {
+    if (onlyPending) return true;
     return fail(`Not installed: ${spec.bundleName}`);
   }
   const launchEnv = buildCleanLaunchEnv(baseEnv);
-  if (spec.supportsCdp === false) {
-    execFileSyncFn('open', ['-a', spec.appPath], { env: launchEnv });
-    console.log(
-      `Opened ${spec.name} (official ${spec.bundleName} disables --remote-debugging-port; quota syncs without CDP)`
-    );
+  const open = (args) => {
+    try {
+      execFileSyncFn('open', args, { env: launchEnv, timeout: 5000, stdio: ['ignore', 'ignore', 'pipe'] });
+      return true;
+    } catch {
+      return fail(`无法打开 ${spec.name}`);
+    }
+  };
+  if (spec.supportsCdp === false || !withInline) {
+    if (onlyPending) return true;
+    if (!open(['-a', spec.appPath])) return false;
+    console.log(`Opened ${spec.name}`);
     return true;
   }
+  let running = isAppRunningFn(spec);
+  if (onlyPending && !running) return true;
+  if (running && !restartIfRunning) return open(['-a', spec.appPath]);
+
   const activePort = readActivePortFn(spec);
-  if (activePort && (await isCdpHttpReadyFn(activePort))) {
-    execFileSyncFn('open', ['-a', spec.appPath], { env: launchEnv });
-    console.log(`Focused ${spec.name}`);
-    return true;
+  const hasReadyTarget = running && (
+    (activePort && await isCdpHttpReadyFn(activePort)) ||
+    (activePort && activePort !== spec.port && isPortListeningFn(spec.port) && await isCdpHttpReadyFn(spec.port))
+  );
+  if (hasReadyTarget) return onlyPending || open(['-a', spec.appPath]);
+
+  if (activePort || isPortListeningFn(spec.port)) {
+    if (!restartIfRunning) return open(['-a', spec.appPath]);
+    return fail(`${spec.name} 的端口 ${activePort || spec.port} 正在监听，但暂未发现可用页面。请打开一个对话窗口后刷新状态。`);
   }
 
-  // Capture existing launch flags (e.g. --mute-audio) before quitting so guards or user switches survive restart.
-  const preservedArgs = readRunningProcessArgsFn(spec);
-  let running = isAppRunningFn(spec);
+  // Re-check after probing: a client could have been opened or closed while discovery was running.
+  running = isAppRunningFn(spec);
+  if (onlyPending && !running) return true;
+  if (running && !restartIfRunning) return open(['-a', spec.appPath]);
+  const preservedArgs = running ? readRunningProcessArgsFn(spec) : [];
 
   if (running) {
     let quitErr = '';
+    const deadline = Date.now() + 8000;
     try {
       execFileSyncFn('osascript', ['-e', `tell application "${spec.name}" to quit`], {
         encoding: 'utf8',
         stdio: ['ignore', 'ignore', 'pipe'],
+        timeout: 8000,
       });
     } catch (e) {
       quitErr = String(e?.stderr || e?.message || '').trim();
     }
-    const deadline = Date.now() + 8000;
-    while (Date.now() < deadline) {
-      if (!isAppRunningFn(spec)) {
-        running = false;
-        break;
-      }
+    while ((running = isAppRunningFn(spec)) && Date.now() < deadline) {
       await sleepFn(250);
     }
     if (running) {
@@ -398,10 +400,8 @@ export async function openSingleApp(
   }
 
   const launchArgs = [...preservedArgs, `--remote-debugging-port=${spec.port}`];
-  execFileSyncFn('open', ['-na', spec.appPath, '--args', ...launchArgs], {
-    stdio: 'ignore',
-    env: launchEnv,
-  });
+  const launchMode = onlyPending ? '-gna' : restartIfRunning ? '-na' : '-a';
+  if (!open([launchMode, spec.appPath, '--args', ...launchArgs])) return false;
 
   const cdpDeadline = Date.now() + 10000;
   let ready = false;
@@ -418,10 +418,9 @@ export async function openSingleApp(
     ready = isPortListeningFn(spec.port) && (await isCdpHttpReadyFn(spec.port));
   }
   if (!ready) {
-    const postArgs = readRunningProcessArgsFn(spec);
     const detail = isAppRunningFn(spec)
-      ? `${spec.name} 启动后调试口 ${spec.port} 未保持开启（当前进程参数：${postArgs.join(' ') || '无'}，可能被其他守护脚本重启覆盖）`
-      : `${spec.name} 未能开启调试口 ${spec.port}`;
+      ? `${spec.name} 已打开，但未找到可接入的对话页面。请打开对话窗口后刷新状态。`
+      : `${spec.name} 未能带调试口启动（端口 ${spec.port}）`;
     return fail(detail);
   }
 
@@ -429,22 +428,49 @@ export async function openSingleApp(
   return true;
 }
 
-async function cmdOpen(target) {
+function inlineRequested(config, key) {
+  return config.enabled !== false && config.inlineEnabled !== false &&
+    config.tools?.[key] !== false && config.inlineTools?.[key] !== false;
+}
+
+export async function openPendingApps(targets, { config = readLocalPublicConfig(), openApp = openSingleApp } = {}) {
+  let allOk = true;
+  for (const key of new Set(targets)) {
+    const spec = Object.hasOwn(APP_SPECS, key) ? APP_SPECS[key] : null;
+    if (!spec || spec.supportsCdp === false || !inlineRequested(config, key)) continue;
+    if (!await openApp(key, { exitOnError: false, onlyPending: true })) allOk = false;
+  }
+  return allOk;
+}
+
+async function cmdOpen(targets, flags) {
+  const [target] = targets;
+  if (flags.includes('--pending')) {
+    if (!target) {
+      console.error('请指定待接入客户端，或使用 ai-turn-meter open all --pending');
+      process.exitCode = 1;
+      return;
+    }
+    if (!await openPendingApps(target === 'all' ? Object.keys(APP_SPECS) : targets)) process.exitCode = 1;
+    return;
+  }
+  const restartIfRunning = !flags.includes('--no-restart');
+  const cfg = readLocalPublicConfig();
   if (target === 'all') {
-    const cfg = readLocalPublicConfig();
     let allOk = true;
     for (const k of ['antigravity', 'codex', 'cursor', 'codebuddy']) {
       if (cfg.tools?.[k] === false) continue;
       if (APP_SPECS[k]?.supportsCdp === false) continue;
       if (resolveAppPaths(APP_SPECS[k]).installed) {
-        const ok = await openSingleApp(k, { exitOnError: false });
+        const ok = await openSingleApp(k, { exitOnError: false, restartIfRunning,
+          withInline: !flags.includes('--respect-settings') || inlineRequested(cfg, k) });
         if (!ok) allOk = false;
       }
     }
     if (!allOk) process.exit(1);
     return;
   }
-  await openSingleApp(target, { exitOnError: true });
+  await openSingleApp(target, { restartIfRunning, withInline: !flags.includes('--respect-settings') || inlineRequested(cfg, target) });
 }
 
 function fmtUsd(val) {
@@ -1089,6 +1115,15 @@ async function main() {
     console.log(getPkgVersion());
   } else if (flags.includes('--help') || flags.includes('-h') || cmd === 'help') {
     printHelp();
+  } else if (cmd === 'dock-launcher') {
+    const { createDockLauncher } = await import('../src/dock-launcher.mjs');
+    try {
+      const path = createDockLauncher(argv[argv.indexOf(cmd) + 1]);
+      console.log(jsonMode ? JSON.stringify({ path }) : path);
+    } catch (err) {
+      console.error(err.message);
+      process.exitCode = 1;
+    }
   } else if (cmd === 'status' || !cmd) {
     await cmdStatus(jsonMode);
   } else if (cmd === 'providers') {
@@ -1121,8 +1156,8 @@ async function main() {
     const action = posArgs.length > 0 ? posArgs[0] : 'status';
     cmdAppAutostart(action, flags, dryRun, jsonMode);
   } else if (cmd === 'open') {
-    const target = argv[argv.indexOf('open') + 1];
-    await cmdOpen(target);
+    const targets = argv.slice(argv.indexOf('open') + 1).filter((arg) => !arg.startsWith('-'));
+    await cmdOpen(targets, flags);
   } else if (cmd === 'ssh-info') {
     const idx = argv.indexOf('ssh-info');
     const host = argv[idx + 1] && !argv[idx + 1].startsWith('-') ? argv[idx + 1] : undefined;

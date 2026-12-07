@@ -580,7 +580,15 @@ export function finalizeUsageBuckets(bucketMap) {
   return Array.from(bucketMap.values());
 }
 
+export const PRICING_SCHEMA_REV = 1;
+const SANITIZED_BUCKETS = Symbol('sanitizedUsageBuckets');
+const DEFAULT_RATE_META_CACHE = new Map();
+const CUSTOM_RATE_META_CACHE = new WeakMap();
+
 export function sanitizeUsageBuckets(raw) {
+  if (Array.isArray(raw) && raw[SANITIZED_BUCKETS] === true) {
+    return raw;
+  }
   let arr = raw;
   if (typeof arr === 'string') {
     const trimmed = arr.trim();
@@ -625,7 +633,9 @@ export function sanitizeUsageBuckets(raw) {
       out,
     });
   }
-  return outList.length > 0 ? outList : null;
+  if (outList.length === 0) return null;
+  Object.defineProperty(outList, SANITIZED_BUCKETS, { value: true });
+  return outList;
 }
 
 export function defaultCustomPricingPath() {
@@ -644,9 +654,28 @@ export function loadCustomPricing(filePath = defaultCustomPricingPath()) {
     if (!raw || typeof raw !== 'object') return null;
     const normalized = {};
     for (const [k, v] of Object.entries(raw)) {
-      if (v && typeof v === 'object' && typeof v.input === 'number' && typeof v.output === 'number') {
-        normalized[String(k).trim().toLowerCase()] = v;
+      if (!v || typeof v !== 'object') continue;
+      if (!Number.isFinite(v.input) || v.input < 0 || !Number.isFinite(v.output) || v.output < 0) continue;
+      const entry = {
+        input: v.input,
+        output: v.output,
+      };
+      for (const optKey of [
+        'cacheRead',
+        'cacheWrite',
+        'cacheWrite1h',
+        'fastMultiplier',
+        'ultrafastMultiplier',
+        'usGeoMultiplier',
+        'thresholdTokens',
+      ]) {
+        if (typeof v[optKey] === 'number' && Number.isFinite(v[optKey]) && v[optKey] >= 0) {
+          entry[optKey] = v[optKey];
+        }
       }
+      if (v.above && typeof v.above === 'object') entry.above = v.above;
+      if (Array.isArray(v.effectiveChanges)) entry.effectiveChanges = v.effectiveChanges;
+      normalized[String(k).trim().toLowerCase()] = entry;
     }
     customCache.set(filePath, { mtimeMs: st.mtimeMs, rates: normalized });
     return normalized;
@@ -674,7 +703,6 @@ function normalizeModelCandidateEntries(rawModel) {
   const slashParts = raw.split('/');
   if (slashParts.length > 1) {
     addCandidate(candidateMap, slashParts[slashParts.length - 1], null);
-    addCandidate(candidateMap, slashParts[0], null);
   }
 
   for (const c of Array.from(candidateMap.keys())) {
@@ -704,7 +732,7 @@ function normalizeModelCandidateEntries(rawModel) {
       : /(?:^|-)fast(?:-|$)/.test(strippedSuffix)
         ? 'fast'
         : null;
-    const noEffort = noContext.replace(effortRe, '');
+    const noEffort = noContext.replace(effortRe, '').replace(/-(?:1m|200k)$/, '');
     addCandidate(candidateMap, noEffort, inferredTier);
 
     // Normalize claude-opus-5-5 -> claude-opus-5.5 and glm-5p3 -> glm-5.3
@@ -752,7 +780,7 @@ function rateSupportsInferredTier(rate, inferredServiceTier) {
   return true;
 }
 
-function resolveModelPricingMeta(model, customRates = null) {
+function resolveModelPricingMetaUncached(model, customRates = null) {
   const entries = normalizeModelCandidateEntries(model);
   if (entries.length === 0) return null;
 
@@ -766,6 +794,36 @@ function resolveModelPricingMeta(model, customRates = null) {
     }
   }
   return null;
+}
+
+function resolveModelPricingMeta(model, customRates = null) {
+  if (typeof model !== 'string' || !model) return null;
+  const hasCustom = Boolean(customRates && typeof customRates === 'object');
+  if (!hasCustom) {
+    if (DEFAULT_RATE_META_CACHE.has(model)) {
+      return DEFAULT_RATE_META_CACHE.get(model);
+    }
+    const res = resolveModelPricingMetaUncached(model, null);
+    if (DEFAULT_RATE_META_CACHE.size >= 4096) {
+      DEFAULT_RATE_META_CACHE.clear();
+    }
+    DEFAULT_RATE_META_CACHE.set(model, res);
+    return res;
+  }
+  let customMap = CUSTOM_RATE_META_CACHE.get(customRates);
+  if (!customMap) {
+    customMap = new Map();
+    CUSTOM_RATE_META_CACHE.set(customRates, customMap);
+  }
+  if (customMap.has(model)) {
+    return customMap.get(model);
+  }
+  const res = resolveModelPricingMetaUncached(model, customRates);
+  if (customMap.size >= 4096) {
+    customMap.clear();
+  }
+  customMap.set(model, res);
+  return res;
 }
 
 /**
@@ -962,24 +1020,37 @@ export function estimateTurnCost(turn, customRates = null) {
     };
   }
 
+  const finiteNonNeg = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
   const base = applyEffectiveSchedule(meta.rate, turn?.completedAtMs);
-  const totalInputTokens = Math.max(0, Number(turn.totalInputTokens) || 0);
-  const rawCacheRead = Math.max(0, Number(turn.cacheReadTokens) || 0);
-  const rawCacheWrite = Math.max(0, Number(turn.cacheWriteTokens) || 0);
-  const cacheReadTokens = totalInputTokens > 0 ? Math.min(rawCacheRead, totalInputTokens) : rawCacheRead;
-  const cacheWriteTokens =
-    totalInputTokens > 0
-      ? Math.min(rawCacheWrite, Math.max(0, totalInputTokens - cacheReadTokens))
-      : rawCacheWrite;
-  const rawCacheWrite1h = Math.max(0, Number(turn.cacheWrite1hTokens) || 0);
+  const hasExplicitTotalInput =
+    turn?.totalInputTokens !== undefined &&
+    turn?.totalInputTokens !== null &&
+    Number.isFinite(Number(turn.totalInputTokens));
+  const totalInputTokens = finiteNonNeg(turn?.totalInputTokens);
+  const rawCacheRead = finiteNonNeg(turn?.cacheReadTokens);
+  const rawCacheWrite = finiteNonNeg(turn?.cacheWriteTokens);
+  const cacheReadTokens = hasExplicitTotalInput ? Math.min(rawCacheRead, totalInputTokens) : rawCacheRead;
+  const cacheWriteTokens = hasExplicitTotalInput
+    ? Math.min(rawCacheWrite, Math.max(0, totalInputTokens - cacheReadTokens))
+    : rawCacheWrite;
+  const rawCacheWrite1h = finiteNonNeg(turn?.cacheWrite1hTokens);
   const cacheWrite1hTokens = Math.min(rawCacheWrite1h, cacheWriteTokens);
   const cacheWrite5mTokens = Math.max(0, cacheWriteTokens - cacheWrite1hTokens);
-  const uncachedInputTokens =
-    turn.uncachedInputTokens !== undefined && turn.uncachedInputTokens !== null
-      ? Math.max(0, Number(turn.uncachedInputTokens) || 0)
-      : Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens);
-  const outputTokens = Math.max(0, Number(turn.outputTokens) || 0);
-  const callCount = Math.max(1, Number(turn.callCount) || 1);
+  const hasExplicitUncached =
+    turn?.uncachedInputTokens !== undefined &&
+    turn?.uncachedInputTokens !== null &&
+    Number.isFinite(Number(turn.uncachedInputTokens));
+  const rawUncached = hasExplicitUncached ? finiteNonNeg(turn.uncachedInputTokens) : 0;
+  const uncachedInputTokens = hasExplicitUncached
+    ? hasExplicitTotalInput
+      ? Math.min(rawUncached, Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens))
+      : rawUncached
+    : Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens);
+  const outputTokens = finiteNonNeg(turn?.outputTokens);
+  const callCount = Math.max(1, finiteNonNeg(turn?.callCount) || 1);
 
   const avgContextTokens = totalInputTokens / callCount;
   const isCursorHookCumulative = turn?.host === 'cursor-ide' && callCount <= 1;
@@ -1000,18 +1071,22 @@ export function estimateTurnCost(turn, customRates = null) {
     cacheWrite1hTokens,
     outputTokens,
   });
+  const safeUsd = (v) => (Number.isFinite(v) && v > 0 ? Number(v.toFixed(6)) : 0);
   const costUsd =
     explicitCost !== null
       ? explicitCost
-      : part.uncachedCostUsd + part.cacheReadCostUsd + part.cacheWriteCostUsd + part.outputCostUsd;
+      : Math.max(0, part.uncachedCostUsd) +
+        Math.max(0, part.cacheReadCostUsd) +
+        Math.max(0, part.cacheWriteCostUsd) +
+        Math.max(0, part.outputCostUsd);
 
   return {
     priced: true,
-    costUsd: Number(costUsd.toFixed(6)),
-    savingsUsd: Number(part.savingsUsd.toFixed(6)),
-    uncachedCostUsd: Number(part.uncachedCostUsd.toFixed(6)),
-    cacheReadCostUsd: Number(part.cacheReadCostUsd.toFixed(6)),
-    cacheWriteCostUsd: Number(part.cacheWriteCostUsd.toFixed(6)),
-    outputCostUsd: Number(part.outputCostUsd.toFixed(6)),
+    costUsd: safeUsd(costUsd),
+    savingsUsd: safeUsd(part.savingsUsd),
+    uncachedCostUsd: safeUsd(part.uncachedCostUsd),
+    cacheReadCostUsd: safeUsd(part.cacheReadCostUsd),
+    cacheWriteCostUsd: safeUsd(part.cacheWriteCostUsd),
+    outputCostUsd: safeUsd(part.outputCostUsd),
   };
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,6 +42,45 @@ function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body =
     req.end();
   });
 }
+
+test('retired window TPS settings are ignored while provider display preferences survive restart', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'atm-tps-modes-'));
+  const options = { port: 0, dbPath: ':memory:', stateDir, enableWatchers: false, enableCdp: false, enableExternalProviders: false };
+  writeFileSync(join(stateDir, 'config.json'), JSON.stringify({
+    inlineModes: { codex: 'overlay', antigravity: 'overlay' },
+    inlineTools: { codex: false },
+  }));
+  async function withMeter(check) {
+    const meter = createMeterServer(options);
+    try {
+      const { port } = await meter.start();
+      await check(`http://127.0.0.1:${port}/v1/config`, meter.authToken);
+    } finally {
+      await meter.stop();
+    }
+  }
+  try {
+    await withMeter(async (url, token) => {
+      const initial = await (await fetch(url)).json();
+      assert.equal(initial.inlineModes, undefined);
+      assert.equal(initial.inlineTools.codex, false);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-ATM-Token': token },
+        body: JSON.stringify({ inlineTools: { antigravity: true } }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).config.inlineTools.antigravity, true);
+    });
+    await withMeter(async (url) => {
+      const saved = await (await fetch(url)).json();
+      assert.equal(saved.inlineModes, undefined);
+      assert.equal(saved.inlineTools.codex, false);
+    });
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
 
 test('Daemon enforces local Host, blocks browser Origins, requires X-ATM-Token, and sets 0600 permissions', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'atm-sec-'));

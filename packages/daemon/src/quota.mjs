@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
@@ -10,6 +10,7 @@ import {
   buildLanguageServerEndpoints,
   inspectAntigravityLanguageServers,
 } from './adapters/antigravity.mjs';
+import { readDaemonToken } from './auth.mjs';
 import {
   getProxyState,
   httpRequestJson,
@@ -17,6 +18,7 @@ import {
   normalizeProxyUrl,
   parseSystemProxyInfo,
   readClaudeSettingsProxyUrl,
+  redactProxyUrl,
   resetNetProxyCacheForTests,
   resolveAppHelperBin,
   resolveClaudeProxyConfig,
@@ -120,9 +122,10 @@ export function computeQuotaWindow({
     windowSeconds > 0 &&
     timeLeftSec !== null &&
     timeLeftSec > 0 &&
-    timeLeftSec <= windowSeconds
+    timeLeftSec <= windowSeconds + 60
   ) {
-    const elapsedSec = windowSeconds - timeLeftSec;
+    const clampedTimeLeftSec = Math.min(windowSeconds, timeLeftSec);
+    const elapsedSec = Math.max(0, windowSeconds - clampedTimeLeftSec);
     const expectedUsed = Math.min(100, Math.max(0, (elapsedSec / windowSeconds) * 100));
     const expectedRem = Number((100 - expectedUsed).toFixed(1));
     pacePct = rem > 0.05 ? expectedRem : null;
@@ -345,6 +348,61 @@ export function resolveCodexUsageUrl(codexHome, configContents = null) {
 
 const MAX_CODEX_RATE_LIMIT_FILES = 15;
 const MAX_CODEX_RATE_LIMIT_BYTES = 20 * 1024 * 1024;
+const CODEX_RATE_LIMIT_TAIL_BYTES = 1024 * 1024;
+const SALTYSALT_BUF = Buffer.from('saltysalt', 'utf8');
+const SAFE_STORAGE_KEY_CACHE = new Map();
+
+function getSafeStorageDerivedKey(password) {
+  let key = SAFE_STORAGE_KEY_CACHE.get(password);
+  if (!key) {
+    key = pbkdf2Sync(Buffer.from(password, 'utf8'), SALTYSALT_BUF, 1003, 16, 'sha1');
+    if (SAFE_STORAGE_KEY_CACHE.size >= 64) SAFE_STORAGE_KEY_CACHE.clear();
+    SAFE_STORAGE_KEY_CACHE.set(password, key);
+  }
+  return key;
+}
+
+function readCodexRateLimitFromTailSync(filePath, size) {
+  let fd = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const readBytes = Math.min(size, CODEX_RATE_LIMIT_TAIL_BYTES);
+    const offset = Math.max(0, size - readBytes);
+    const buf = Buffer.allocUnsafe(readBytes);
+    const bytesRead = readSync(fd, buf, 0, readBytes, offset);
+    if (bytesRead <= 0) return { found: null, fallback: null, lineCount: 0 };
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    const lines = text.split('\n');
+    const startIdx = offset > 0 ? 1 : 0;
+    let fallbackRl = null;
+    for (let i = lines.length - 1; i >= startIdx; i -= 1) {
+      const line = lines[i];
+      if (!line || !line.includes('rate_limits')) continue;
+      try {
+        const obj = JSON.parse(line);
+        const rl = obj?.payload?.rate_limits;
+        if (
+          rl &&
+          (typeof rl.primary?.used_percent === 'number' || typeof rl.secondary?.used_percent === 'number')
+        ) {
+          if (!rl.limit_id || rl.limit_id === 'codex') {
+            return { found: rl, fallback: fallbackRl, lineCount: lines.length - startIdx };
+          }
+          if (!fallbackRl) fallbackRl = rl;
+        }
+      } catch {}
+    }
+    return { found: null, fallback: fallbackRl, lineCount: lines.length - startIdx };
+  } catch {
+    return { found: null, fallback: null, lineCount: 0 };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
 
 async function findNewestCodexRateLimits(codexHome, nowMs = Date.now()) {
   try {
@@ -374,17 +432,31 @@ async function findNewestCodexRateLimits(codexHome, nowMs = Date.now()) {
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const { p, size } of candidates.slice(0, MAX_CODEX_RATE_LIMIT_FILES)) {
       if (size > MAX_CODEX_RATE_LIMIT_BYTES) continue;
+      let tailFallback = null;
+      if (!p.endsWith('.zst') && size > 0) {
+        const tail = readCodexRateLimitFromTailSync(p, size);
+        if (tail.found) return tail.found;
+        tailFallback = tail.fallback;
+        if (size <= CODEX_RATE_LIMIT_TAIL_BYTES) {
+          if (tailFallback) return tailFallback;
+          continue;
+        }
+      }
+
       const ringSize = 4000;
       const ring = new Array(ringSize);
       let ringTotal = 0;
       const ok = await forEachFileLine(p, (line) => {
-        if (!line.trim()) return;
+        if (!line || !line.includes('rate_limits')) return;
         ring[ringTotal % ringSize] = line;
         ringTotal += 1;
       });
-      if (!ok || ringTotal === 0) continue;
+      if (!ok || ringTotal === 0) {
+        if (tailFallback) return tailFallback;
+        continue;
+      }
       const kept = Math.min(ringTotal, ringSize);
-      let fallbackRl = null;
+      let fallbackRl = tailFallback;
       for (let k = 0; k < kept; k += 1) {
         const line = ring[(ringTotal - 1 - k) % ringSize];
         try {
@@ -495,7 +567,7 @@ export async function fetchCodexQuota(nowMs = Date.now(), { allowNetwork = true 
       }
     }
 
-    if (!rateLimit) {
+    if (!rateLimit && networkErrorKind !== 'unauthorized') {
       const localRl = await findNewestCodexRateLimits(codexHome, nowMs);
       if (localRl) {
         if (localRl.plan_type) planTitle = formatCodexPlan(localRl.plan_type);
@@ -568,11 +640,22 @@ function postLocalLsJson(port, csrf, path, useHttps = true) {
         timeout: 1500,
       },
       (res) => {
+        res.setEncoding('utf8');
         let chunks = '';
+        let tooLarge = false;
         res.on('data', (d) => {
+          if (tooLarge) return;
+          if (chunks.length + d.length > 4 * 1024 * 1024) {
+            tooLarge = true;
+            req.destroy();
+            reject(new Error('response body exceeds 4MB'));
+            return;
+          }
           chunks += d;
         });
-        res.on('end', () => resolve({ status: res.statusCode, body: chunks }));
+        res.on('end', () => {
+          if (!tooLarge) resolve({ status: res.statusCode, body: chunks });
+        });
       }
     );
     req.on('error', reject);
@@ -798,6 +881,14 @@ export async function fetchAntigravityQuota(
   }
 }
 
+function toSqliteFileUri(dbPath, query = 'immutable=1') {
+  const encoded = String(dbPath || '')
+    .replace(/%/g, '%25')
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F');
+  return query ? `file:${encoded}?${query}` : `file:${encoded}`;
+}
+
 function normalizeCursorCookieInput(raw) {
   if (typeof raw !== 'string') return null;
   let text = raw.trim();
@@ -807,7 +898,7 @@ function normalizeCursorCookieInput(raw) {
   }
   if (!text) return null;
   if (text.includes('WorkosCursorSessionToken=')) return text;
-  if (text.includes('=')) return text;
+  if (/^[A-Za-z0-9_.-]+\s*=(?!=)\s*\S/.test(text)) return text;
   return `WorkosCursorSessionToken=${encodeURIComponent(text)}`;
 }
 
@@ -850,7 +941,7 @@ export function decryptCursorSafeStorageToken(encryptedValue, passwords = []) {
   for (const password of passwords) {
     if (typeof password !== 'string' || !password) continue;
     try {
-      const key = pbkdf2Sync(Buffer.from(password, 'utf8'), Buffer.from('saltysalt', 'utf8'), 1003, 16, 'sha1');
+      const key = getSafeStorageDerivedKey(password);
       const decipher = createDecipheriv('aes-128-cbc', key, iv);
       const dec = Buffer.concat([decipher.update(payload), decipher.final()]).toString('utf8').trim();
       if (dec && dec.split('.').length >= 3) {
@@ -902,7 +993,7 @@ function readCursorStateDb(dbPath) {
   } catch {
     if (!existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
       try {
-        return openRead(`file://${encodeURI(dbPath)}?immutable=1`);
+        return openRead(toSqliteFileUri(dbPath, 'immutable=1'));
       } catch {}
     }
     return null;
@@ -1005,7 +1096,9 @@ export async function resolveCursorCookieCandidates({
     ) {
       const helperBin = resolveAppHelperBin();
       if (helperBin) {
-        const res = await runProcessWithStdin(helperBin, ['--read-cursor-safe-storage'], '', 2000);
+        const tok = readDaemonToken();
+        const helperEnv = tok ? { ...process.env, AI_TURN_METER_HELPER_TOKEN: tok } : process.env;
+        const res = await runProcessWithStdin(helperBin, ['--read-cursor-safe-storage'], '', 2000, { env: helperEnv });
         if (res.ok && res.stdout.trim()) {
           try {
             const parsed = JSON.parse(res.stdout);
@@ -1072,7 +1165,12 @@ export function parseCursorQuotaSummary(
   const hasAutoPct = typeof plan?.autoPercentUsed === 'number' && Number.isFinite(plan.autoPercentUsed);
   const hasApiPct = typeof plan?.apiPercentUsed === 'number' && Number.isFinite(plan.apiPercentUsed);
   const hasTotalPct = typeof plan?.totalPercentUsed === 'number' && Number.isFinite(plan.totalPercentUsed);
-  const hasPlanCents = typeof plan?.limit === 'number' && plan.limit > 0 && typeof plan?.used === 'number';
+  const hasPlanCents =
+    typeof plan?.limit === 'number' &&
+    Number.isFinite(plan.limit) &&
+    plan.limit > 0 &&
+    typeof plan?.used === 'number' &&
+    Number.isFinite(plan.used);
 
   const sandStartMs = sandUsage?.currentPeriodStart ? Date.parse(sandUsage.currentPeriodStart) : NaN;
   const sandResetMs = sandUsage?.nextResetTimestampUtc ? Date.parse(sandUsage.nextResetTimestampUtc) : NaN;
@@ -1169,12 +1267,26 @@ export function parseCursorQuotaSummary(
         // Only attach "$used / $limit" when consistent with usedPct so API caps never contradict percentage bars.
         includeBudgetNote = !hasTotalPct || Math.abs(pctFromCents - usedPct) < 5;
       }
-    } else if (overall && typeof overall.limit === 'number' && overall.limit > 0 && typeof overall.used === 'number') {
+    } else if (
+      overall &&
+      typeof overall.limit === 'number' &&
+      Number.isFinite(overall.limit) &&
+      overall.limit > 0 &&
+      typeof overall.used === 'number' &&
+      Number.isFinite(overall.used)
+    ) {
       usedUSD = overall.used / 100;
       limitUSD = overall.limit / 100;
       usedPct = (overall.used / overall.limit) * 100;
       includeBudgetNote = true;
-    } else if (pooled && typeof pooled.limit === 'number' && pooled.limit > 0 && typeof pooled.used === 'number') {
+    } else if (
+      pooled &&
+      typeof pooled.limit === 'number' &&
+      Number.isFinite(pooled.limit) &&
+      pooled.limit > 0 &&
+      typeof pooled.used === 'number' &&
+      Number.isFinite(pooled.used)
+    ) {
       usedUSD = pooled.used / 100;
       limitUSD = pooled.limit / 100;
       usedPct = (pooled.used / pooled.limit) * 100;
@@ -1234,8 +1346,10 @@ export function parseCursorQuotaSummary(
   if (
     unifiedUsage &&
     typeof unifiedUsage.usedCents === 'number' &&
+    Number.isFinite(unifiedUsage.usedCents) &&
     unifiedUsage.usedCents >= 0 &&
     typeof unifiedUsage.limitCents === 'number' &&
+    Number.isFinite(unifiedUsage.limitCents) &&
     unifiedUsage.limitCents > 0
   ) {
     resetCreditsText = `$${(unifiedUsage.usedCents / 100).toFixed(2)} / $${(unifiedUsage.limitCents / 100).toFixed(2)}`;
@@ -1250,13 +1364,14 @@ export function parseCursorQuotaSummary(
     const onDemandLimit = onDemand?.limit;
     if (
       typeof onDemandUsed === 'number' &&
+      Number.isFinite(onDemandUsed) &&
       onDemandUsed >= 0 &&
       onDemand?.enabled !== false &&
-      (onDemandUsed > 0 || (typeof onDemandLimit === 'number' && onDemandLimit > 0))
+      (onDemandUsed > 0 || (typeof onDemandLimit === 'number' && Number.isFinite(onDemandLimit) && onDemandLimit > 0))
     ) {
       const usdStr = `$${(onDemandUsed / 100).toFixed(2)}`;
       resetCreditsText =
-        typeof onDemandLimit === 'number' && onDemandLimit > 0
+        typeof onDemandLimit === 'number' && Number.isFinite(onDemandLimit) && onDemandLimit > 0
           ? `${usdStr} / $${(onDemandLimit / 100).toFixed(2)}`
           : `${usdStr} / 无上限`;
     }
@@ -1335,15 +1450,16 @@ export async function fetchCursorQuota(
   let authMe = null;
   let sandUsage = null;
   let lastErrorKind = null;
+  const dbUserId = userId;
+  let activeUserId = dbUserId;
 
   for (const cand of candidates) {
     const hdr = cand.cookieHeader;
-    if (!userId) {
-      try {
-        const m = decodeURIComponent(hdr).match(/WorkosCursorSessionToken=([^;\s]+?)::/);
-        if (m?.[1]) userId = m[1];
-      } catch {}
-    }
+    let candUserId = dbUserId;
+    try {
+      const m = decodeURIComponent(hdr).match(/WorkosCursorSessionToken=([^;\s]+?)::/);
+      if (m?.[1]) candUserId = m[1];
+    } catch {}
 
     const [sumRes, meRes, sandRes] = await Promise.all([
       cursorApiFetch('https://cursor.com/api/usage-summary', hdr, { timeoutMs: 8000 }),
@@ -1357,6 +1473,7 @@ export async function fetchCursorQuota(
 
     if (sumRes.ok && sumRes.data) {
       activeCookie = hdr;
+      activeUserId = candUserId;
       summary = sumRes.data;
       authMe = meRes.ok ? meRes.data : null;
       sandUsage = sandRes.ok ? sandRes.data : null;
@@ -1390,6 +1507,7 @@ export async function fetchCursorQuota(
     };
   }
 
+  userId = activeUserId;
   if (authMe?.email) accountEmail = authMe.email;
   else if (!accountEmail && summary.email) accountEmail = summary.email;
   if (!userId && typeof authMe?.sub === 'string' && authMe.sub) {
@@ -1502,11 +1620,11 @@ export function normalizeClaudeCookieInput(raw) {
     text = text.slice(7).trim();
   }
   if (!text) return null;
-  if (text.includes('=')) return text;
+  if (/^[A-Za-z0-9_.-]+\s*=(?!=)\s*\S/.test(text)) return text;
   return `sessionKey=${encodeURIComponent(text)}`;
 }
 
-export function decryptElectronSafeStorageBuffer(encryptedBuf, passwords = []) {
+export function decryptElectronSafeStorageBuffer(encryptedBuf, passwords = [], validator = null) {
   const buf = Buffer.isBuffer(encryptedBuf)
     ? encryptedBuf
     : encryptedBuf instanceof Uint8Array
@@ -1522,10 +1640,12 @@ export function decryptElectronSafeStorageBuffer(encryptedBuf, passwords = []) {
   for (const password of passwords) {
     if (typeof password !== 'string' || !password) continue;
     try {
-      const key = pbkdf2Sync(Buffer.from(password, 'utf8'), Buffer.from('saltysalt', 'utf8'), 1003, 16, 'sha1');
+      const key = getSafeStorageDerivedKey(password);
       const decipher = createDecipheriv('aes-128-cbc', key, iv);
       const dec = Buffer.concat([decipher.update(payload), decipher.final()]);
-      if (dec.length > 0) return dec;
+      if (dec.length > 0 && (typeof validator !== 'function' || validator(dec))) {
+        return dec;
+      }
     } catch {}
   }
   return null;
@@ -1539,32 +1659,41 @@ export function decryptClaudeSafeStorageString(b64Value, passwords = []) {
   } catch {
     return null;
   }
-  const dec = decryptElectronSafeStorageBuffer(buf, passwords);
+  const dec = decryptElectronSafeStorageBuffer(buf, passwords, (candidate) => {
+    const s = candidate.toString('utf8').replace(/\0+$/g, '').trim();
+    return Boolean(s && !/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]/.test(s));
+  });
   if (!dec) return null;
   const text = dec.toString('utf8').trim();
   return text || null;
 }
 
 export function decryptClaudeCookieValue(encryptedBuf, hostKey, passwords = [], metaVersion = 24) {
-  const dec = decryptElectronSafeStorageBuffer(encryptedBuf, passwords);
-  if (!dec) return null;
-  let slice = dec;
-  if (Number(metaVersion) >= 24 && dec.length >= 32) {
-    const expectedHash = createHash('sha256').update(String(hostKey || '')).digest();
-    const head = dec.subarray(0, 32);
-    if (head.equals(expectedHash)) {
-      slice = dec.subarray(32);
-    } else {
+  const expectedHash =
+    Number(metaVersion) >= 24 ? createHash('sha256').update(String(hostKey || '')).digest() : null;
+  const extractCookieSlice = (dec) => {
+    if (expectedHash && dec.length >= 32) {
+      const head = dec.subarray(0, 32);
+      if (head.equals(expectedHash)) {
+        return dec.subarray(32);
+      }
       let nonPrintable = 0;
       for (let i = 0; i < 32; i += 1) {
         if (head[i] < 0x20 || head[i] > 0x7e) nonPrintable += 1;
       }
       if (nonPrintable > 0) {
-        slice = dec.subarray(32);
+        return dec.subarray(32);
       }
     }
-  }
-  const val = slice.toString('utf8').replace(/\0+$/g, '').trim();
+    return dec;
+  };
+  const dec = decryptElectronSafeStorageBuffer(encryptedBuf, passwords, (candidate) => {
+    const slice = extractCookieSlice(candidate);
+    const val = slice.toString('utf8').replace(/\0+$/g, '').trim();
+    return Boolean(val && /^[\x20-\x7e]+$/.test(val));
+  });
+  if (!dec) return null;
+  const val = extractCookieSlice(dec).toString('utf8').replace(/\0+$/g, '').trim();
   return val || null;
 }
 
@@ -1652,8 +1781,9 @@ export function extractOAuthTokensFromClaudeConfig(
             ? entry.accessToken.trim()
             : null;
       if (!token || seen.has(token)) continue;
-      const expiresAt =
+      const rawExp =
         typeof entry.expiresAt === 'number' && Number.isFinite(entry.expiresAt) ? entry.expiresAt : null;
+      const expiresAt = rawExp !== null && rawExp > 0 && rawExp < 1e12 ? rawExp * 1000 : rawExp;
       if (expiresAt !== null && expiresAt > 0 && expiresAt <= nowMs + 30_000) continue;
       seen.add(token);
       const acctMatch = entryKey.match(/^acct:([^|]+)\|/);
@@ -1694,11 +1824,18 @@ export function readClaudeDesktopCookies(cookiesDbPath, safeStoragePasswords = [
     try {
       const metaRow = db.prepare(`SELECT value FROM meta WHERE key = 'version' LIMIT 1`).get();
       const metaVersion = Number(metaRow?.value || 24);
+      const colRows = db.prepare(`PRAGMA table_info(cookies)`).all();
+      const colNames = new Set(colRows.map((c) => String(c?.name || '').toLowerCase()));
+      const orderParts = [];
+      if (colNames.has('last_access_utc')) orderParts.push('last_access_utc DESC');
+      if (colNames.has('creation_utc')) orderParts.push('creation_utc DESC');
+      orderParts.push('rowid DESC');
       const rows = db
         .prepare(
           `SELECT host_key, name, value, encrypted_value, CAST(expires_utc AS REAL) AS expires_utc
            FROM cookies
-           WHERE host_key LIKE '%claude.ai'`
+           WHERE (host_key = 'claude.ai' OR host_key = '.claude.ai' OR host_key LIKE '%.claude.ai')
+           ORDER BY ${orderParts.join(', ')}`
         )
         .all();
       return { metaVersion, rows };
@@ -1713,7 +1850,7 @@ export function readClaudeDesktopCookies(cookiesDbPath, safeStoragePasswords = [
   } catch {
     if (!existsSync(`${cookiesDbPath}-wal`) && !existsSync(`${cookiesDbPath}-shm`)) {
       try {
-        dbRes = openRead(`file://${encodeURI(cookiesDbPath)}?immutable=1`);
+        dbRes = openRead(toSqliteFileUri(cookiesDbPath, 'immutable=1'));
       } catch {}
     }
   }
@@ -1746,7 +1883,9 @@ export function readClaudeDesktopCookies(cookiesDbPath, safeStoragePasswords = [
       }
     }
     if (!val) continue;
-    resolved.set(name, val);
+    if (!resolved.has(name)) {
+      resolved.set(name, val);
+    }
   }
 
   const sessionKey = resolved.get('sessionKey');
@@ -1928,7 +2067,10 @@ export function parseClaudeQuotaUsage(
   const ex = usagePayload.extra_usage;
   if (ex && typeof ex === 'object' && ex.is_enabled === true) {
     const sym = currencySymbolForCode(ex.currency);
-    const usedCents = typeof ex.used_credits === 'number' && Number.isFinite(ex.used_credits) ? ex.used_credits : null;
+    const usedCents =
+      typeof ex.used_credits === 'number' && Number.isFinite(ex.used_credits)
+        ? Math.max(0, ex.used_credits)
+        : null;
     const limitCents =
       typeof ex.monthly_limit === 'number' && Number.isFinite(ex.monthly_limit) && ex.monthly_limit > 0
         ? ex.monthly_limit
@@ -1948,12 +2090,19 @@ export function parseClaudeQuotaUsage(
   };
 }
 
-function parseRetryAfterMs(headers, fallbackMs = CLAUDE_RATE_LIMIT_BACKOFF_MS) {
+function parseRetryAfterMs(headers, fallbackMs = CLAUDE_RATE_LIMIT_BACKOFF_MS, nowMs = Date.now()) {
   const raw = headers?.['retry-after'];
   if (raw !== undefined && raw !== null) {
     const secs = Number(raw);
     if (Number.isFinite(secs) && secs > 0) {
       return Math.min(3600_000, Math.max(5_000, secs * 1000));
+    }
+    const parsedDateMs = Date.parse(String(raw));
+    if (Number.isFinite(parsedDateMs)) {
+      const delta = parsedDateMs - nowMs;
+      if (delta > 0) {
+        return Math.min(3600_000, Math.max(5_000, delta));
+      }
     }
   }
   return fallbackMs;
@@ -2011,7 +2160,7 @@ export async function fetchClaudeQuota(
       cookieKey,
       proxyKey,
       credKey,
-      rateLimitUntilMs: nowMs + parseRetryAfterMs(headers),
+      rateLimitUntilMs: nowMs + parseRetryAfterMs(headers, CLAUDE_RATE_LIMIT_BACKOFF_MS, nowMs),
     };
   };
 
@@ -2071,7 +2220,9 @@ export async function fetchClaudeQuota(
   ) {
     const helperBin = resolveAppHelperBin();
     if (helperBin) {
-      const res = await runProcessWithStdin(helperBin, ['--read-claude-credentials'], '', 2000);
+      const tok = readDaemonToken();
+      const helperEnv = tok ? { ...process.env, AI_TURN_METER_HELPER_TOKEN: tok } : process.env;
+      const res = await runProcessWithStdin(helperBin, ['--read-claude-credentials'], '', 2000, { env: helperEnv });
       if (res.ok && res.stdout.trim()) {
         try {
           const parsed = JSON.parse(res.stdout);
@@ -2103,6 +2254,13 @@ export async function fetchClaudeQuota(
   const oauthCandidates = [...oauthExtracted.tokens];
   const seenTokens = new Set(oauthCandidates.map((t) => t.token));
   for (const c of cliCreds) {
+    const expMs =
+      c.expiresAt !== null && c.expiresAt > 0
+        ? c.expiresAt < 1e12
+          ? c.expiresAt * 1000
+          : c.expiresAt
+        : null;
+    if (expMs !== null && expMs <= nowMs + 30_000) continue;
     if (!seenTokens.has(c.token)) {
       seenTokens.add(c.token);
       oauthCandidates.push(c);
@@ -2327,7 +2485,11 @@ export async function fetchClaudeQuota(
   }
 
   // 3. Local plan-usage-history.json weak fallback (no resets_at available)
-  if (history.latestSample) {
+  // Do not mask security/auth/rate-limit errors under live network probes.
+  const suppressLocalHistoryFallback =
+    allowNetwork &&
+    (lastErrorKind === 'proxy_required' || lastErrorKind === 'unauthorized' || rateLimited);
+  if (!suppressLocalHistoryFallback && history.latestSample) {
     const u = history.latestSample.u || {};
     const fallbackWindows = [];
     const map = [
@@ -2379,7 +2541,8 @@ export async function fetchClaudeQuota(
     } else if (lastErrorKind === 'unauthorized') {
       quotaHint = 'Claude 会话已过期或受防护拦截，请点「读取本机」或「网页登录」重新授权';
     } else if (lastErrorKind === 'network' && resolvedProxy.proxyUrl) {
-      quotaHint = `代理不可用（${resolvedProxy.proxyUrl}），已阻止直连 Claude`;
+      const safeProxy = redactProxyUrl(resolvedProxy.proxyUrl) || '已配置的代理';
+      quotaHint = `代理不可用（${safeProxy}），已阻止直连 Claude`;
     } else if (lastErrorKind === 'network' || lastErrorKind === 'http') {
       quotaHint = '无法连接 Claude 配额接口，请检查代理是否正常运行';
     } else if (oauthCandidates.length === 0 && cookieCandidates.length === 0) {
@@ -2535,10 +2698,14 @@ function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
     return fresh;
   }
   const prev = lastGoodByTool[toolKey];
+  const isTransientFailure =
+    fresh?._errorKind === 'network' ||
+    fresh?._errorKind === 'rate_limit' ||
+    (fresh?._errorKind === 'http' && Number(fresh?._httpStatus) >= 500);
   if (
     prev &&
     nowMs - prev.atMs <= STALE_GRACE_MS &&
-    (fresh?._errorKind === 'network' || fresh?._errorKind === 'rate_limit') &&
+    isTransientFailure &&
     ((toolKey !== 'cursor' && toolKey !== 'claude') || (prev.cookieKey || '') === (cookieKey || '')) &&
     (!fresh.accountEmail ||
       !prev.snapshot.accountEmail ||
@@ -2568,9 +2735,11 @@ export async function getAllQuotas(
   const enabledKey = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy']
     .map((k) => (isEnabled(k) ? '1' : '0'))
     .join('');
-  const cookieKey = cursorCookie ? String(cursorCookie).trim() : '';
-  const claudeCookieKey = claudeCookie ? String(claudeCookie).trim() : '';
-  const claudeProxyKey = claudeProxyUrl ? String(claudeProxyUrl).trim() : '';
+  const hashSecret = (v) =>
+    v ? createHash('sha256').update(String(v).trim()).digest('hex').slice(0, 16) : '';
+  const cookieKey = hashSecret(cursorCookie);
+  const claudeCookieKey = hashSecret(claudeCookie);
+  const claudeProxyKey = hashSecret(claudeProxyUrl);
   const claudeQuotaKey = claudeQuotaEnabled ? '1' : '0';
   const claudeCredsKey =
     claudeSafeStoragePasswords.length > 0 || claudeCliCredentials.length > 0
@@ -2633,7 +2802,7 @@ export async function getAllQuotas(
       lastGoodByTool.claude = null;
     }
     const claude = shouldProbeClaudeQuota
-      ? reconcileWithStaleGrace('claude', claudeRaw, nowMs, claudeCookieKey)
+      ? reconcileWithStaleGrace('claude', claudeRaw, nowMs, `${claudeCookieKey}|${claudeCredsKey}`)
       : isEnabled('claude')
         ? claudeOfflineSnap()
         : emptySnap();

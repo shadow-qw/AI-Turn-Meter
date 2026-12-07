@@ -1,18 +1,20 @@
+import CryptoKit
 import Foundation
 
 public enum MeterFormat {
+  private static let posixLocale = Locale(identifier: "en_US_POSIX")
   private static let timeFmtLock = NSLock()
   private static let todayTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.calendar = Calendar(identifier: .gregorian)
-    f.locale = Locale(identifier: "en_US_POSIX")
+    f.locale = posixLocale
     f.dateFormat = "HH:mm"
     return f
   }()
   private static let pastDateTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.calendar = Calendar(identifier: .gregorian)
-    f.locale = Locale(identifier: "en_US_POSIX")
+    f.locale = posixLocale
     f.dateFormat = "MM-dd HH:mm"
     return f
   }()
@@ -29,12 +31,12 @@ public enum MeterFormat {
     guard let n = n, n >= 0 else { return "N/A" }
     if n < 1000 { return "\(n)" }
     if n < 999_950 {
-      return String(format: "%.1fk", Double(n) / 1000.0).replacingOccurrences(of: ".0k", with: "k")
+      return String(format: "%.1fk", locale: posixLocale, Double(n) / 1000.0).replacingOccurrences(of: ".0k", with: "k")
     }
     if n < 999_995_000 {
-      return trimFixedDecimal(String(format: "%.2f", Double(n) / 1_000_000.0)) + "M"
+      return trimFixedDecimal(String(format: "%.2f", locale: posixLocale, Double(n) / 1_000_000.0)) + "M"
     }
-    return trimFixedDecimal(String(format: "%.2f", Double(n) / 1_000_000_000.0)) + "B"
+    return trimFixedDecimal(String(format: "%.2f", locale: posixLocale, Double(n) / 1_000_000_000.0)) + "B"
   }
 
   public static func bytes(_ count: Int64) -> String {
@@ -42,14 +44,14 @@ public enum MeterFormat {
     if count < 1024 { return "\(count) B" }
     let kb = Double(count) / 1024.0
     if count < 1024 * 1024 {
-      return trimFixedDecimal(String(format: "%.1f", kb)) + " KB"
+      return trimFixedDecimal(String(format: "%.1f", locale: posixLocale, kb)) + " KB"
     }
     let mb = kb / 1024.0
     if count < 1024 * 1024 * 1024 {
-      return trimFixedDecimal(String(format: "%.1f", mb)) + " MB"
+      return trimFixedDecimal(String(format: "%.1f", locale: posixLocale, mb)) + " MB"
     }
     let gb = mb / 1024.0
-    return trimFixedDecimal(String(format: "%.2f", gb)) + " GB"
+    return trimFixedDecimal(String(format: "%.2f", locale: posixLocale, gb)) + " GB"
   }
 
   public static func byteRate(_ bytesPerSec: Double) -> String {
@@ -74,8 +76,8 @@ public enum MeterFormat {
     guard let val = val, val.isFinite else { return "--" }
     let sym = symbol.isEmpty ? "$" : symbol
     if val <= 0 { return "\(sym)0.00" }
-    if val < 0.01 { return "\(sym)\(String(format: "%.4f", val))" }
-    return "\(sym)\(String(format: "%.2f", val))"
+    if val < 0.01 { return "\(sym)\(String(format: "%.4f", locale: posixLocale, val))" }
+    return "\(sym)\(String(format: "%.2f", locale: posixLocale, val))"
   }
 
   public static func compactMoney(_ val: Double?, symbol: String = "$") -> String {
@@ -93,13 +95,13 @@ public enum MeterFormat {
     guard let val = val, val.isFinite, val > 0 else { return "N/A" }
     let str = val >= 100
       ? String(Int(val.rounded()))
-      : String(format: "%.1f", val).replacingOccurrences(of: ".0", with: "")
+      : String(format: "%.1f", locale: posixLocale, val).replacingOccurrences(of: ".0", with: "")
     return "\(str) tok/s"
   }
 
   public static func pct(_ val: Double?) -> String {
     guard let val = val, val.isFinite else { return "--" }
-    let str = String(format: "%.1f", val).replacingOccurrences(of: ".0", with: "")
+    let str = String(format: "%.1f", locale: posixLocale, val).replacingOccurrences(of: ".0", with: "")
     return "\(str)%"
   }
 
@@ -120,6 +122,19 @@ public enum MeterFormat {
     return ymd
   }
 
+  private static let isoDayLock = NSLock()
+  private static let cachedIsoDayFormatter = makeIsoDayFormatter()
+
+  public static func isoDayString(from date: Date = Date()) -> String {
+    isoDayLock.lock()
+    defer { isoDayLock.unlock() }
+    let tz = TimeZone.current
+    if cachedIsoDayFormatter.timeZone != tz {
+      cachedIsoDayFormatter.timeZone = tz
+    }
+    return cachedIsoDayFormatter.string(from: date)
+  }
+
   public static func makeIsoDayFormatter() -> DateFormatter {
     let f = DateFormatter()
     f.calendar = Calendar(identifier: .gregorian)
@@ -127,5 +142,71 @@ public enum MeterFormat {
     f.timeZone = TimeZone.current
     f.dateFormat = "yyyy-MM-dd"
     return f
+  }
+}
+
+public enum CookieUtils {
+  public static func hostMatches(_ rawHost: String, domain: String) -> Bool {
+    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+    let dom = domain.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+    guard !host.isEmpty, !dom.isEmpty else { return false }
+    return host == dom || host.hasSuffix("." + dom)
+  }
+
+  public static func sortCookiesBySpecificity(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
+    cookies.sorted { a, b in
+      if a.domain.count != b.domain.count { return a.domain.count < b.domain.count }
+      if a.path.count != b.path.count { return a.path.count < b.path.count }
+      if a.domain != b.domain { return a.domain < b.domain }
+      if a.path != b.path { return a.path < b.path }
+      return a.name < b.name
+    }
+  }
+
+  public static func sanitizedDmgFilename(urlLastPathComponent: String, version: String) -> String {
+    let candidate = urlLastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isSafeName: (String) -> Bool = { s in
+      !s.isEmpty &&
+      !s.hasPrefix(".") &&
+      !s.contains("/") &&
+      !s.contains("\\") &&
+      !s.contains("..") &&
+      !s.contains("\0") &&
+      s.unicodeScalars.allSatisfy { $0.value >= 0x20 }
+    }
+    if isSafeName(candidate) && candidate.lowercased().hasSuffix(".dmg") {
+      return candidate
+    }
+    let cleanVer = String(version.unicodeScalars.filter { scalar in
+      let v = scalar.value
+      return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x2E || v == 0x2D || v == 0x5F
+    }).trimmingCharacters(in: CharacterSet(charactersIn: ".-_"))
+    if !cleanVer.isEmpty && !cleanVer.contains("..") {
+      return "AI-Turn-Meter-\(cleanVer).dmg"
+    }
+    return "AI-Turn-Meter-update.dmg"
+  }
+
+  public static func isAllowedExternalUrl(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased() else { return false }
+    if scheme == "https" { return true }
+    if scheme == "http" {
+      let h = (url.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+      return h == "127.0.0.1" || h == "localhost" || h == "::1"
+    }
+    return false
+  }
+
+  public static func deterministicUUID(for input: String) -> UUID {
+    let digest = Array(SHA256.hash(data: Data(input.utf8)))
+    var bytes = Array(digest.prefix(16))
+    bytes[6] = (bytes[6] & 0x0F) | 0x40
+    bytes[8] = (bytes[8] & 0x3F) | 0x80
+    return UUID(uuid: (
+      bytes[0], bytes[1], bytes[2], bytes[3],
+      bytes[4], bytes[5], bytes[6], bytes[7],
+      bytes[8], bytes[9], bytes[10], bytes[11],
+      bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
   }
 }

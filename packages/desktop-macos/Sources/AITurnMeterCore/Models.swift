@@ -257,6 +257,7 @@ public struct ExternalProviderAuth: Decodable, Equatable, Sendable {
   public let successUrlPrefixes: [String]?
   public let excludePathKeywords: [String]?
   public let captureStorageKeys: [String]?
+  public let resumeWebSession: Bool?
   public let label: String?
   public let hint: String?
 
@@ -754,13 +755,47 @@ public struct MeterConfigPayload: Decodable {
   public let claudeQuotaEnabled: Bool?
 }
 
+public struct InlinePageReport: Decodable {
+  public let sessionId: String?
+  public let replyCount: Int
+  public let mountedCount: Int
+}
+
 public struct StatusAppEntry: Decodable {
   public let name: String
   public let appPath: String?
   public let installed: Bool
   public let running: Bool?
   public let cdpPort: Int?
-  public let latestTurn: TurnSummary?
+  public let cdpListeningPort: Int?
+  public let inlinePages: [InlinePageReport?]?
+  public var latestTurn: TurnSummary?
+
+  public var needsInlineRestart: Bool {
+    running == true && cdpPort == nil && cdpListeningPort == nil
+  }
+
+  public var inlineStatusText: String? {
+    guard cdpPort != nil else { return cdpListeningPort == nil ? nil : "端口已监听，等待对话页" }
+    let pages = inlinePages ?? []
+    let reports = pages.compactMap { $0 }
+    guard !reports.isEmpty else { return "调试页已就绪，等待页面回报" }
+    let replies = reports.reduce(0) { $0 + $1.replyCount }
+    let mounted = reports.reduce(0) { $0 + $1.mountedCount }
+    let scope = pages.count > 1 ? "\(reports.count)/\(pages.count) 页已回报 · " : ""
+    if replies == 0 { return scope + "等待识别回复操作栏" }
+    if mounted == 0 { return scope + "\(replies) 条回复待匹配" }
+    return scope + "胶囊已挂载 \(mounted)/\(replies)"
+  }
+
+  public var inlinePageDetail: String? {
+    guard let pages = inlinePages, !pages.isEmpty else { return nil }
+    return pages.enumerated().map { index, report in
+      guard let report else { return "页面 \(index + 1) 等待回报" }
+      let label = report.sessionId.map { "会话 \($0.prefix(8))" } ?? "页面 \(index + 1)"
+      return "\(label) · \(report.replyCount) 个回复操作栏，\(report.mountedCount) 个胶囊"
+    }.joined(separator: "\n")
+  }
 
   public init(
     name: String,
@@ -775,6 +810,8 @@ public struct StatusAppEntry: Decodable {
     self.installed = installed
     self.running = running
     self.cdpPort = cdpPort
+    self.cdpListeningPort = nil
+    self.inlinePages = nil
     self.latestTurn = latestTurn
   }
 }

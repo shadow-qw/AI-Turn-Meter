@@ -14,6 +14,16 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     let secondaryTenths: Int?
   }
 
+  private struct AppearanceSignature: Equatable {
+    let appearsDisabled: Bool
+    let title: String
+    let imagePositionRaw: UInt
+    let iconId: ObjectIdentifier?
+    let tooltip: String
+  }
+
+  private static let statusTitleFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+
   private let vm: MeterViewModel
   private let onOpenMainTab: (MainTab?) -> Void
   private let onCheckUpdates: () -> Void
@@ -21,7 +31,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
   private lazy var gaugeTemplateIcon: NSImage = Self.makeGaugeTemplateIcon()
   private var cachedIconKey: IconCacheKey?
   private var cachedIconImage: NSImage?
+  private var lastAppearanceSig: AppearanceSignature?
   private var lastPopoverHeight: CGFloat = 0
+  private var lastPopoverClosedAt: TimeInterval = 0
   private var didCreatePopover: Bool = false
   private lazy var popover: NSPopover = {
     didCreatePopover = true
@@ -73,6 +85,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
   func popoverWillClose(_ notification: Notification) {
     CostHistoryFlyoutController.shared.hideImmediately()
+    if !vm.busy { vm.inlineReconnectFeedback = nil }
+  }
+
+  func popoverDidClose(_ notification: Notification) {
+    lastPopoverClosedAt = ProcessInfo.processInfo.systemUptime
   }
 
   init(
@@ -116,8 +133,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
       closePopover()
       return
     }
+    if ProcessInfo.processInfo.systemUptime - lastPopoverClosedAt < 0.25 {
+      return
+    }
     guard let btn = statusItem?.button else { return }
-    vm.fetchDaemonStateLight()
+    vm.fetchAppsStatusHttp(forceRefresh: true)
     vm.fetchUsageSummary(silent: true)
     if lastPopoverHeight > 80 {
       popover.contentSize = NSSize(width: 310, height: lastPopoverHeight)
@@ -151,25 +171,43 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
       vm.menuBarUsageScope == .all
     let allSelectedPaused = !selected.isEmpty && selected.allSatisfy { !vm.isToolEnabled($0) }
     let pinnedPaused = !usesGlobalOnly && allSelectedPaused
-    btn.appearsDisabled = !vm.isActiveOverall || pinnedPaused
-
+    let appearsDisabled = !vm.isActiveOverall || pinnedPaused
     let summary = vm.formattedMenuBarTitle(useSampleFallback: false)
+    let nextImage: NSImage?
+    let nextTitle: String
+    let nextPos: NSControl.ImagePosition
     if vm.menuBarIconStyle == .none && !summary.isEmpty {
-      btn.image = nil
-      btn.title = summary
-      btn.imagePosition = .noImage
-      btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+      nextImage = nil
+      nextTitle = summary
+      nextPos = .noImage
     } else if summary.isEmpty {
-      btn.image = resolvedMenuBarIcon()
-      btn.title = ""
-      btn.imagePosition = .imageOnly
+      nextImage = resolvedMenuBarIcon()
+      nextTitle = ""
+      nextPos = .imageOnly
     } else {
-      btn.image = resolvedMenuBarIcon()
-      btn.title = " \(summary)"
-      btn.imagePosition = .imageLeft
-      btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+      nextImage = resolvedMenuBarIcon()
+      nextTitle = " \(summary)"
+      nextPos = .imageLeft
     }
-    btn.toolTip = buildTooltip()
+    let nextTooltip = buildTooltip()
+    let sig = AppearanceSignature(
+      appearsDisabled: appearsDisabled,
+      title: nextTitle,
+      imagePositionRaw: nextPos.rawValue,
+      iconId: nextImage.map(ObjectIdentifier.init),
+      tooltip: nextTooltip
+    )
+    if lastAppearanceSig == sig { return }
+    lastAppearanceSig = sig
+
+    btn.appearsDisabled = appearsDisabled
+    btn.image = nextImage
+    btn.title = nextTitle
+    btn.imagePosition = nextPos
+    if nextPos != .imageOnly {
+      btn.font = Self.statusTitleFont
+    }
+    btn.toolTip = nextTooltip
   }
 
   private func resolvedIconQuotaPair() -> (primary: Double?, secondary: Double?, stale: Bool) {

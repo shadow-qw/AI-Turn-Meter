@@ -571,7 +571,8 @@ export class CodexSessionStreamParser {
       const last = p.info?.last_token_usage;
       const total = p.info?.total_token_usage;
       if (t && last && typeof last === 'object') {
-        const sig = JSON.stringify(total || last);
+        const sigSrc = total || last;
+        const sig = `${sigSrc.input_tokens || 0}:${sigSrc.cached_input_tokens || 0}:${sigSrc.cache_write_input_tokens || 0}:${sigSrc.output_tokens || 0}:${sigSrc.reasoning_output_tokens || 0}:${sigSrc.total_tokens || 0}:${last.input_tokens || 0}:${last.output_tokens || 0}`;
         if (this.fileLastTotalSig !== sig) {
           this.fileLastTotalSig = sig;
           const totalIn = Number(total?.input_tokens) || 0;
@@ -791,28 +792,37 @@ export class CodexAdapter {
     this.backfillTimer = null;
     this.pending = null;
     this._scanning = false;
+    this._scanPromise = null;
     this._stopped = false;
     /** fp -> { mtimeMs, sizeBytes, attempts, retryAtMs } for rollouts that could not be read. */
     this.readFailures = new Map();
+  }
+
+  waitIdle() {
+    return this._scanPromise ? this._scanPromise.catch(() => {}) : Promise.resolve();
   }
 
   async scan({ maxRecentFiles = 30, nowMs = Date.now() } = {}) {
     if (this.isEnabled && !this.isEnabled()) return [];
     if (this._scanning) return [];
     this._scanning = true;
-    try {
-      const resetPending = Boolean(this.store.getCodexIngestResetPending?.());
-      const effectiveMaxFiles = resetPending ? Infinity : maxRecentFiles;
-      if (resetPending) {
-        this.fileMtimes.clear();
-      }
+    const runPromise = (async () => {
+      try {
+        const resetPending = Boolean(this.store.getCodexIngestResetPending?.());
+        const effectiveMaxFiles = resetPending ? Infinity : maxRecentFiles;
+        if (resetPending) {
+          this.fileMtimes.clear();
+        }
 
-      const collectLimit = Number.isFinite(effectiveMaxFiles) ? Math.max(effectiveMaxFiles * 3, 90) : Infinity;
-      const rawPaths = [];
-      collectJsonlFiles(this.sessionsDir, rawPaths, collectLimit);
-      if (this.archivedDir) {
-        collectJsonlFiles(this.archivedDir, rawPaths, collectLimit);
-      }
+        const collectLimit = Number.isFinite(effectiveMaxFiles) ? Math.max(effectiveMaxFiles * 3, 90) : Infinity;
+        const rawPaths = [];
+        collectJsonlFiles(this.sessionsDir, rawPaths, collectLimit);
+        if (this.archivedDir) {
+          const archivedLimit = Number.isFinite(effectiveMaxFiles) ? Math.max(effectiveMaxFiles, 20) : Infinity;
+          const archivedPaths = [];
+          collectJsonlFiles(this.archivedDir, archivedPaths, archivedLimit);
+          rawPaths.push(...archivedPaths);
+        }
 
       let files = rawPaths
         .map((fp) => {
@@ -935,9 +945,14 @@ export class CodexAdapter {
         } else {
           this.store.claimCallKeys?.(fp, seenCallKeys);
         }
-        for (const t of turns) {
-          const res = this.store.upsertTurn(t);
-          if (res.changed) changed.push(res.record);
+        if (typeof this.store.upsertTurnsBatch === 'function') {
+          const batch = this.store.upsertTurnsBatch(turns, { enrichChanged: Boolean(this.onTurns) || turns.length <= 200 });
+          if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+        } else {
+          for (const t of turns) {
+            const res = this.store.upsertTurn(t);
+            if (res.changed) changed.push(res.record);
+          }
         }
         this.store.deleteTurns?.(droppedTurnUids);
         this.store.syncFileTurns?.(fp, Array.from(allTurnUids));
@@ -969,8 +984,17 @@ export class CodexAdapter {
         this.onTurns(changed);
       }
       return changed;
+      } finally {
+        this._scanning = false;
+      }
+    })();
+    this._scanPromise = runPromise;
+    try {
+      return await runPromise;
     } finally {
-      this._scanning = false;
+      if (this._scanPromise === runPromise) {
+        this._scanPromise = null;
+      }
     }
   }
 
@@ -1004,6 +1028,7 @@ export class CodexAdapter {
         const w = watch(dir, { recursive: true }, () => {
           this.scheduleScan();
         });
+        w.on('error', () => {});
         this.watchers.push(w);
       } catch {
         // Directory may not exist yet; poll fallback covers it

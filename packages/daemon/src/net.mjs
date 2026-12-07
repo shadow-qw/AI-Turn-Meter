@@ -8,14 +8,35 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 const PROXY_CACHE_TTL_MS = 15_000;
-let cachedProxyState = { checkedAt: 0, hasSystemProxy: false, fallbackProxyUrl: null };
+const HELPER_BIN_CACHE_TTL_MS = 30_000;
+let cachedProxyState = { checkedAt: 0, envKey: '', hasSystemProxy: false, fallbackProxyUrl: null };
+let cachedHelperBin = { checkedAt: 0, envKey: '', path: null };
 let inflightProxyPromise = null;
+let inflightProxyKey = '';
 const claudeSettingsProxyCache = new Map();
 
 export function resetNetProxyCacheForTests() {
-  cachedProxyState = { checkedAt: 0, hasSystemProxy: false, fallbackProxyUrl: null };
+  cachedProxyState = { checkedAt: 0, envKey: '', hasSystemProxy: false, fallbackProxyUrl: null };
+  cachedHelperBin = { checkedAt: 0, envKey: '', path: null };
   inflightProxyPromise = null;
+  inflightProxyKey = '';
   claudeSettingsProxyCache.clear();
+}
+
+export function redactProxyUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return trimmed.replace(/\/\/[^/@\s]+@/, '//');
+  }
 }
 
 export function normalizeProxyUrl(raw) {
@@ -184,21 +205,22 @@ export function parseSystemProxyInfo(scutilOutput = '', env = process.env) {
   const pacEnabled = getBool('ProxyAutoConfigEnable') || getBool('ProxyAutoDiscoveryEnable');
   const hasSystemProxy = Boolean(envProxy || httpEnabled || httpsEnabled || socksEnabled || pacEnabled);
 
+  const fmtHost = (h) => (h.includes(':') && !h.startsWith('[') ? `[${h}]` : h);
   let fallbackProxyUrl = envProxy ? String(envProxy).trim() : null;
   if (!fallbackProxyUrl && httpsEnabled) {
     const host = getVal('HTTPSProxy');
     const port = getVal('HTTPSPort');
-    if (host && port) fallbackProxyUrl = `http://${host}:${port}`;
+    if (host && port) fallbackProxyUrl = `http://${fmtHost(host)}:${port}`;
   }
   if (!fallbackProxyUrl && httpEnabled) {
     const host = getVal('HTTPProxy');
     const port = getVal('HTTPPort');
-    if (host && port) fallbackProxyUrl = `http://${host}:${port}`;
+    if (host && port) fallbackProxyUrl = `http://${fmtHost(host)}:${port}`;
   }
   if (!fallbackProxyUrl && socksEnabled) {
     const host = getVal('SOCKSProxy');
     const port = getVal('SOCKSPort');
-    if (host && port) fallbackProxyUrl = `socks5h://${host}:${port}`;
+    if (host && port) fallbackProxyUrl = `socks5h://${fmtHost(host)}:${port}`;
   }
 
   return { hasSystemProxy, fallbackProxyUrl };
@@ -207,6 +229,11 @@ export function parseSystemProxyInfo(scutilOutput = '', env = process.env) {
 export function resolveAppHelperBin() {
   if (process.env.AI_TURN_METER_DISABLE_NATIVE_NET === '1' || process.env.NODE_TEST_CONTEXT) {
     return null;
+  }
+  const now = Date.now();
+  const envKey = `${process.env.AI_TURN_METER_HELPER_BIN || ''}\0${process.env.AI_TURN_METER_STABLE_ROOT || ''}`;
+  if (cachedHelperBin.checkedAt > 0 && cachedHelperBin.envKey === envKey && now - cachedHelperBin.checkedAt < HELPER_BIN_CACHE_TTL_MS) {
+    return cachedHelperBin.path;
   }
   const candidates = [];
   if (process.env.AI_TURN_METER_HELPER_BIN) {
@@ -221,22 +248,44 @@ export function resolveAppHelperBin() {
   } catch {}
   candidates.push('/Applications/AI Turn Meter.app/Contents/MacOS/AITurnMeter');
   candidates.push(join(homedir(), 'Applications', 'AI Turn Meter.app', 'Contents', 'MacOS', 'AITurnMeter'));
+  let resolved = null;
   for (const p of candidates) {
     try {
-      if (p && existsSync(p)) return p;
+      if (p && existsSync(p)) {
+        resolved = p;
+        break;
+      }
     } catch {}
   }
-  return null;
+  cachedHelperBin = { checkedAt: now, envKey, path: resolved };
+  return resolved;
 }
 
 export async function getProxyState(nowMs = Date.now(), { runScutil = null, env = process.env } = {}) {
   if (!runScutil && (process.env.AI_TURN_METER_DISABLE_NATIVE_NET === '1' || process.env.NODE_TEST_CONTEXT)) {
     return parseSystemProxyInfo('', env);
   }
-  if (nowMs - cachedProxyState.checkedAt < PROXY_CACHE_TTL_MS) {
+  const envKey = [
+    env?.HTTPS_PROXY,
+    env?.https_proxy,
+    env?.ALL_PROXY,
+    env?.all_proxy,
+    env?.HTTP_PROXY,
+    env?.http_proxy,
+  ]
+    .map((v) => v || '')
+    .join('|');
+  if (
+    !runScutil &&
+    cachedProxyState.checkedAt > 0 &&
+    cachedProxyState.envKey === envKey &&
+    nowMs >= cachedProxyState.checkedAt &&
+    nowMs - cachedProxyState.checkedAt < PROXY_CACHE_TTL_MS
+  ) {
     return cachedProxyState;
   }
-  if (inflightProxyPromise) {
+  const inflightKey = `${envKey}|${runScutil ? '1' : '0'}`;
+  if (inflightProxyPromise && inflightProxyKey === inflightKey) {
     return inflightProxyPromise;
   }
   let p;
@@ -253,26 +302,28 @@ export async function getProxyState(nowMs = Date.now(), { runScutil = null, env 
       } catch {}
     }
     const parsed = parseSystemProxyInfo(scutilOut, env);
-    const nextState = { checkedAt: nowMs, ...parsed };
-    if (inflightProxyPromise === p) {
+    const nextState = { checkedAt: nowMs, envKey, ...parsed };
+    if (inflightProxyPromise === p && !runScutil) {
       cachedProxyState = nextState;
     }
     return nextState;
   })().finally(() => {
     if (inflightProxyPromise === p) {
       inflightProxyPromise = null;
+      inflightProxyKey = '';
     }
   });
   inflightProxyPromise = p;
+  inflightProxyKey = inflightKey;
   return p;
 }
 
-export function runProcessWithStdin(bin, args, inputStr, timeoutMs) {
+export function runProcessWithStdin(bin, args, inputStr, timeoutMs, { env = process.env } = {}) {
   return new Promise((resolve) => {
     const child = execFile(
       bin,
       args,
-      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env },
       (err, stdout) => {
         if (err) {
           resolve({ ok: false, stdout: stdout || '', error: err.message });
@@ -443,6 +494,24 @@ export async function curlFetchRaw(
   } = {}
 ) {
   const startedAt = Date.now();
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(url || ''));
+  } catch {
+    parsedUrl = null;
+  }
+  if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) {
+    return {
+      ok: false,
+      status: null,
+      text: '',
+      headers: {},
+      finalUrl: null,
+      latencyMs: 0,
+      errorKind: 'network',
+      errorMessage: 'unsupported url scheme',
+    };
+  }
   if (!existsSync('/usr/bin/curl')) {
     return {
       ok: false,
@@ -461,6 +530,11 @@ export async function curlFetchRaw(
     const hdrFile = join(hdrTmpDir, 'headers.txt');
     const args = [
       '-sS',
+      '-g',
+      '--proto',
+      '=http,https',
+      '--proto-redir',
+      '=http,https',
       ...(redirect !== 'manual' ? ['-L'] : []),
       '--max-time',
       String(Math.max(2, Math.ceil(timeoutMs / 1000))),
@@ -471,14 +545,14 @@ export async function curlFetchRaw(
       '-w',
       '\n__ATM_HTTP:%{http_code}\n__ATM_URL:%{url_effective}',
     ];
-    if (proxyUrl) {
-      // An explicit --noproxy overrides NO_PROXY from the environment: strict callers pass a
-      // loopback-only list so NO_PROXY can never open a direct route to a remote host.
-      args.push('--proxy', proxyUrl, '--noproxy', noProxy ?? LOOPBACK_NO_PROXY_HOSTS.join(','));
-    }
     const escapeCurlCfgVal = (s) =>
       String(s).replace(/[\r\n\0]+/g, ' ').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     const cfgLines = [];
+    const effectiveNoProxy = noProxy ?? LOOPBACK_NO_PROXY_HOSTS.join(',');
+    cfgLines.push(`noproxy = "${escapeCurlCfgVal(effectiveNoProxy)}"`);
+    if (proxyUrl) {
+      cfgLines.push(`proxy = "${escapeCurlCfgVal(proxyUrl)}"`);
+    }
     for (const [k, v] of Object.entries(headers || {})) {
       if (v === undefined || v === null) continue;
       const cleanKey = String(k).replace(/[\r\n:\0]+/g, '').trim();
@@ -494,7 +568,7 @@ export async function curlFetchRaw(
     if (bodyStr !== null) {
       args.push('--data-binary', '@-');
     }
-    args.push(url);
+    args.push('--', url);
 
     const res = await runProcessWithStdin('/usr/bin/curl', args, bodyStr || '', timeoutMs + 2500);
     const latencyMs = Date.now() - startedAt;
@@ -638,8 +712,11 @@ export async function httpRequestRaw(
 
   const directFetch = typeof _directFetch === 'function' ? _directFetch : fetch;
   const enforceNoDirect = Boolean(!targetIsLoopback && (strictProxy || explicitProxy || proxyState.hasSystemProxy));
+  let attemptedNative = false;
+  let attemptedCurl = false;
 
   if (helperBin && (preferNative || routeHasProxy)) {
+    attemptedNative = true;
     const nativeRes = await nativeUrlSessionFetchRaw(helperBin, url, {
       method,
       headers,
@@ -653,6 +730,7 @@ export async function httpRequestRaw(
       return nativeRes;
     }
     if (routeProxyUrl) {
+      attemptedCurl = true;
       const curlRes = await curlFetchRaw(url, {
         method,
         headers,
@@ -662,10 +740,7 @@ export async function httpRequestRaw(
         noProxy: curlNoProxy,
         redirect,
       });
-      if (curlRes.status !== null) {
-        return curlRes;
-      }
-      if (enforceNoDirect) {
+      if (curlRes.status !== null || enforceNoDirect) {
         return curlRes;
       }
     }
@@ -674,7 +749,8 @@ export async function httpRequestRaw(
     }
   }
 
-  if (routeProxyUrl && (explicitProxy || (!helperBin && proxyState.hasSystemProxy) || strictProxy)) {
+  if (!attemptedCurl && routeProxyUrl && (explicitProxy || (!helperBin && proxyState.hasSystemProxy) || strictProxy)) {
+    attemptedCurl = true;
     const curlRes = await curlFetchRaw(url, {
       method,
       headers,
@@ -702,6 +778,7 @@ export async function httpRequestRaw(
     };
   }
 
+  const MAX_DIRECT_BODY_BYTES = 16 * 1024 * 1024;
   try {
     const res = await directFetch(url, {
       method,
@@ -712,14 +789,41 @@ export async function httpRequestRaw(
     });
     const latencyMs = Date.now() - startedAt;
     const respHeaders = normalizeResponseHeaders(res.headers);
-    const text = await res.text();
+    const contentLen = Number(respHeaders['content-length']);
+    if (Number.isFinite(contentLen) && contentLen > MAX_DIRECT_BODY_BYTES) {
+      throw new Error(`response body exceeds ${MAX_DIRECT_BODY_BYTES} bytes`);
+    }
+    let text = '';
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_DIRECT_BODY_BYTES) {
+          try {
+            await reader.cancel();
+          } catch {}
+          throw new Error(`response body exceeds ${MAX_DIRECT_BODY_BYTES} bytes`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+      text = Buffer.concat(chunks).toString('utf8');
+    } else {
+      text = typeof res.text === 'function' ? await res.text() : '';
+      if (Buffer.byteLength(text, 'utf8') > MAX_DIRECT_BODY_BYTES) {
+        throw new Error(`response body exceeds ${MAX_DIRECT_BODY_BYTES} bytes`);
+      }
+    }
     return {
       ...classifyHttpResult(res.status, text, respHeaders, latencyMs),
       finalUrl: typeof res.url === 'string' && res.url ? res.url : url,
     };
   } catch (err) {
     let nativeErrRes = null;
-    if (helperBin) {
+    if (helperBin && !attemptedNative) {
       const nativeRes = await nativeUrlSessionFetchRaw(helperBin, url, {
         method,
         headers,
@@ -734,7 +838,7 @@ export async function httpRequestRaw(
       }
       nativeErrRes = nativeRes;
     }
-    if (routeProxyUrl) {
+    if (routeProxyUrl && !attemptedCurl) {
       const curlRes = await curlFetchRaw(url, {
         method,
         headers,

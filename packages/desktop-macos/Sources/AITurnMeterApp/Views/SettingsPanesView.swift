@@ -32,7 +32,8 @@ struct ProviderSettingsDetailView: View {
     let enabled = vm.isToolEnabled(key)
     let active = isAvailable && vm.isActiveOverall && enabled
     let isDimmed = !isAvailable || !enabled || !vm.masterEnabled
-    let needsInline = key != "claude" && appInstalled && vm.isActiveOverall && enabled && entry?.cdpPort == nil
+    let inlineEnabled = appInstalled && vm.shouldLaunchWithInlineTPS(key)
+    let canReconnectInline = inlineEnabled && entry?.needsInlineRestart == true && !vm.runtime.runningFromDmg
 
     let statusText: String = {
       if !isAvailable { return "未安装" }
@@ -45,9 +46,8 @@ struct ProviderSettingsDetailView: View {
         }
         return appInstalled ? ((entry?.running ?? false) ? "正常运行" : "已安装") : "正常运行 · CLI 模式"
       }
-      if let port = entry?.cdpPort { return "正常运行 · CDP:\(port)" }
       if !appInstalled { return "正常运行 · CLI 模式" }
-      return "未开启调试口"
+      return entry?.running == true ? "正在运行" : "未启动"
     }()
 
     ScrollView {
@@ -95,20 +95,14 @@ struct ProviderSettingsDetailView: View {
               Text("状态")
                 .font(.system(size: 12.5))
               Spacer()
-              if needsInline && !vm.runtime.runningFromDmg {
-                Button("重启并开启") {
-                  vm.openAppWithInlineCdp(key)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-                .disabled(vm.busy)
-                .help("温和退出并带调试口重新打开 \(vm.displayTitle(for: key))，以显示消息旁 TPS")
-              } else if appInstalled, let appPath = entry?.appPath {
+              if appInstalled && entry?.appPath != nil {
                 Button("打开") {
-                  NSWorkspace.shared.open(URL(fileURLWithPath: appPath))
+                  vm.openClientApp(key)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+                .disabled(vm.busy)
+                .help(inlineEnabled ? "启动时自动接入回复旁 TPS。已运行时切到现有窗口。" : "打开客户端")
               }
               Text(statusText)
                 .font(.system(size: 12.5))
@@ -119,16 +113,48 @@ struct ProviderSettingsDetailView: View {
 
             if key != "claude" {
               Divider().padding(.leading, 14)
-              settingsControlRow(title: "软件内置 TPS 显示") {
+              settingsControlRow(title: (key == "codex" || key == "antigravity") ? "回复旁 TPS" : "客户端 TPS 显示") {
+                if inlineEnabled {
+                  if let status = entry?.inlineStatusText {
+                    Text(status)
+                      .foregroundStyle(.secondary)
+                      .help(entry?.inlinePageDetail ?? status)
+                  } else if entry?.running == true {
+                    Text("消息旁待接入")
+                      .foregroundStyle(.secondary)
+                    if canReconnectInline {
+                      Button("重启并接入") {
+                        vm.restartPendingAppsForInlineTPS([key])
+                      }
+                      .buttonStyle(.bordered)
+                      .controlSize(.mini)
+                      .disabled(vm.busy)
+                      .help("退出后带调试口重新打开客户端")
+                    }
+                  } else {
+                    Text("从这里或菜单栏打开即可接入")
+                      .foregroundStyle(.secondary)
+                  }
+                }
                 Toggle("", isOn: Binding(
-                  get: { appInstalled && vm.inlineMasterEnabled && vm.isInlineToolEnabled(key) && vm.isActiveOverall },
+                  get: { inlineEnabled },
                   set: { vm.setInlineToolEnabled(key, enabled: $0) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
                 .disabled(!appInstalled || !enabled || !vm.isActiveOverall || vm.busy || vm.runtime.runningFromDmg)
-                .help(appInstalled ? "在桌面客户端消息旁与 IDE 状态栏显示 TPS" : "仅桌面客户端支持内置 TPS 显示")
+                .help("显示此客户端的 TPS")
+              }
+              if appInstalled && ["antigravity", "cursor"].contains(key) {
+                Divider().padding(.leading, 14)
+                settingsControlRow(title: "程序坞启动器") {
+                  Button("在 Finder 中显示") { vm.revealDockLauncher(key) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.busy || vm.runtime.runningFromDmg)
+                    .help("首次使用会创建启动器，将它拖入程序坞即可")
+                }
               }
             } else {
               Divider().padding(.leading, 14)
@@ -167,6 +193,7 @@ struct ProviderSettingsDetailView: View {
           }
           .opacity(isDimmed ? 0.42 : 1.0)
           .disabled(isDimmed)
+        }
 
           if key == "cursor" || (key == "claude" && vm.claudeQuotaEnabled) || latestTurn != nil {
             SettingsGroupCard {
@@ -268,7 +295,6 @@ struct ProviderSettingsDetailView: View {
               }
             }
           }
-        }
 
         // Card 2: Quota & Spend (Core Focus)
         VStack(alignment: .leading, spacing: 8) {
@@ -579,7 +605,9 @@ struct ExternalProviderDetailView: View {
               Text("状态")
                 .font(.system(size: 12.5))
               Spacer()
-              if let rawUrl = detailUrlStr, let url = URL(string: rawUrl) {
+              if let rawUrl = detailUrlStr,
+                 let url = URL(string: rawUrl),
+                 CookieUtils.isAllowedExternalUrl(url) {
                 Button("打开控制台") {
                   NSWorkspace.shared.open(url)
                 }
@@ -641,7 +669,7 @@ struct ExternalProviderDetailView: View {
                 Text(meta?.hasCredentials == true ? "已授权" : "未授权")
                   .font(.system(size: 12))
                   .foregroundColor(meta?.hasCredentials == true ? .secondary : .orange)
-                Button(meta?.hasCredentials == true ? "重新登录…" : auth.displayLabel + "…") {
+                Button(meta?.hasCredentials == true ? "同步登录态…" : auth.displayLabel + "…") {
                   vm.startPluginLogin(key)
                 }
                 .buttonStyle(.borderedProminent)
@@ -1468,7 +1496,7 @@ struct GeneralSettingsPaneView: View {
           }
 
           Divider().padding(.leading, 14)
-          settingsControlRow(title: "软件内置 TPS 显示") {
+          settingsControlRow(title: "客户端 TPS 显示") {
             Toggle("", isOn: Binding(
               get: { vm.inlineMasterEnabled },
               set: { vm.setInlineMasterEnabled($0) }
@@ -1530,10 +1558,14 @@ struct GeneralSettingsPaneView: View {
         }
 
         SettingsGroupCard {
-          if vm.isActiveOverall && !vm.appsNeedingInlineCdp.isEmpty {
-            settingsControlRow(title: "接入消息旁胶囊") {
-              Button("全部开启") {
-                vm.openAllAppsWithInlineCdp()
+          let pendingApps = vm.runningAppsNeedingInlineCdp
+          if !pendingApps.isEmpty {
+            settingsControlRow(title: "消息旁 TPS · 待接入") {
+              Text(pendingApps.map { vm.displayTitle(for: $0) }.joined(separator: "、"))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+              Button("重启并接入 \(pendingApps.count) 个客户端") {
+                vm.restartPendingAppsForInlineTPS(pendingApps)
               }
               .buttonStyle(.bordered)
               .controlSize(.small)

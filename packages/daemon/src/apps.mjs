@@ -6,7 +6,12 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_DAEMON_PORT = Number(process.env.AI_TURN_METER_PORT || 47831);
+function parsePortEnv(raw, fallback) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+}
+
+export const DEFAULT_DAEMON_PORT = parsePortEnv(process.env.AI_TURN_METER_PORT, 47831);
 
 export const APP_SPECS = {
   antigravity: {
@@ -15,14 +20,14 @@ export const APP_SPECS = {
     bundleName: 'Antigravity.app',
     exeRelPath: 'Contents/MacOS/Antigravity',
     portFileRel: ['Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'],
-    port: Number(process.env.AI_TURN_METER_ANTIGRAVITY_CDP_PORT || 47924),
+    port: parsePortEnv(process.env.AI_TURN_METER_ANTIGRAVITY_CDP_PORT, 47924),
   },
   codex: {
     key: 'codex',
     name: 'ChatGPT',
     bundleName: 'ChatGPT.app',
     exeRelPath: 'Contents/MacOS/ChatGPT',
-    port: Number(process.env.AI_TURN_METER_CODEX_CDP_PORT || 47921),
+    port: parsePortEnv(process.env.AI_TURN_METER_CODEX_CDP_PORT, 47921),
   },
   claude: {
     key: 'claude',
@@ -37,7 +42,7 @@ export const APP_SPECS = {
     bundleName: 'Cursor.app',
     exeRelPath: 'Contents/MacOS/Cursor',
     cliRelPath: 'Contents/Resources/app/bin/cursor',
-    port: Number(process.env.AI_TURN_METER_CURSOR_CDP_PORT || 47922),
+    port: parsePortEnv(process.env.AI_TURN_METER_CURSOR_CDP_PORT, 47922),
   },
   codebuddy: {
     key: 'codebuddy',
@@ -45,7 +50,7 @@ export const APP_SPECS = {
     bundleName: 'CodeBuddy CN.app',
     exeRelPath: 'Contents/MacOS/Electron',
     cliRelPath: 'Contents/Resources/app/bin/code',
-    port: Number(process.env.AI_TURN_METER_CODEBUDDY_CDP_PORT || 47923),
+    port: parsePortEnv(process.env.AI_TURN_METER_CODEBUDDY_CDP_PORT, 47923),
   },
 };
 
@@ -189,27 +194,27 @@ export function isPortListening(port, listeningPorts = null) {
 
 export function isAppRunning(spec, processLines = null) {
   if (!spec?.installed || !spec?.exePath) return false;
-  if (Array.isArray(processLines)) {
-    return processLines.some((line) => line.includes(spec.exePath));
-  }
-  try {
-    execFileSync('pgrep', ['-f', spec.exePath], { stdio: 'ignore' });
-    return true;
-  } catch {
-    return false;
-  }
+  const lines = processLines ?? readProcessCommandLines() ?? [];
+  return lines.some((line) => {
+    const command = line.trimStart();
+    return command === spec.exePath || (command.startsWith(spec.exePath) && /\s/.test(command[spec.exePath.length]));
+  });
 }
 
-export function readActivePort(spec, homeDir = homedir(), listeningPorts = null) {
+export function getCdpCandidatePorts(spec, homeDir = homedir()) {
+  const ports = [];
   const portFile = spec.portFile || (spec.portFileRel ? join(homeDir, ...spec.portFileRel) : null);
   if (portFile && existsSync(portFile)) {
     try {
-      const p = Number(readFileSync(portFile, 'utf8').trim().split(/\r?\n/)[0]);
-      if (Number.isInteger(p) && isPortListening(p, listeningPorts)) return p;
+      ports.push(Number(readFileSync(portFile, 'utf8').trim().split(/\r?\n/)[0]));
     } catch {}
   }
-  if (spec.port) return isPortListening(spec.port, listeningPorts) ? spec.port : null;
-  return null;
+  ports.push(spec.port);
+  return [...new Set(ports.filter((port) => Number.isInteger(port) && port > 0 && port <= 65535))];
+}
+
+export function readActivePort(spec, homeDir = homedir(), listeningPorts = null) {
+  return getCdpCandidatePorts(spec, homeDir).find((port) => isPortListening(port, listeningPorts)) ?? null;
 }
 
 /**
@@ -276,29 +281,56 @@ export function hasAppHelpersRunning(spec) {
   if (!spec?.installed || !spec?.appPath) return false;
   const frameworksMarker = join(spec.appPath, 'Contents', 'Frameworks');
   const lines = readProcessCommandLines();
-  return lines ? lines.some((line) => line.includes(frameworksMarker)) : false;
+  return lines ? lines.some((line) => line.trimStart().startsWith(`${frameworksMarker}/`)) : false;
 }
 
-/**
- * Verify Chrome DevTools HTTP target list is actually responsive on `127.0.0.1:<port>`.
- * @param {number} port
- * @param {number} [timeoutMs]
- * @returns {Promise<boolean>}
- */
-export async function isCdpHttpReady(port, timeoutMs = 800) {
-  if (!port) return false;
+const IGNORED_CDP_URL_PREFIXES = [
+  'devtools://', 'chrome-extension://', 'chrome://', 'data:', 'about:', 'blob:', 'codex-sandbox://',
+];
+
+export function isEligibleCdpTarget(target, port = null) {
+  if (target?.type !== 'page' && target?.type !== 'webview') return false;
+  if (typeof target.webSocketDebuggerUrl !== 'string' || typeof target.url !== 'string' || !target.url) return false;
+  let socket;
+  try {
+    socket = new URL(target.webSocketDebuggerUrl);
+  } catch {
+    return false;
+  }
+  if (socket.protocol !== 'ws:' || socket.hostname !== '127.0.0.1' || socket.username || socket.password) return false;
+  if (port != null && Number(socket.port || 80) !== port) return false;
+  return !IGNORED_CDP_URL_PREFIXES.some((prefix) => target.url.startsWith(prefix)) &&
+    !target.url.includes('/api/auth/') &&
+    !target.url.includes('initialRoute=%2Favatar-overlay') &&
+    !target.url.includes('initialRoute=/avatar-overlay');
+}
+
+export async function fetchCdpTargets(port, timeoutMs = 800) {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return [];
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: ctrl.signal });
-    if (!res.ok) return false;
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: ctrl.signal, redirect: 'error' });
+    if (!res.ok) return [];
     const data = await res.json();
-    return Array.isArray(data);
+    return Array.isArray(data) ? data.filter((target) => isEligibleCdpTarget(target, port)) : [];
   } catch {
-    return false;
+    return [];
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function isCdpHttpReady(port, timeoutMs = 800) {
+  return (await fetchCdpTargets(port, timeoutMs)).length > 0;
+}
+
+export async function findReadyCdpPort(spec, homeDir = homedir(), listeningPorts = null) {
+  for (const port of getCdpCandidatePorts(spec, homeDir)) {
+    if (listeningPorts instanceof Set && !listeningPorts.has(port)) continue;
+    if (await isCdpHttpReady(port)) return port;
+  }
+  return null;
 }
 
 /**
@@ -313,20 +345,22 @@ export async function inspectAppsStatusAsync({
     readListeningTcpPortsAsync(),
     readProcessCommandLinesAsync(),
   ]);
-  const safePorts = listeningPorts ?? new Set();
   const safeLines = processLines ?? [];
-  const apps = {};
-  for (const [key, spec] of Object.entries(APP_SPECS)) {
+  const entries = await Promise.all(Object.entries(APP_SPECS).map(async ([key, spec]) => {
     const resolved = resolveAppPaths(spec, { homeDir, allowMdfind });
-    const cdpPort = resolved.installed ? readActivePort(resolved, homeDir, safePorts) : null;
-    apps[key] = {
+    const running = isAppRunning(resolved, safeLines);
+    const cdpPort = running ? await findReadyCdpPort(resolved, homeDir, listeningPorts) : null;
+    return [key, {
       name: resolved.name,
       appPath: resolved.appPath,
       installed: resolved.installed,
-      running: isAppRunning(resolved, safeLines),
+      running,
       cdpPort,
+      cdpListeningPort: running && resolved.supportsCdp !== false
+        ? (cdpPort ?? (listeningPorts instanceof Set ? readActivePort(resolved, homeDir, listeningPorts) : null))
+        : null,
       latestTurn: byTool?.[key] || null,
-    };
-  }
-  return apps;
+    }];
+  }));
+  return Object.fromEntries(entries);
 }

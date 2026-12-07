@@ -95,7 +95,8 @@ struct ContentView: View {
             .foregroundColor(vm.bannerIsError ? .red : .secondary)
           Text(msg)
             .font(.system(size: 12))
-            .lineLimit(1)
+            .lineLimit(vm.bannerIsError ? 4 : 1)
+            .help(msg)
           Spacer()
           Button("关闭") { vm.statusBanner = nil }
             .buttonStyle(.plain)
@@ -206,7 +207,7 @@ struct ContentView: View {
                         ? Color(red: 0.20, green: 0.72, blue: 0.42)
                         : .orange
                     }
-                    if entry?.cdpPort == nil { return .orange }
+                    if vm.shouldLaunchWithInlineTPS(key) && entry?.needsInlineRestart == true { return .orange }
                     return Color(red: 0.20, green: 0.72, blue: 0.42)
                   }()
 

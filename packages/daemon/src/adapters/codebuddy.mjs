@@ -28,7 +28,16 @@ function extractWorkspaceFromMessageObj(msgObj) {
     const text = inner?.content?.[0]?.text;
     if (typeof text === 'string') {
       const m = text.match(/Workspace Folder:\s*([^\n\r<]+)/);
-      if (m && m[1]) return m[1].trim();
+      if (m && m[1]) {
+        const candidate = m[1].trim();
+        if (
+          candidate.startsWith('/') &&
+          !candidate.includes('\0') &&
+          !candidate.split('/').includes('..')
+        ) {
+          return candidate;
+        }
+      }
     }
   } catch {
     // ignore
@@ -542,33 +551,59 @@ export class CodeBuddyAdapter {
     let ideSessions = this.findIdeSessions();
     if (Number.isFinite(maxRecent)) ideSessions = ideSessions.slice(0, maxRecent);
     for (const { sessionDir, idxFile, workspaceHash, mtimeMs, sizeBytes } of ideSessions.reverse()) {
-      if (this.indexMtimes.get(idxFile) === mtimeMs) continue;
+      const mtimeSig = `${mtimeMs}:${sizeBytes}`;
+      if (this.indexMtimes.get(idxFile) === mtimeSig) continue;
       const cached = this.store.getIngestedFile?.(idxFile);
       if (cached && cached.mtimeMs === mtimeMs && cached.sizeBytes === sizeBytes) {
-        this.indexMtimes.set(idxFile, mtimeMs);
+        this.indexMtimes.set(idxFile, mtimeSig);
         continue;
       }
-      this.indexMtimes.set(idxFile, mtimeMs);
-      for (const t of parseCodeBuddyIdeSessionDir(sessionDir, workspaceHash, { fallbackTimestampMs: mtimeMs })) {
-        const res = this.store.upsertTurn(t);
-        if (res.changed) changed.push(res.record);
+      this.indexMtimes.set(idxFile, mtimeSig);
+      const ideTurns = parseCodeBuddyIdeSessionDir(sessionDir, workspaceHash, { fallbackTimestampMs: mtimeMs });
+      if (typeof this.store.upsertTurnsBatch === 'function') {
+        const batch = this.store.upsertTurnsBatch(ideTurns, { enrichChanged: Boolean(this.onTurns) || ideTurns.length <= 200 });
+        if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+      } else {
+        for (const t of ideTurns) {
+          const res = this.store.upsertTurn(t);
+          if (res.changed) changed.push(res.record);
+        }
       }
       this.store.setIngestedFile?.(idxFile, mtimeMs, sizeBytes);
     }
 
     let cliFiles = this.findCliFiles();
-    if (Number.isFinite(maxRecent)) cliFiles = cliFiles.slice(0, maxRecent);
+    if (this.pendingOpenCliFiles.size > 0) {
+      const liveSet = new Set(cliFiles.map((f) => f.fp));
+      for (const fp of Array.from(this.pendingOpenCliFiles.keys())) {
+        if (!liveSet.has(fp)) this.pendingOpenCliFiles.delete(fp);
+      }
+    }
+    if (Number.isFinite(maxRecent)) {
+      const top = cliFiles.slice(0, maxRecent);
+      if (this.pendingOpenCliFiles.size > 0) {
+        const topSet = new Set(top.map((f) => f.fp));
+        for (const item of cliFiles.slice(maxRecent)) {
+          if (this.pendingOpenCliFiles.has(item.fp) && !topSet.has(item.fp)) {
+            top.push(item);
+            topSet.add(item.fp);
+          }
+        }
+      }
+      cliFiles = top;
+    }
     for (const { fp, mtimeMs, sizeBytes } of cliFiles.reverse()) {
+      const mtimeSig = `${mtimeMs}:${sizeBytes}`;
       const flushOpenTurns = nowMs - mtimeMs > OPEN_TURN_FLUSH_MS;
       const pending = this.pendingOpenCliFiles.get(fp);
       if (pending) {
         const modified = pending.mtimeMs !== mtimeMs || pending.sizeBytes !== sizeBytes;
         if (!modified && !flushOpenTurns) continue;
       } else {
-        if (this.cliMtimes.get(fp) === mtimeMs) continue;
+        if (this.cliMtimes.get(fp) === mtimeSig) continue;
         const cached = this.store.getIngestedFile?.(fp);
         if (cached && cached.mtimeMs === mtimeMs && cached.sizeBytes === sizeBytes) {
-          this.cliMtimes.set(fp, mtimeMs);
+          this.cliMtimes.set(fp, mtimeSig);
           continue;
         }
       }
@@ -578,16 +613,21 @@ export class CodeBuddyAdapter {
           fallbackTimestampMs: mtimeMs,
           flushOpenTurns,
         });
-        for (const t of turns) {
-          const res = this.store.upsertTurn(t);
-          if (res.changed) changed.push(res.record);
+        if (typeof this.store.upsertTurnsBatch === 'function') {
+          const batch = this.store.upsertTurnsBatch(turns, { enrichChanged: Boolean(this.onTurns) || turns.length <= 200 });
+          if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+        } else {
+          for (const t of turns) {
+            const res = this.store.upsertTurn(t);
+            if (res.changed) changed.push(res.record);
+          }
         }
         if (hasOpenTurns && !flushOpenTurns) {
           this.cliMtimes.delete(fp);
           this.pendingOpenCliFiles.set(fp, { mtimeMs, sizeBytes });
         } else {
           this.pendingOpenCliFiles.delete(fp);
-          this.cliMtimes.set(fp, mtimeMs);
+          this.cliMtimes.set(fp, mtimeSig);
           this.store.setIngestedFile?.(fp, mtimeMs, sizeBytes);
         }
       } catch {
@@ -612,6 +652,7 @@ export class CodeBuddyAdapter {
       if (!existsSync(dir)) continue;
       try {
         const w = watch(dir, { recursive: true }, () => this.scheduleScan());
+        w.on('error', () => {});
         this.watchers.push(w);
       } catch {
         // Poll covers fallback
