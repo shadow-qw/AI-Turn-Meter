@@ -1450,6 +1450,7 @@ export async function fetchCursorQuota(
   let authMe = null;
   let sandUsage = null;
   let lastErrorKind = null;
+  let lastStatus = null;
   const dbUserId = userId;
   let activeUserId = dbUserId;
 
@@ -1480,10 +1481,9 @@ export async function fetchCursorQuota(
       break;
     }
 
-    lastErrorKind = sumRes.errorKind;
-    if (sumRes.errorKind === 'network') {
-      break;
-    }
+    lastStatus = sumRes.status;
+    lastErrorKind = lastStatus === 429 ? 'rate_limit' : sumRes.errorKind;
+    if (lastErrorKind === 'network' || lastErrorKind === 'rate_limit' || lastStatus >= 500) break;
   }
 
   if (!summary || !activeCookie) {
@@ -1492,6 +1492,12 @@ export async function fetchCursorQuota(
       quotaHint = hasEncryptedTokenWithoutKey
         ? '当前 Cookie 已过期，请点下方「读取本机登录」或「重新登录」'
         : 'Cursor 会话已过期，请点击下方重新登录同步额度';
+    } else if (lastErrorKind === 'rate_limit') {
+      quotaHint = 'Cursor 额度查询已限流，请稍后刷新';
+    } else if (lastStatus >= 500) {
+      quotaHint = `Cursor 额度服务暂时不可用（HTTP ${lastStatus}）`;
+    } else if (lastErrorKind === 'parse') {
+      quotaHint = 'Cursor 额度接口返回了无法解析的内容';
     } else if (lastErrorKind === 'network' || lastErrorKind === 'http') {
       quotaHint = '无法连接 cursor.com 配额接口，请检查网络或系统代理';
     }
@@ -1504,6 +1510,7 @@ export async function fetchCursorQuota(
       hasEncryptedTokenWithoutKey,
       _ok: false,
       _errorKind: lastErrorKind,
+      _httpStatus: lastStatus,
     };
   }
 
@@ -2711,7 +2718,13 @@ function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
       !prev.snapshot.accountEmail ||
       fresh.accountEmail.toLowerCase() === prev.snapshot.accountEmail.toLowerCase())
   ) {
+    if (toolKey === 'cursor') {
+      return { ...prev.snapshot, quotaHint: '显示上次成功查询的 Cursor 额度', stale: true };
+    }
     return prev.snapshot;
+  }
+  if (toolKey === 'cursor' && prev?.cookieKey === cookieKey && fresh?._errorKind === 'unauthorized') {
+    lastGoodByTool.cursor = null;
   }
   return fresh;
 }
@@ -2815,7 +2828,7 @@ export async function getAllQuotas(
       (isEnabled('codex') && codexRaw?._errorKind === 'network' && !codexRaw.quotaWindows?.length) ||
         (shouldProbeClaudeQuota && claudeRaw?._errorKind === 'network' && !claudeRaw.quotaWindows?.length) ||
         (isEnabled('antigravity') && antigravityRaw?._errorKind === 'network' && !antigravityRaw.quotaWindows?.length) ||
-        (isEnabled('cursor') && cursorRaw?._errorKind === 'network' && !cursorRaw.quotaWindows?.length)
+        (isEnabled('cursor') && (cursorRaw?._errorKind === 'network' || cursorRaw?._httpStatus >= 500) && !cursorRaw.quotaWindows?.length)
     );
 
     const raw = { codex, claude, antigravity, cursor, codebuddy };

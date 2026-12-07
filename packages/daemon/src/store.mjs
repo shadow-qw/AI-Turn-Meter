@@ -2209,6 +2209,7 @@ export class TurnStore {
           quotaWindows: Array.isArray(q?.quotaWindows) ? q.quotaWindows : [],
           resetCreditsText: q?.resetCreditsText ?? null,
           quotaHint: q?.quotaHint ?? null,
+          stale: q?.stale === true,
           recentSessions,
         };
       }

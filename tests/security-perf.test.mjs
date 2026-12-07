@@ -344,6 +344,59 @@ test('CdpInlineInjector caches per target.id + url and injects new targets clean
   assert.deepEqual(evalCalls, ['ws://127.0.0.1:47921/1', 'ws://127.0.0.1:47921/2', 'ws://127.0.0.1:47921/1']);
 });
 
+test('Cursor local sync persists validated quota independently of the Claude quota setting', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'atm-cursor-sync-'));
+  const windows = [{ id: 'cursor-plan', remainingPct: 75 }];
+  const meter = createMeterServer({
+    port: 0, dbPath: ':memory:', stateDir, authToken: 'test-token',
+    enableWatchers: false, enableCdp: false, enableAntigravityRpc: false, enableQuotaProbe: false,
+    syncCursorQuota: async () => ({ resolvedCookieHeader: 'session=fixture', quotaWindows: windows }),
+  });
+  try {
+    const { port } = await meter.start();
+    const base = `http://127.0.0.1:${port}`;
+    const response = await fetch(base + '/v1/cursor/sync-local', {
+      method: 'POST', headers: { 'X-ATM-Token': 'test-token' }, body: '{}',
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).quotaWindows, windows);
+    const { config } = await (await fetch(base + '/v1/state?limit=1')).json();
+    assert.equal(config.hasCursorCookie, true);
+    assert.equal(config.claudeQuotaEnabled, false);
+  } finally {
+    await meter.stop();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Cursor keeps recent quota across temporary errors and clears it on rejected credentials', async () => {
+  resetQuotaCacheForTests();
+  const now = Date.now();
+  const windows = [{ id: 'cursor-auto', title: 'Cursor', remainingPct: 70 }];
+  const opts = {
+    enabledTools: { claude: false, codex: false, antigravity: false, codebuddy: false },
+    forceRefresh: true, cursorCookie: 'session=fixture',
+  };
+  const query = async (time, result, cookie = opts.cursorCookie) => (await getAllQuotas(now + time, {
+    ...opts, cursorCookie: cookie, _fetchers: { cursor: async () => ({ quotaWindows: [], ...result }) },
+  })).cursor;
+  try {
+    await query(0, { quotaWindows: windows });
+    const limited = await query(1000, { _errorKind: 'rate_limit', _httpStatus: 429 });
+    assert.deepEqual(limited.quotaWindows, windows);
+    assert.equal(limited.stale, true);
+    const unavailable = { _errorKind: 'http', _httpStatus: 503 };
+    assert.equal((await query(2000, unavailable)).stale, true);
+    assert.deepEqual((await query(3000, unavailable, 'session=other')).quotaWindows, []);
+    assert.deepEqual((await query(4000, { _errorKind: 'unauthorized' })).quotaWindows, []);
+    assert.deepEqual((await query(5000, unavailable)).quotaWindows, []);
+    await query(6000, { quotaWindows: windows });
+    assert.deepEqual((await query(6000 + 16 * 60_000, unavailable)).quotaWindows, []);
+  } finally {
+    resetQuotaCacheForTests();
+  }
+});
+
 test('TurnStore caches aggregations with generation invalidation, deduplicates Cursor cloud+local, and /v1/apps works', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'atm-perf-'));
   const meter = createMeterServer({

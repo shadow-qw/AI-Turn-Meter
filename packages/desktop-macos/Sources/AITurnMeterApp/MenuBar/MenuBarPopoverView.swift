@@ -451,7 +451,7 @@ private struct CodexBarStyleCardView: View {
             .font(.system(size: 13.5, weight: .bold))
             .foregroundColor(primaryText)
           HStack(spacing: 5) {
-            Text(vm.relativeUpdateLabel())
+            Text(selection == "cursor" && card.stale == true ? "上次成功查询" : vm.relativeUpdateLabel())
               .font(.system(size: 10))
               .foregroundColor(secondaryText)
             if showModeToggle {

@@ -445,9 +445,12 @@ function main() {
   // 5. Add Applications drag-drop link and create compressed DMG
   symlinkSync('/Applications', join(stageDir, 'Applications'));
   rmSync(outDmg, { force: true });
+  // Size from logical bytes so compressed files on the build host still fit when copied.
+  const stageKiB = parseInt(execFileSync('/usr/bin/du', ['-Aks', stageDir], { encoding: 'utf8' }), 10);
+  const imageMiB = Math.ceil(stageKiB / 1024) + 64;
   execFileSync(
     '/usr/bin/hdiutil',
-    ['create', '-volname', 'AI Turn Meter', '-srcfolder', stageDir, '-ov', '-format', 'UDZO', outDmg],
+    ['create', '-size', `${imageMiB}m`, '-volname', 'AI Turn Meter', '-srcfolder', stageDir, '-ov', '-format', 'UDZO', outDmg],
     { stdio: 'inherit' }
   );
 

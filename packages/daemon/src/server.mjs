@@ -164,6 +164,7 @@ export function createMeterServer({
   enableQuotaProbe = enableWatchers,
   enableExternalProviders = true,
   loadSessionTitles = loadAntigravitySessionTitles,
+  syncCursorQuota = fetchCursorQuota,
   nowFn = () => Date.now(),
 } = {}) {
   const store = new TurnStore(dbPath);
@@ -1150,32 +1151,17 @@ export function createMeterServer({
             const safeStoragePasswords = Array.isArray(payload?.passwords)
               ? payload.passwords.filter((p) => typeof p === 'string' && p.length > 0)
               : [];
-            fetchCursorQuota(Date.now(), {
+            syncCursorQuota(nowFn(), {
               allowNetwork: true,
               cursorCookie: null,
               safeStoragePasswords,
             })
-              .then(async (q) => {
-                if (!config.claudeQuotaEnabled) {
-                  if (!res.headersSent) {
-                    res.writeHead(400, { 'Content-Type': 'application/json' });
-                    res.end(
-                      JSON.stringify({
-                        ok: false,
-                        error: 'Claude 联网配额同步已在请求期间被关闭',
-                      })
-                    );
-                  }
-                  return;
-                }
+              .then((q) => {
                 if (q?.resolvedCookieHeader) {
                   config.cursorCookie = q.resolvedCookieHeader;
                   persistConfig();
                   const pubCfg = publicConfig(config);
                   broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
-                  if (enableQuotaProbe) {
-                    await getAllQuotas(Date.now(), quotaOptions({ forceRefresh: true })).catch(() => {});
-                  }
                   triggerCursorHistorySync({ force: true });
                   res.writeHead(200, { 'Content-Type': 'application/json' });
                   res.end(
