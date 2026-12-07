@@ -84,7 +84,7 @@ final class MeterViewModel: ObservableObject {
     static let alertsEnabled = "atm.alertsEnabled.v1"
   }
 
-  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.40"
+  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.41"
   @Published var daemonVersion: String? = nil
   @Published var updateFeedUrl: String? = nil
   @Published var daemonOnline: Bool = false
@@ -546,7 +546,7 @@ export default {
     var successCount = 0
     var lastError: String? = nil
 
-    weak let weakSelf = self
+    weak var weakSelf = self
 
     func next() {
       guard let self = weakSelf else { return }
@@ -892,14 +892,16 @@ export default {
         }
         let store = ExternalProviderAuthWebView.isolatedDataStore(for: key)
         store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
-          if let list = parsed?.providers {
-            self.applyExternalProviders(list)
+          Task { @MainActor in
+            if let list = parsed?.providers {
+              self.applyExternalProviders(list)
+            }
+            self.bannerIsError = false
+            self.statusBanner = "已清除登录凭证"
+            self.appsStatusSeq &+= 1
+            self.usageFetchSeq &+= 1
+            self.fetchUsageSummary(silent: true, forceRefresh: true)
           }
-          self.bannerIsError = false
-          self.statusBanner = "已清除登录凭证"
-          self.appsStatusSeq &+= 1
-          self.usageFetchSeq &+= 1
-          self.fetchUsageSummary(silent: true, forceRefresh: true)
         }
       }
     }.resume()
