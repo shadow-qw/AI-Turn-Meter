@@ -112,6 +112,8 @@ final class MeterViewModel: ObservableObject {
   @Published var hasCursorCookie: Bool = false
   @Published var hasClaudeCookie: Bool = false
   @Published var claudeQuotaEnabled: Bool = false
+  @Published var costBudgetDailyUsd: Double = 0
+  @Published var costBudgetWeeklyUsd: Double = 0
   @Published var claudeProxyUrl: String = ""
   @Published var effectiveClaudeProxyUrl: String? = nil
   @Published var claudeProxySource: String = "none"
@@ -300,6 +302,11 @@ final class MeterViewModel: ObservableObject {
   @Published var recentTurnsFilterTool: String = "all"
   @Published var recentTurnsSearch: String = ""
   @Published var recentTurnsLoading: Bool = false
+  @Published var searchResults: [TurnSummary] = []
+  @Published var searchNextCursor: String? = nil
+  @Published var searchLoading: Bool = false
+  var searchSeq: Int = 0
+  var searchDebounceWork: DispatchWorkItem? = nil
   var recentTurnsByTool: [String: [TurnSummary]] = [:]
 
   @Published var apps: [String: StatusAppEntry] = [:]
@@ -1306,6 +1313,45 @@ export default {
       masterEnabled: masterEnabled,
       enabledTools: enabledTools
     )
+    evaluateCostBudgetAlerts()
+  }
+
+  func setCostBudgets(dailyUsd: Double, weeklyUsd: Double) {
+    let body: [String: Any] = [
+      "costBudgetDailyUsd": dailyUsd > 0 ? dailyUsd : NSNull(),
+      "costBudgetWeeklyUsd": weeklyUsd > 0 ? weeklyUsd : NSNull(),
+    ]
+    postConfig(body, quietBanner: true)
+  }
+
+  /// Fire cost budget notifications once per day/week when a configured budget is exceeded.
+  private func evaluateCostBudgetAlerts() {
+    guard let budgets = usageData?.costBudgets else { return }
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyy-MM-dd"
+    let todayKey = fmt.string(from: Date())
+    let weekKey = {
+      let cal = Calendar.current
+      let week = cal.component(.weekOfYear, from: Date())
+      let year = cal.component(.yearForWeekOfYear, from: Date())
+      return "\(year)-W\(week)"
+    }()
+    let checks: [(CostBudgetStatus?, String, String)] = [
+      (budgets.daily, "daily", "今日"),
+      (budgets.weekly, "weekly", "本周"),
+    ]
+    for (status, kind, label) in checks {
+      guard let status, status.exceeded else { continue }
+      let periodKey = kind == "daily" ? todayKey : weekKey
+      let dedupeKey = "atm.budgetAlerted.\(kind).\(periodKey)"
+      guard !UserDefaults.standard.bool(forKey: dedupeKey) else { continue }
+      UserDefaults.standard.set(true, forKey: dedupeKey)
+      alertManager.postAdHoc(
+        title: "\(label)成本预算已超出",
+        body: String(format: "%@已用 $%.2f，预算 $%.2f（%.0f%%）", label, status.usedUsd, status.limitUsd, status.pct),
+        dedupeKey: "cost-budget:\(kind):\(periodKey)"
+      )
+    }
   }
 
   func openSettingsPane(_ pane: SettingsPane) {
@@ -1643,6 +1689,10 @@ export default {
     }
     let nextClaudeQuota = cfg.claudeQuotaEnabled ?? false
     if self.claudeQuotaEnabled != nextClaudeQuota { self.claudeQuotaEnabled = nextClaudeQuota }
+    let nextDailyBudget = cfg.costBudgetDailyUsd ?? 0
+    if self.costBudgetDailyUsd != nextDailyBudget { self.costBudgetDailyUsd = nextDailyBudget }
+    let nextWeeklyBudget = cfg.costBudgetWeeklyUsd ?? 0
+    if self.costBudgetWeeklyUsd != nextWeeklyBudget { self.costBudgetWeeklyUsd = nextWeeklyBudget }
     if let hasClaude = cfg.hasClaudeCookie {
       if self.hasClaudeCookie != hasClaude { self.hasClaudeCookie = hasClaude }
       if self.claudeQuotaEnabled && !hasClaude && !didTryRestoreClaudeWebCookie && !busy && !runtime.runningFromDmg {
@@ -1786,6 +1836,54 @@ export default {
           return
         }
         self.recentTurns = parsed.turns
+      }
+    }.resume()
+  }
+
+  /// Debounced full-history server search backed by /v1/turns/search.
+  func scheduleServerSearch() {
+    searchDebounceWork?.cancel()
+    let q = recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty {
+      searchSeq &+= 1
+      searchResults = []
+      searchNextCursor = nil
+      searchLoading = false
+      return
+    }
+    let work = DispatchWorkItem { [weak self] in
+      self?.performServerSearch(cursor: nil)
+    }
+    searchDebounceWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+  }
+
+  func performServerSearch(cursor: String?) {
+    let q = recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !q.isEmpty else { return }
+    var query: [(String, String?)] = [("q", q), ("limit", "50")]
+    if recentTurnsFilterTool != "all" { query.append(("tool", recentTurnsFilterTool)) }
+    if let cursor, !cursor.isEmpty { query.append(("cursor", cursor)) }
+    guard let url = daemonUrl("/v1/turns/search", query: query) else { return }
+    searchSeq &+= 1
+    let seq = searchSeq
+    searchLoading = true
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 6)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      let http = resp as? HTTPURLResponse
+      let parsed: TurnsSearchResponse? = (http?.statusCode == 200 && data != nil)
+        ? (try? JSONDecoder().decode(TurnsSearchResponse.self, from: data!))
+        : nil
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.searchSeq == seq else { return }
+        self.searchLoading = false
+        guard let parsed = parsed else { return }
+        if cursor != nil {
+          self.searchResults.append(contentsOf: parsed.turns)
+        } else {
+          self.searchResults = parsed.turns
+        }
+        self.searchNextCursor = parsed.nextCursor
       }
     }.resume()
   }

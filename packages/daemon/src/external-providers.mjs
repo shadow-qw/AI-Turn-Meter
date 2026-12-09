@@ -814,6 +814,20 @@ class PluginWorkerClient {
   }
 }
 
+const PLUGIN_CAPABILITY_PATTERNS = [
+  ['filesystem', /(?:node:)?['"]fs['"]|node:fs\b|require\(['"]fs['"]\)|from\s+['"](?:node:)?fs['"]/],
+  ['childProcess', /node:child_process|from\s+['"](?:node:)?child_process['"]|require\(['"]child_process['"]\)/],
+  ['rawNetwork', /node:(?:net|dgram|tls)|from\s+['"](?:node:)?(?:net|dgram|tls)['"]/],
+  ['directHttp', /node:https?\b|from\s+['"](?:node:)?https?['"]|(?<![\w.])fetch\s*\(/],
+  ['envAccess', /process\.env\b/],
+  ['dynamicCode', /(?<![\w.])eval\s*\(|new\s+Function\s*\(|(?<![\w.])import\s*\(/],
+];
+
+export function analyzePluginCapabilities(source) {
+  if (typeof source !== 'string' || !source) return [];
+  return PLUGIN_CAPABILITY_PATTERNS.filter(([, re]) => re.test(source)).map(([key]) => key);
+}
+
 export function sanitizePluginFileName(raw) {
   if (typeof raw !== 'string') return null;
   let trimmed = raw.trim();
@@ -1248,6 +1262,7 @@ export class ExternalProviderRegistry {
         fileName: cleanName,
         filePath: targetPath,
       });
+      parsed.meta.capabilities = analyzePluginCapabilities(content);
       const existing = await this.loadPlugins();
       const collision = existing.find(
         (e) => e.meta.key === parsed.meta.key && e.meta.fileName !== cleanName
@@ -1402,6 +1417,11 @@ export class ExternalProviderRegistry {
               fileName: f.fileName,
               filePath: f.filePath,
             });
+            try {
+              parsed.meta.capabilities = analyzePluginCapabilities(readFileSync(f.filePath, 'utf8'));
+            } catch {
+              parsed.meta.capabilities = [];
+            }
             if (parsed.plugin?.fetch) {
               parsed.plugin.fetch.__atmWorkerPlaceholder = true;
             }

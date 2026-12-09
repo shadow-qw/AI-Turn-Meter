@@ -1269,6 +1269,16 @@ struct PluginsSettingsPaneView: View {
                           .font(.system(size: 9.5, weight: .medium))
                           .foregroundColor(.orange)
                       }
+                      if let caps = meta.capabilities, !caps.isEmpty {
+                        Text("高权限")
+                          .font(.system(size: 9.5, weight: .medium))
+                          .foregroundColor(.orange)
+                          .padding(.horizontal, 5)
+                          .padding(.vertical, 1)
+                          .background(Color.orange.opacity(0.12))
+                          .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                          .help("插件声明使用敏感能力: \(caps.joined(separator: ", "))。插件以完整本地权限运行，请仅安装可信来源。")
+                      }
                     }
 
                     let subText: String = {
@@ -1480,6 +1490,23 @@ struct PluginCodeImportSheetView: View {
 
 struct GeneralSettingsPaneView: View {
   @ObservedObject var vm: MeterViewModel
+  @State private var budgetDailyText: String = ""
+  @State private var budgetWeeklyText: String = ""
+  @State private var budgetFieldsLoaded: Bool = false
+
+  private func syncBudgetFields(vm: MeterViewModel) {
+    if !budgetFieldsLoaded {
+      budgetDailyText = vm.costBudgetDailyUsd > 0 ? String(vm.costBudgetDailyUsd) : ""
+      budgetWeeklyText = vm.costBudgetWeeklyUsd > 0 ? String(vm.costBudgetWeeklyUsd) : ""
+      budgetFieldsLoaded = true
+    }
+  }
+
+  private func saveBudgets() {
+    let daily = Double(budgetDailyText.trimmingCharacters(in: .whitespaces)) ?? 0
+    let weekly = Double(budgetWeeklyText.trimmingCharacters(in: .whitespaces)) ?? 0
+    vm.setCostBudgets(dailyUsd: daily, weeklyUsd: weekly)
+  }
 
   var body: some View {
     ScrollView {
@@ -1555,6 +1582,59 @@ struct GeneralSettingsPaneView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
           }
+
+          Divider().padding(.leading, 14)
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+              Text("成本预算 (USD)")
+                .font(.system(size: 12.5))
+              Spacer()
+              HStack(spacing: 4) {
+                Text("日")
+                  .font(.system(size: 11))
+                  .foregroundColor(.secondary)
+                TextField("不限", text: $budgetDailyText)
+                  .textFieldStyle(.roundedBorder)
+                  .frame(width: 62)
+                  .font(.system(size: 11.5))
+                  .onSubmit { saveBudgets() }
+                Text("周")
+                  .font(.system(size: 11))
+                  .foregroundColor(.secondary)
+                TextField("不限", text: $budgetWeeklyText)
+                  .textFieldStyle(.roundedBorder)
+                  .frame(width: 62)
+                  .font(.system(size: 11.5))
+                  .onSubmit { saveBudgets() }
+                Button("保存") { saveBudgets() }
+                  .buttonStyle(.bordered)
+                  .controlSize(.mini)
+                  .disabled(vm.busy)
+              }
+            }
+            if let budgets = vm.usageData?.costBudgets {
+              HStack(spacing: 12) {
+                if let d = budgets.daily {
+                  Text(String(format: "今日 $%.2f / $%.2f (%.0f%%)", d.usedUsd, d.limitUsd, d.pct))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(d.exceeded ? .red : .secondary)
+                }
+                if let w = budgets.weekly {
+                  Text(String(format: "本周 $%.2f / $%.2f (%.0f%%)", w.usedUsd, w.limitUsd, w.pct))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(w.exceeded ? .red : .secondary)
+                }
+                Spacer()
+              }
+            } else {
+              Text("超出预算时发送通知（留空为不限制）")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+            }
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 8)
+          .onAppear { syncBudgetFields(vm: vm) }
         }
 
         SettingsGroupCard {

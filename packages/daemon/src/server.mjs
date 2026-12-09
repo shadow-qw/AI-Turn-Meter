@@ -122,6 +122,18 @@ function loadMeterConfig(configPath) {
       claudeCookie,
       claudeProxyUrl,
       claudeQuotaEnabled: typeof raw?.claudeQuotaEnabled === 'boolean' ? raw.claudeQuotaEnabled : false,
+      quotaRefreshSecs:
+        Number.isFinite(Number(raw?.quotaRefreshSecs)) && Number(raw.quotaRefreshSecs) >= 5
+          ? Math.min(3600, Math.round(Number(raw.quotaRefreshSecs)))
+          : null,
+      costBudgetDailyUsd:
+        Number.isFinite(Number(raw?.costBudgetDailyUsd)) && Number(raw.costBudgetDailyUsd) > 0
+          ? Number(raw.costBudgetDailyUsd)
+          : null,
+      costBudgetWeeklyUsd:
+        Number.isFinite(Number(raw?.costBudgetWeeklyUsd)) && Number(raw.costBudgetWeeklyUsd) > 0
+          ? Number(raw.costBudgetWeeklyUsd)
+          : null,
       fingerprintEndpoints,
     };
   } catch {
@@ -142,6 +154,9 @@ function publicConfig(cfg) {
     effectiveClaudeProxyUrl: claudeProxy.proxyUrl || null,
     claudeProxySource: claudeProxy.source,
     claudeQuotaEnabled: cfg.claudeQuotaEnabled === true,
+    quotaRefreshSecs: Number.isFinite(cfg.quotaRefreshSecs) ? cfg.quotaRefreshSecs : null,
+    costBudgetDailyUsd: Number.isFinite(cfg.costBudgetDailyUsd) ? cfg.costBudgetDailyUsd : null,
+    costBudgetWeeklyUsd: Number.isFinite(cfg.costBudgetWeeklyUsd) ? cfg.costBudgetWeeklyUsd : null,
   };
 }
 
@@ -211,6 +226,10 @@ export function createMeterServer({
       claudeSafeStoragePasswords: claudeLocalCreds.passwords,
       claudeCliCredentials: claudeLocalCreds.cliCredentials,
       enabledTools: config.tools,
+      ttlMs:
+        Number.isFinite(config.quotaRefreshSecs) && config.quotaRefreshSecs >= 5
+          ? Math.round(config.quotaRefreshSecs * 1000)
+          : null,
       ...extra,
     };
   }
@@ -832,11 +851,32 @@ export function createMeterServer({
           externalData: externalData?.value ?? externalData,
           sessionTitles,
         });
+        let costBudgets = null;
+        if ((Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
+            (Number.isFinite(config.costBudgetWeeklyUsd) && config.costBudgetWeeklyUsd > 0)) {
+          try {
+            const usage = store.getCostBudgetUsage({ nowMs });
+            const mk = (limit, used) =>
+              Number.isFinite(limit) && limit > 0
+                ? {
+                    limitUsd: limit,
+                    usedUsd: Number((used || 0).toFixed(4)),
+                    pct: Number(Math.min(999, ((used || 0) / limit) * 100).toFixed(1)),
+                    exceeded: (used || 0) >= limit,
+                  }
+                : null;
+            costBudgets = {
+              daily: mk(config.costBudgetDailyUsd, usage.todayCostUsd),
+              weekly: mk(config.costBudgetWeeklyUsd, usage.trailing7dCostUsd),
+            };
+          } catch {}
+        }
         const usageBody = JSON.stringify({
           ...usageSummary,
           pricing: pricingMeta,
           quotaPartial: Boolean(quotasByTool?.timedOut) || Boolean(externalData?.timedOut),
           quotaFetchedAtMs: nowMs,
+          ...(costBudgets ? { costBudgets } : {}),
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(usageBody);
@@ -1545,6 +1585,24 @@ export function createMeterServer({
                   claudeLocalCreds = { passwords: [], cliCredentials: [] };
                 }
                 refreshQuota = true;
+              }
+            }
+            if (payload?.quotaRefreshSecs !== undefined) {
+              if (payload.quotaRefreshSecs === null) {
+                config.quotaRefreshSecs = null;
+                refreshQuota = true;
+              } else if (Number.isFinite(Number(payload.quotaRefreshSecs)) && Number(payload.quotaRefreshSecs) >= 5) {
+                config.quotaRefreshSecs = Math.min(3600, Math.round(Number(payload.quotaRefreshSecs)));
+                refreshQuota = true;
+              }
+            }
+            for (const key of ['costBudgetDailyUsd', 'costBudgetWeeklyUsd']) {
+              if (payload?.[key] !== undefined) {
+                if (payload[key] === null) {
+                  config[key] = null;
+                } else if (Number.isFinite(Number(payload[key])) && Number(payload[key]) > 0) {
+                  config[key] = Number(payload[key]);
+                }
               }
             }
             persistConfig();

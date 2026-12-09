@@ -7,22 +7,26 @@ struct RecentTurnsTabView: View {
   @State private var hoveredTurnChip: String? = nil
   @State private var hideCursorCloud: Bool = false
 
+  private var isSearching: Bool {
+    !vm.recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   private var filteredTurns: [TurnSummary] {
+    if isSearching {
+      let base = vm.searchResults
+      return hideCursorCloud ? base.filter { $0.host != "cursor-cloud" } : base
+    }
     let base = hideCursorCloud
       ? vm.recentTurns.filter { $0.host != "cursor-cloud" }
       : vm.recentTurns
-    let q = vm.recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !q.isEmpty else { return base }
-    return base.filter { t in
-      (t.model?.lowercased().contains(q) ?? false) ||
-      (t.workspacePath?.lowercased().contains(q) ?? false) ||
-      (t.replyPreview?.lowercased().contains(q) ?? false) ||
-      (t.toolLabel?.lowercased().contains(q) ?? false)
-    }
+    return base
   }
 
   var body: some View {
     VStack(spacing: 10) {
+      Color.clear.frame(width: 0, height: 0)
+        .onChange(of: vm.recentTurnsSearch) { _ in vm.scheduleServerSearch() }
+        .onChange(of: vm.recentTurnsFilterTool) { _ in vm.scheduleServerSearch() }
       HStack(spacing: 8) {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 4) {
@@ -56,6 +60,7 @@ struct RecentTurnsTabView: View {
           TextField("搜索模型 / 目录 / 回复摘要…", text: $vm.recentTurnsSearch)
             .textFieldStyle(.plain)
             .font(.system(size: 11.5))
+            .accessibilityLabel("搜索历史轮次")
           if !vm.recentTurnsSearch.isEmpty {
             Button {
               vm.recentTurnsSearch = ""
@@ -65,6 +70,7 @@ struct RecentTurnsTabView: View {
                 .foregroundColor(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("清除搜索")
           }
         }
         .padding(.horizontal, 9)
@@ -86,14 +92,18 @@ struct RecentTurnsTabView: View {
           }
           .buttonStyle(.borderless)
           .help("刷新最近轮次")
+          .accessibilityLabel("刷新最近轮次")
         }
       }
 
-      if !vm.recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && vm.recentTurns.count >= 80 {
-        HStack {
-          Text("当前在最近 80 条记录内搜索")
-            .font(.system(size: 10.5))
+      if isSearching {
+        HStack(spacing: 5) {
+          Text("全历史搜索")
+            .font(.system(size: 10.5, weight: .medium))
             .foregroundColor(.secondary)
+          if vm.searchLoading {
+            ProgressView().controlSize(.mini)
+          }
           Spacer()
         }
       }
@@ -114,6 +124,25 @@ struct RecentTurnsTabView: View {
           LazyVStack(spacing: 8) {
             ForEach(filteredTurns) { t in
               turnCard(t)
+            }
+            if isSearching, vm.searchNextCursor != nil {
+              Button {
+                vm.performServerSearch(cursor: vm.searchNextCursor)
+              } label: {
+                HStack(spacing: 5) {
+                  if vm.searchLoading {
+                    ProgressView().controlSize(.mini)
+                  }
+                  Text("加载更多历史结果")
+                    .font(.system(size: 11.5, weight: .medium))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+              }
+              .buttonStyle(.plain)
+              .foregroundColor(.accentColor)
+              .background(Color.accentColor.opacity(0.08))
+              .clipShape(RoundedRectangle(cornerRadius: 8))
             }
           }
           .padding(.bottom, 4)
@@ -162,6 +191,19 @@ struct RecentTurnsTabView: View {
       vm.bannerIsError = true
       vm.statusBanner = "目录不存在或已被移动：\(path)"
     }
+  }
+
+  private func costBreakdownText(_ t: TurnSummary) -> String? {
+    guard let b = t.costBreakdown else { return nil }
+    var parts: [String] = []
+    if let v = b.uncachedInputUsd, v > 0 { parts.append("输入 \(MeterFormat.usd(v))") }
+    if let v = b.cacheReadUsd, v > 0 { parts.append("缓存读 \(MeterFormat.usd(v))") }
+    if let v = b.cacheWriteUsd, v > 0 { parts.append("缓存写 \(MeterFormat.usd(v))") }
+    if let v = b.outputUsd, v > 0 { parts.append("输出 \(MeterFormat.usd(v))") }
+    guard !parts.isEmpty else { return nil }
+    var text = "成本拆解: " + parts.joined(separator: " · ")
+    if b.partial == true { text += "（部分模型未定价）" }
+    return text
   }
 
   private func turnCard(_ t: TurnSummary) -> some View {
@@ -217,6 +259,7 @@ struct RecentTurnsTabView: View {
               .padding(.vertical, 1.5)
               .background(CodexBarPalette.accentBlue.opacity(0.10))
               .clipShape(Capsule())
+              .help(costBreakdownText(t) ?? "估算成本")
           }
 
           Text(MeterFormat.timeText(t.completedAtMs))

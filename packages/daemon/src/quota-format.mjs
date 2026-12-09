@@ -46,6 +46,7 @@ export function computeQuotaWindow({
 
   let pacePct = null;
   let subtitle = null;
+  let runoutSec = null;
 
   if (
     typeof windowSeconds === 'number' &&
@@ -71,6 +72,7 @@ export function computeQuotaWindow({
       } else {
         const ratePerSec = actualUsed / elapsedSec;
         const timeToEmptySec = rem / ratePerSec;
+        runoutSec = Number.isFinite(timeToEmptySec) ? Math.round(timeToEmptySec) : null;
         const projectedRemainingUsage = actualUsed * (timeLeftSec / elapsedSec);
         const rawMult = projectedRemainingUsage > 0 ? rem / projectedRemainingUsage : 9.9;
         const clampedMult = Math.min(9.9, Math.max(0.1, rawMult));
@@ -108,6 +110,10 @@ export function computeQuotaWindow({
     resetText,
     pacePct,
     subtitle,
+    ...(typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) ? { resetAtMs } : {}),
+    ...(typeof windowSeconds === 'number' && windowSeconds > 0 ? { windowSeconds } : {}),
+    ...(runoutSec !== null ? { runoutSec } : {}),
+    fetchedAtMs: nowMs,
     ...(resolvedGroup ? { group: resolvedGroup } : {}),
     ...(resolvedWindowKind ? { windowKind: resolvedWindowKind } : {}),
   };

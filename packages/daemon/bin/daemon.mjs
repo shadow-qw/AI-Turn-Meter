@@ -53,6 +53,33 @@ if (
   const jsonMode = args.has('--once') && args.has('--json');
   const logLine = jsonMode ? console.error : console.log;
 
+  // Cap launchd-managed stdout/stderr logs: they are opened in append mode, so
+  // in-place truncation keeps writing correctly while bounding disk growth.
+  try {
+    const { statSync, openSync, ftruncateSync, closeSync, readFileSync, writeFileSync } = await import('node:fs');
+    const { homedir } = await import('node:os');
+    const { join } = await import('node:path');
+    const logDir = join(homedir(), '.local', 'share', 'ai-turn-meter', 'logs');
+    for (const name of ['daemon.out.log', 'daemon.err.log']) {
+      try {
+        const fp = join(logDir, name);
+        const st = statSync(fp);
+        if (st.size > 8 * 1024 * 1024) {
+          const tail = readFileSync(fp).subarray(-1024 * 1024);
+          writeFileSync(fp, tail);
+          const fd = openSync(fp, 'r+');
+          try { ftruncateSync(fd, tail.length); } finally { closeSync(fd); }
+        }
+      } catch {}
+    }
+  } catch {}
+
+  // Periodic RSS/heap trend line so memory regressions are visible in daemon.out.log.
+  setInterval(() => {
+    const mem = process.memoryUsage();
+    logLine(`[ai-turn-meter] mem rss=${Math.round(mem.rss / 1048576)}MB heap=${Math.round(mem.heapUsed / 1048576)}MB ext=${Math.round(mem.external / 1048576)}MB`);
+  }, 15 * 60 * 1000).unref();
+
   const meter = createMeterServer({ port });
 
   let fatalHandled = false;

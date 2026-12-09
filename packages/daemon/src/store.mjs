@@ -1585,6 +1585,16 @@ export class TurnStore {
       inlineText: formatInlineSummary(t),
       estimatedCostUsd: cost.costUsd,
       cacheSavingsUsd: cost.savingsUsd,
+      costBreakdown:
+        cost.priced && cost.costUsd !== null
+          ? {
+              uncachedInputUsd: cost.uncachedCostUsd,
+              cacheReadUsd: cost.cacheReadCostUsd,
+              cacheWriteUsd: cost.cacheWriteCostUsd,
+              outputUsd: cost.outputCostUsd,
+              partial: cost.partial === true,
+            }
+          : null,
       ...(modelBreakdown ? { modelBreakdown } : {}),
       sessionTotal,
     };
@@ -1592,7 +1602,7 @@ export class TurnStore {
 
   rowToNormalizedTurn(row) {
     if (!row) return null;
-    return normalizeTurn({
+    const normalized = normalizeTurn({
       turnUid: row.turn_uid,
       tool: row.tool,
       host: row.host,
@@ -1620,6 +1630,10 @@ export class TurnStore {
       usageBuckets: sanitizeUsageBuckets(row.usage_buckets_json),
       serviceTier: row.service_tier ?? null,
     });
+    if (normalized && typeof row.cached_pricing_sig === 'string' && row.cached_pricing_sig) {
+      normalized.pricingSig = row.cached_pricing_sig;
+    }
+    return normalized;
   }
 
   batchEnrichRows(rows) {
@@ -1966,6 +1980,29 @@ export class TurnStore {
       result[tool] = row ? byUid.get(row.turn_uid) || null : null;
     }
     return result;
+  }
+
+  /** Cheap budget usage from the trigger-maintained daily_rollup (no full usage scan). */
+  getCostBudgetUsage({ nowMs = Date.now() } = {}) {
+    const todayKey = toLocalDateKey(nowMs);
+    const weekStartKey = toLocalDateKey(startOfLocalDayMs(nowMs) - 6 * 86_400_000);
+    const rows = this.db
+      .prepare(
+        `SELECT local_day, COALESCE(SUM(cost_usd_sum), 0) AS cost
+         FROM daily_rollup WHERE local_day >= ? GROUP BY local_day`
+      )
+      .all(weekStartKey);
+    let todayCostUsd = 0;
+    let trailing7dCostUsd = 0;
+    for (const r of rows) {
+      const c = Number(r.cost) || 0;
+      trailing7dCostUsd += c;
+      if (r.local_day === todayKey) todayCostUsd += c;
+    }
+    return {
+      todayCostUsd: Number(todayCostUsd.toFixed(6)),
+      trailing7dCostUsd: Number(trailing7dCostUsd.toFixed(6)),
+    };
   }
 
   getRecentTurns(...args) {

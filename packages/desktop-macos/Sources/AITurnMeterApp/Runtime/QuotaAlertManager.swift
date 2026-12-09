@@ -166,6 +166,22 @@ final class QuotaAlertManager {
     }
   }
 
+  /// Deliver a one-off notification (e.g. cost budget exceeded), deduplicated by key.
+  func postAdHoc(title: String, body: String, dedupeKey: String) {
+    guard enabled, supportsUserNotifications else { return }
+    requestPermissionIfNeeded()
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    content.sound = .default
+    let request = UNNotificationRequest(identifier: Self.notificationIdentifier(for: dedupeKey), content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(request) { [weak self] error in
+      Task { @MainActor [weak self] in
+        if let error { self?.lastDeliveryError = error.localizedDescription }
+      }
+    }
+  }
+
   func resetState() {
     evaluator.reset()
     lastDeliveryError = nil

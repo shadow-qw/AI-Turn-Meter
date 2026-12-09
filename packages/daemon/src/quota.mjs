@@ -2915,6 +2915,7 @@ export async function getAllQuotas(
   {
     forceRefresh = false,
     allowNetwork = true,
+    ttlMs = null,
     cursorCookie = null,
     claudeCookie = null,
     claudeProxyUrl = null,
@@ -2945,7 +2946,14 @@ export async function getAllQuotas(
       : '';
   const cacheKey = `${allowNetwork ? '1' : '0'}|${cookieKey}|${claudeCookieKey}|${claudeProxyKey}|${claudeQuotaKey}|${claudeCredsKey}|${enabledKey}`;
 
-  if (!forceRefresh && cachedResult && cachedCacheKey === cacheKey && nowMs - cachedAtMs < cachedTtlMs) {
+  const customTtl = Number.isFinite(ttlMs) && ttlMs >= 5000 ? ttlMs : null;
+  const effectiveTtlMs =
+    customTtl !== null
+      ? cachedTtlMs < CACHE_TTL_MS
+        ? Math.min(cachedTtlMs, customTtl)
+        : customTtl
+      : cachedTtlMs;
+  if (!forceRefresh && cachedResult && cachedCacheKey === cacheKey && nowMs - cachedAtMs < effectiveTtlMs) {
     return assembleAllQuotas(cachedResult, enabledTools);
   }
   if (!forceRefresh && inflightPromise && inflightCacheKey === cacheKey) {

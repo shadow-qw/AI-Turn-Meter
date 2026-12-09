@@ -843,6 +843,10 @@ private struct CodexBarStyleCardView: View {
     let fillColor = quotaFillColor(for: health)
     let tickColor = isCardHovered ? Color.white.opacity(0.26) : Color.primary.opacity(0.14)
 
+    let earlyReset = win.resetText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let earlySub = win.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let earlyCaption = !earlyReset.isEmpty ? earlyReset : earlySub
+
     return VStack(alignment: .leading, spacing: 2.5) {
       Button(action: toggleQuotaDisplayMode) {
         HStack(spacing: 3) {
@@ -913,6 +917,9 @@ private struct CodexBarStyleCardView: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(win.title.isEmpty ? kindLabel : win.title)配额")
+    .accessibilityValue("\(vm.quotaDisplayMode.verbLabel) \(pctRounded)%\(earlyCaption.isEmpty ? "" : "，\(earlyCaption)")")
   }
 
   private func quotaBlock(win: CardQuotaWindow, isPrimaryBillingWindow: Bool) -> some View {

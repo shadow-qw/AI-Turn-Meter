@@ -1,5 +1,13 @@
 import Foundation
 
+public struct TurnCostBreakdown: Decodable {
+  public let uncachedInputUsd: Double?
+  public let cacheReadUsd: Double?
+  public let cacheWriteUsd: Double?
+  public let outputUsd: Double?
+  public let partial: Bool?
+}
+
 public struct TurnSummary: Decodable, Identifiable {
   public var id: String { turnUid ?? "\(tool ?? "turn")-\(completedAtMs ?? 0)-\(inlineText ?? "")" }
   public let turnUid: String?
@@ -20,6 +28,7 @@ public struct TurnSummary: Decodable, Identifiable {
   public let estimatedCostUsd: Double?
   public let cacheSavingsUsd: Double?
   public let replyPreview: String?
+  public let costBreakdown: TurnCostBreakdown?
 
   public init(
     turnUid: String? = nil,
@@ -39,7 +48,8 @@ public struct TurnSummary: Decodable, Identifiable {
     completedAtMs: Double? = nil,
     estimatedCostUsd: Double? = nil,
     cacheSavingsUsd: Double? = nil,
-    replyPreview: String? = nil
+    replyPreview: String? = nil,
+    costBreakdown: TurnCostBreakdown? = nil
   ) {
     self.turnUid = turnUid
     self.tool = tool
@@ -59,11 +69,17 @@ public struct TurnSummary: Decodable, Identifiable {
     self.estimatedCostUsd = estimatedCostUsd
     self.cacheSavingsUsd = cacheSavingsUsd
     self.replyPreview = replyPreview
+    self.costBreakdown = costBreakdown
   }
 }
 
 public struct TurnsListResponse: Decodable {
   public let turns: [TurnSummary]
+}
+
+public struct TurnsSearchResponse: Decodable {
+  public let turns: [TurnSummary]
+  public let nextCursor: String?
 }
 
 public struct UsageTotals: Decodable {
@@ -287,6 +303,7 @@ public struct ExternalProviderMeta: Decodable, Identifiable, Equatable, Sendable
   public let enabled: Bool?
   public let ok: Bool?
   public let error: String?
+  public let capabilities: [String]?
 }
 
 public struct CardBillingSummary: Decodable {
@@ -631,6 +648,18 @@ public struct UsageProjectRow: Decodable, Identifiable {
   public let cacheSavingsUsd: Double?
 }
 
+public struct CostBudgetStatus: Decodable {
+  public let limitUsd: Double
+  public let usedUsd: Double
+  public let pct: Double
+  public let exceeded: Bool
+}
+
+public struct CostBudgetsSnapshot: Decodable {
+  public let daily: CostBudgetStatus?
+  public let weekly: CostBudgetStatus?
+}
+
 public struct UsageSummaryResponse: Decodable {
   public let days: Int
   public let tool: String?
@@ -644,6 +673,7 @@ public struct UsageSummaryResponse: Decodable {
   public let cards: [String: CodexBarCardSnapshot]?
   public let externalProviders: [ExternalProviderMeta]?
   public let providersDir: String?
+  public let costBudgets: CostBudgetsSnapshot?
 
   public init(
     days: Int = 7,
@@ -657,7 +687,8 @@ public struct UsageSummaryResponse: Decodable {
     daily: [UsageDailyPoint] = [],
     cards: [String: CodexBarCardSnapshot]? = nil,
     externalProviders: [ExternalProviderMeta]? = nil,
-    providersDir: String? = nil
+    providersDir: String? = nil,
+    costBudgets: CostBudgetsSnapshot? = nil
   ) {
     self.days = days
     self.tool = tool
@@ -671,6 +702,7 @@ public struct UsageSummaryResponse: Decodable {
     self.cards = cards
     self.externalProviders = externalProviders
     self.providersDir = providersDir
+    self.costBudgets = costBudgets
   }
 }
 
@@ -756,6 +788,9 @@ public struct MeterConfigPayload: Decodable {
   public let effectiveClaudeProxyUrl: String?
   public let claudeProxySource: String?
   public let claudeQuotaEnabled: Bool?
+  public let quotaRefreshSecs: Double?
+  public let costBudgetDailyUsd: Double?
+  public let costBudgetWeeklyUsd: Double?
 }
 
 public struct InlinePageReport: Decodable {
