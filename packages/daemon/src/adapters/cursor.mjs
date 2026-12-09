@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cursorApiJson, resolveCursorCookieCandidates, resolveCursorCookieHeader } from '../quota.mjs';
+import { cursorApiFetch, resolveCursorCookieCandidates, resolveCursorCookieHeader } from '../quota.mjs';
 import { defaultStateDir, processCursorHookPayload } from './cursor-hook-state.mjs';
 
 export { defaultStateDir, processCursorHookPayload };
@@ -218,7 +218,12 @@ export async function syncCursorHistoryEvents(
   const candidates = fetchPageFn
     ? [{ cookieHeader: cursorCookie }]
     : (await resolveCursorCookieCandidates({ cursorCookie, allowSilentKeychain: true })).candidates;
-  if (candidates.length === 0 && !fetchPageFn) return { synced: 0, completed: false };
+  if (candidates.length === 0 && !fetchPageFn) {
+    store.setMeta?.('cursor_history_sync_status', 'error');
+    store.setMeta?.('cursor_history_sync_error_kind', 'no_credentials');
+    store.setMeta?.('cursor_history_sync_attempt_at_ms', String(Math.round(nowMs)));
+    return { synced: 0, completed: false, errorKind: 'no_credentials' };
+  }
 
   let activeCookie = candidates[0]?.cookieHeader || cursorCookie;
 
@@ -231,19 +236,24 @@ export async function syncCursorHistoryEvents(
   let totalChanged = 0;
   let completed = false;
 
-  const doFetchPageWithCookie = (page, hdr) =>
-    fetchPageFn
-      ? fetchPageFn(page)
-      : cursorApiJson('https://cursor.com/api/dashboard/get-filtered-usage-events', hdr, {
-          method: 'POST',
-          timeoutMs: 20_000,
-          body: {
-            page,
-            pageSize,
-            startDate: String(startDateMs),
-            endDate: String(nowMs + 60_000),
-          },
-        });
+  let syncErrorKind = null;
+  const doFetchPageWithCookie = async (page, hdr) => {
+    if (fetchPageFn) {
+      const data = await fetchPageFn(page);
+      return { ok: Boolean(data && Array.isArray(data.usageEventsDisplay)), data, errorKind: null, status: null };
+    }
+    return cursorApiFetch('https://cursor.com/api/dashboard/get-filtered-usage-events', hdr, {
+      method: 'POST',
+      timeoutMs: 20_000,
+      body: {
+        page,
+        pageSize,
+        startDate: String(startDateMs),
+        endDate: String(nowMs + 60_000),
+      },
+    });
+  };
+  const responseData = (r) => (r?.ok ? r.data : null);
 
   let page1Res = null;
   if (fetchPageFn) {
@@ -251,17 +261,23 @@ export async function syncCursorHistoryEvents(
   } else {
     for (const c of candidates) {
       const r = await doFetchPageWithCookie(1, c.cookieHeader);
-      if (r && Array.isArray(r.usageEventsDisplay)) {
+      if (r?.ok && Array.isArray(r.data?.usageEventsDisplay)) {
         activeCookie = c.cookieHeader;
         page1Res = r;
         break;
       }
+      syncErrorKind = r?.errorKind || 'http';
+      if (r?.errorKind === 'network' || r?.errorKind === 'rate_limit' || Number(r?.status) >= 500) break;
     }
   }
 
   for (let page = 1; page <= maxPages; page += 1) {
-    const res = page === 1 ? page1Res : await doFetchPageWithCookie(page, activeCookie);
-    if (!res || !Array.isArray(res.usageEventsDisplay)) break;
+    const resObj = page === 1 ? page1Res : await doFetchPageWithCookie(page, activeCookie);
+    const res = responseData(resObj);
+    if (!res || !Array.isArray(res.usageEventsDisplay)) {
+      if (page > 1 || !page1Res) syncErrorKind ||= resObj?.errorKind || 'http';
+      break;
+    }
     const events = res.usageEventsDisplay;
     if (events.length === 0) {
       completed = true;
@@ -314,5 +330,9 @@ export async function syncCursorHistoryEvents(
     store.setMeta?.('cursor_history_backfilled_v1', '1');
   }
 
-  return { synced: totalChanged, completed };
+  store.setMeta?.('cursor_history_sync_status', syncErrorKind ? 'error' : 'ok');
+  store.setMeta?.('cursor_history_sync_error_kind', syncErrorKind || '');
+  store.setMeta?.('cursor_history_sync_attempt_at_ms', String(Math.round(nowMs)));
+
+  return { synced: totalChanged, completed, errorKind: syncErrorKind };
 }

@@ -74,6 +74,7 @@ export function classifyContextBand(callInputTokens) {
 export function normalizeServiceTier(raw) {
   if (typeof raw !== 'string') return null;
   const norm = raw.trim().toLowerCase().replace(/^ultra_fast$/, 'ultrafast');
+  if (norm === 'lightning') return 'ultrafast';
   if (norm === 'priority' || norm === 'fast' || norm === 'ultrafast' || norm === 'flex' || norm === 'batch') {
     return norm;
   }
@@ -309,10 +310,10 @@ function normalizeModelCandidateEntries(rawModel) {
 
     // Strip context / reasoning-effort / speed suffixes (e.g. -1m, -thinking-high, -xhigh-fast, -tiered-high, -max)
     const noContext = noDate.replace(/-(?:1m|200k)$/, '');
-    const effortRe = /(?:-(?:tiered|thinking|xhigh|high|medium|low|ultrafast|fast|max))+$/;
+    const effortRe = /(?:-(?:tiered|thinking|xhigh|high|medium|low|ultrafast|lightning|fast|max))+$/;
     const strippedMatch = noContext.match(effortRe);
     const strippedSuffix = strippedMatch ? strippedMatch[0] : '';
-    const inferredTier = /(?:^|-)ultrafast(?:-|$)/.test(strippedSuffix)
+    const inferredTier = /(?:^|-)(?:ultrafast|lightning)(?:-|$)/.test(strippedSuffix)
       ? 'ultrafast'
       : /(?:^|-)fast(?:-|$)/.test(strippedSuffix)
         ? 'fast'

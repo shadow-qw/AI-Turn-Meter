@@ -1199,7 +1199,7 @@ function readCursorAgentCookie(homeDir = homedir()) {
   return null;
 }
 
-async function cursorApiFetch(
+export async function cursorApiFetch(
   url,
   cookieHeader,
   { method = 'GET', body = null, timeoutMs = 8000 } = {}

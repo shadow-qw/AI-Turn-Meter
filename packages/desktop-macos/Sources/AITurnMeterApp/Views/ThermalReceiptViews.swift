@@ -139,6 +139,7 @@ private struct ThermalReceiptCardView: View {
   let currencyMode: String
   let usdToCny: Double
   let hideProjects: Bool
+  let metricMode: String
 
   private var isDark: Bool { theme == "dark" }
   private var paperColor: Color {
@@ -180,11 +181,21 @@ private struct ThermalReceiptCardView: View {
     return "\(sign)\(prefix)\(fmtNumber(targetVal, digits: digits))"
   }
 
+  private var usesTokenMetric: Bool { metricMode == "tokens" }
+
+  private func fmtLineMetric(costUsd: Double?, totalTokens: Int, priced: Bool) -> String {
+    if usesTokenMetric { return MeterFormat.tokens(totalTokens) }
+    return priced ? fmtSingleMoney(costUsd) : "未定价"
+  }
+
   private var heroPrimaryMoney: String {
-    fmtSingleMoney(receipt.totals.estimatedCostUsd)
+    usesTokenMetric ? MeterFormat.tokens(receipt.totals.totalTokens) : fmtSingleMoney(receipt.totals.estimatedCostUsd)
   }
 
   private var heroSecondaryCny: String? {
+    if usesTokenMetric {
+      return "输入 \(MeterFormat.tokens(receipt.totals.totalInputTokens)) · 输出 \(MeterFormat.tokens(receipt.totals.outputTokens))"
+    }
     guard currencyMode == "both", let usd = receipt.totals.estimatedCostUsd, usd.isFinite else { return nil }
     let rate = usdToCny > 0 ? usdToCny : 7.0
     let cny = usd * rate
@@ -264,7 +275,7 @@ private struct ThermalReceiptCardView: View {
 
       // Section 2: Hero API Total Cost
       VStack(spacing: 5) {
-        Text("API 总费用")
+        Text(usesTokenMetric ? "TOKEN 总量" : "API 总费用")
           .font(.system(size: 11))
           .foregroundColor(mutedColor)
         Text(heroPrimaryMoney)
@@ -279,7 +290,7 @@ private struct ThermalReceiptCardView: View {
             .font(.system(size: 11, design: .monospaced))
             .foregroundColor(mutedColor)
         }
-        Text("按 API 价格折算 · 非发票")
+        Text(usesTokenMetric ? "按本地采集统计 · 非 API 计费" : "按 API 价格折算 · 非发票")
           .font(.system(size: 10))
           .foregroundColor(subtleColor)
           .padding(.top, 1)
@@ -304,7 +315,7 @@ private struct ThermalReceiptCardView: View {
         HStack {
           Text(receipt.groupBy == "project" ? "项目" : "AGENT / 模型")
           Spacer()
-          Text("费用")
+          Text(usesTokenMetric ? "TOKEN" : "费用")
         }
         .font(.system(size: 10.5))
         .foregroundColor(subtleColor)
@@ -322,7 +333,7 @@ private struct ThermalReceiptCardView: View {
                     .foregroundColor(inkColor)
                     .lineLimit(1)
                   Spacer(minLength: 6)
-                  Text(ag.priced ? fmtSingleMoney(ag.estimatedCostUsd) : "未定价")
+                  Text(fmtLineMetric(costUsd: ag.estimatedCostUsd, totalTokens: ag.totalTokens, priced: ag.priced))
                     .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                     .foregroundColor(inkColor)
                     .monospacedDigit()
@@ -340,7 +351,7 @@ private struct ThermalReceiptCardView: View {
                       .lineLimit(1)
                       .truncationMode(.middle)
                     Spacer(minLength: 6)
-                    Text(m.priced ? fmtSingleMoney(m.estimatedCostUsd) : "未定价")
+                    Text(fmtLineMetric(costUsd: m.estimatedCostUsd, totalTokens: m.totalTokens, priced: m.priced))
                       .font(.system(size: 11, design: .monospaced))
                       .foregroundColor(inkColor.opacity(0.88))
                       .monospacedDigit()
@@ -369,7 +380,7 @@ private struct ThermalReceiptCardView: View {
                   .lineLimit(1)
                   .truncationMode(.middle)
                 Spacer(minLength: 6)
-                Text(item.priced ? fmtSingleMoney(item.estimatedCostUsd) : "未定价")
+                Text(fmtLineMetric(costUsd: item.estimatedCostUsd, totalTokens: item.totalTokens, priced: item.priced))
                   .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                   .foregroundColor(inkColor)
                   .monospacedDigit()
@@ -391,7 +402,7 @@ private struct ThermalReceiptCardView: View {
           "缓存命中率",
           receipt.totals.cacheRatePct.map { "\(Int($0.rounded()))%" } ?? "--"
         )
-        if let saved = receipt.totals.cacheSavingsUsd, saved > 0 {
+        if !usesTokenMetric, let saved = receipt.totals.cacheSavingsUsd, saved > 0 {
           kvRow("缓存节省", fmtSingleMoney(saved))
         }
         if receipt.totals.unpricedTurnCount > 0 {
@@ -448,7 +459,8 @@ struct DailyReceiptSectionView: View {
       theme: vm.receiptTheme,
       currencyMode: vm.receiptCurrencyMode,
       usdToCny: vm.receiptUsdToCny,
-      hideProjects: vm.receiptHideProjects
+      hideProjects: vm.receiptHideProjects,
+      metricMode: vm.receiptMetricMode
     )
     .padding(.horizontal, 52)
     .padding(.vertical, 42)
@@ -581,22 +593,36 @@ struct DailyReceiptSectionView: View {
         .frame(width: 148)
       }
 
-      // Compact Controls Row 2: Currency + FX Rate + Theme + Privacy
+      // Compact Controls Row 2: Metric + Currency + FX Rate + Theme + Privacy
       HStack(spacing: 10) {
         Picker("", selection: Binding(
-          get: { vm.receiptCurrencyMode },
-          set: { vm.setReceiptCurrencyMode($0) }
+          get: { vm.receiptMetricMode },
+          set: { vm.setReceiptMetricMode($0) }
         )) {
-          Text("USD+¥").tag("both")
-          Text("USD").tag("usd")
-          Text("CNY ¥").tag("cny")
+          Text("费用").tag("cost")
+          Text("Token").tag("tokens")
         }
         .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(.mini)
-        .frame(width: 162)
+        .frame(width: 112)
 
-        if vm.receiptCurrencyMode != "usd" {
+        if vm.receiptMetricMode == "cost" {
+          Picker("", selection: Binding(
+            get: { vm.receiptCurrencyMode },
+            set: { vm.setReceiptCurrencyMode($0) }
+          )) {
+            Text("USD+¥").tag("both")
+            Text("USD").tag("usd")
+            Text("CNY ¥").tag("cny")
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+          .controlSize(.mini)
+          .frame(width: 162)
+        }
+
+        if vm.receiptMetricMode == "cost" && vm.receiptCurrencyMode != "usd" {
           HStack(spacing: 4) {
             Text("1:$ = ¥")
               .font(.system(size: 10.5))
@@ -679,7 +705,8 @@ struct DailyReceiptSectionView: View {
             theme: vm.receiptTheme,
             currencyMode: vm.receiptCurrencyMode,
             usdToCny: vm.receiptUsdToCny,
-            hideProjects: vm.receiptHideProjects
+            hideProjects: vm.receiptHideProjects,
+            metricMode: vm.receiptMetricMode
           )
           .padding(.horizontal, 28)
           .padding(.vertical, 26)

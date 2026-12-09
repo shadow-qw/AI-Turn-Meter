@@ -547,7 +547,7 @@ test('HTTP GET /v1/sessions and GET /v1/usage hydrate Antigravity titles and enf
     );`,
   ]);
 
-  const srv = createMeterServer({
+  const srv = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath,
     stateDir: tmpRoot,

@@ -10,8 +10,10 @@ import { DevinAdapter, loadDevinSessionTitles } from './adapters/devin.mjs';
 import { CodeBuddyAdapter } from './adapters/codebuddy.mjs';
 import { drainCursorSpool, processCursorHookPayload, syncCursorHistoryEvents } from './adapters/cursor.mjs';
 import { inspectAppsStatusAsync } from './apps.mjs';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import {
   loadOrCreateDaemonToken,
+  loadOrCreateIngestToken,
   validateLocalRequest,
   verifyDaemonToken,
 } from './auth.mjs';
@@ -175,6 +177,9 @@ export function createMeterServer({
   const hookStateDir =
     stateDir || (effectiveDbPath && effectiveDbPath !== ':memory:' ? dirname(effectiveDbPath) : undefined);
   const effectiveToken = authToken || loadOrCreateDaemonToken(hookStateDir);
+  const effectiveIngestToken = loadOrCreateIngestToken(hookStateDir);
+  const eldMonitor = monitorEventLoopDelay({ resolution: 50 });
+  eldMonitor.enable();
   const configPath = hookStateDir ? join(hookStateDir, 'config.json') : null;
   const resolvedProvidersDir = providersDir || defaultExternalProvidersDir(hookStateDir);
   const externalProviders = new ExternalProviderRegistry({ providersDir: resolvedProvidersDir });
@@ -513,8 +518,13 @@ export function createMeterServer({
       return;
     }
     try {
-    if (requireAuthToken && PROTECTED_ROUTES.has(`${req.method} ${url.pathname}`)) {
-      if (!verifyDaemonToken(req, effectiveToken)) {
+    const isOpenHealthRoute = req.method === 'GET' && url.pathname === '/health';
+    const isCursorHookIngest = req.method === 'POST' && url.pathname === '/v1/ingest/cursor-hook';
+    if (requireAuthToken && !isOpenHealthRoute) {
+      const authed =
+        verifyDaemonToken(req, effectiveToken) ||
+        (isCursorHookIngest && verifyDaemonToken(req, effectiveIngestToken));
+      if (!authed) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
         return;
@@ -524,6 +534,28 @@ export function createMeterServer({
     if (req.method === 'GET' && url.pathname === '/health') {
       const meta = getPackageMeta();
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      const adapterCaches = Object.fromEntries(
+        [
+          ['codex', codexAdapter],
+          ['claude', claudeCodeAdapter],
+          ['antigravity', antigravityAdapter],
+          ['codebuddy', codeBuddyAdapter],
+          ['devin', devinAdapter],
+        ].map(([key, adapter]) => [
+          key,
+          {
+            fileMtimes: adapter?.fileMtimes?.size ?? null,
+            fileParsers: adapter?.fileParsers?.size ?? null,
+            watchers: adapter?.watchers?.length ?? null,
+          },
+        ])
+      );
+      const eventLoopDelayMs = {
+        mean: Math.round((eldMonitor.mean / 1e6) * 100) / 100,
+        p99: Math.round((eldMonitor.percentile(99) / 1e6) * 100) / 100,
+        max: Math.round((eldMonitor.max / 1e6) * 100) / 100,
+      };
+      eldMonitor.reset();
       res.end(JSON.stringify({
         ok: true,
         pid: process.pid,
@@ -531,8 +563,14 @@ export function createMeterServer({
         version: meta.version,
         root: meta.root,
         adapters: getAdapterScanHealth(),
+        adapterCaches,
         cdp: cdpInjector ? cdpInjector.getStats() : null,
         sqlite: typeof store.getSqlitePerformanceStats === 'function' ? store.getSqlitePerformanceStats() : null,
+        process: {
+          memory: process.memoryUsage(),
+          uptimeSec: Math.round(process.uptime()),
+          eventLoopDelayMs,
+        },
       }));
       return;
     }
@@ -735,18 +773,27 @@ export function createMeterServer({
       const sendUsage = async () => {
         const nowMs = nowFn();
         const sessionTitles = getSessionTitles(forceRefresh);
+        const quotaBudgetMs = forceRefresh ? 4000 : 2000;
+        const withQuotaBudget = (promise) => {
+          let timer = null;
+          const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), quotaBudgetMs);
+            timer.unref?.();
+          });
+          return Promise.race([promise.catch(() => null), timeout]).finally(() => clearTimeout(timer));
+        };
         const [quotasByTool, externalData] = await Promise.all([
           enableQuotaProbe
-            ? getAllQuotas(nowMs, quotaOptions({ forceRefresh })).catch(() => null)
+            ? withQuotaBudget(getAllQuotas(nowMs, quotaOptions({ forceRefresh })))
             : Promise.resolve(null),
           enableExternalProviders
-            ? externalProviders
-                .fetchAll({
+            ? withQuotaBudget(
+                externalProviders.fetchAll({
                   nowMs,
                   forceRefresh,
                   enabledTools: config.tools,
                 })
-                .catch(() => null)
+              )
             : Promise.resolve(null),
         ]);
         const usageSummary = store.getUsageSummary({
@@ -797,6 +844,7 @@ export function createMeterServer({
         const format = (url.searchParams.get('format') || 'json').toLowerCase();
         const theme = url.searchParams.get('theme') === 'dark' ? 'dark' : 'paper';
         const currency = url.searchParams.get('currency') || 'both';
+        const metric = url.searchParams.get('metric') === 'tokens' ? 'tokens' : 'cost';
         const rateRaw = Number(url.searchParams.get('rate'));
         const usdToCny = Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : 7;
         const hideProjects = url.searchParams.get('hideProjects') === '1' || url.searchParams.get('hideProjects') === 'true';
@@ -812,7 +860,7 @@ export function createMeterServer({
 
         if (format === 'ascii' || format === 'text') {
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end(renderReceiptAscii(receipt, { currency, usdToCny, hideProjects, punchlineIndex }));
+          res.end(renderReceiptAscii(receipt, { currency, usdToCny, hideProjects, punchlineIndex, metric }));
           return;
         }
         if (format === 'svg') {
@@ -821,7 +869,7 @@ export function createMeterServer({
             'Content-Security-Policy': 'sandbox',
             'X-Content-Type-Options': 'nosniff',
           });
-          res.end(renderReceiptSvg(receipt, { theme, currency, usdToCny, hideProjects, punchlineIndex }));
+          res.end(renderReceiptSvg(receipt, { theme, currency, usdToCny, hideProjects, punchlineIndex, metric }));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1667,6 +1715,7 @@ export function createMeterServer({
     server,
     store,
     authToken: effectiveToken,
+    ingestToken: effectiveIngestToken,
     externalProviders,
     start,
     stop,

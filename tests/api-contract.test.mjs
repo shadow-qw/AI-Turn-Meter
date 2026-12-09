@@ -178,7 +178,7 @@ function assertCardContract(card, label = 'card') {
 
 test('core HTTP API responses keep stable contract shape', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'atm-api-contract-'));
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: ':memory:',
     stateDir: tmpDir,

@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { isCodexOpenAiModel } from './adapters/codex.mjs';
+import { normalizeFsPath } from './auth.mjs';
 import { formatCacheRate, formatInlineSummary, formatTps, normalizeTurn, TOOL_LABELS } from './format.mjs';
-import { computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
+import { computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_DATA_VERSION, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
 import { buildReceiptPunchlines, parseLocalDateRange } from './receipt.mjs';
 
 function currentTzSig() {
@@ -286,8 +287,9 @@ function finalizeAccumulator(acc) {
 }
 
 export function defaultDbPath() {
+  const envPath = normalizeFsPath(process.env.AI_TURN_METER_DB);
   return (
-    process.env.AI_TURN_METER_DB ||
+    envPath ||
     join(homedir(), '.local', 'share', 'ai-turn-meter', 'meter.db')
   );
 }
@@ -301,6 +303,7 @@ export class TurnStore {
    * @param {{ customPricingPath?: string | null, allowIngestReset?: boolean }} [opts]
    */
   constructor(dbPath = defaultDbPath(), { customPricingPath, allowIngestReset = true } = {}) {
+    dbPath = typeof dbPath === 'string' && dbPath !== ':memory:' ? normalizeFsPath(dbPath) : dbPath;
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
@@ -314,6 +317,13 @@ export class TurnStore {
       lastOperation: null,
     };
     this.db = new DatabaseSync(dbPath);
+    if (dbPath !== ':memory:') {
+      try { chmodSync(dirname(dbPath), 0o700); } catch {}
+      try { chmodSync(dbPath, 0o600); } catch {}
+      for (const suffix of ['-wal', '-shm']) {
+        try { chmodSync(`${dbPath}${suffix}`, 0o600); } catch {}
+      }
+    }
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
@@ -1111,8 +1121,12 @@ export class TurnStore {
       this._materializedTzSig = this.getMeta('rollup_tz_sig') || '';
     }
     const sigChanged = this._materializedPricingSig !== pSig || this._materializedTzSig !== tzSig;
+    // The rollup is a derived cache. Rebuild it directly once per process instead of trusting
+    // historical trigger state blindly; this also repairs installations whose rows predate the
+    // materialized local_day/cost columns or whose trigger-maintained totals have drifted.
+    const startupRebuild = this._rollupStartupRebuildDone !== true;
     const hasUnmat = !sigChanged && Boolean(this.hasUnmaterializedStmt.get());
-    if (!sigChanged && !hasUnmat) {
+    if (!sigChanged && !hasUnmat && !startupRebuild) {
       return { didWork: false, rowsProcessed: 0 };
     }
 
@@ -1213,6 +1227,43 @@ export class TurnStore {
           );
         }
       }
+      if (sigChanged || startupRebuild) {
+        // Rebuild from the canonical turns table after any cost/local-day materialization above.
+        // Trigger-maintained totals are incremental-only; this direct aggregation is authoritative.
+        this.db.exec('DELETE FROM daily_rollup;');
+        this.db.exec(`
+          INSERT INTO daily_rollup (
+            local_day, tool, model, workspace_path,
+            turn_count, call_count, total_input_tokens, uncached_input_tokens,
+            cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+            tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
+            priced_turn_count, unpriced_turn_count
+          )
+          SELECT
+            local_day,
+            tool,
+            COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model_key,
+            COALESCE(TRIM(workspace_path), '') AS workspace_key,
+            COUNT(*),
+            COALESCE(SUM(MAX(1, COALESCE(call_count, 1))), 0),
+            COALESCE(SUM(total_input_tokens), 0),
+            COALESCE(SUM(uncached_input_tokens), 0),
+            COALESCE(SUM(cache_read_tokens), 0),
+            COALESCE(SUM(cache_write_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0),
+            COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) / tps ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_savings_usd ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN cached_cost_priced = 0 OR cached_cost_partial = 1 THEN 1 ELSE 0 END), 0)
+          FROM turns
+          WHERE local_day != ''
+          GROUP BY local_day, tool, model_key, workspace_key
+        `);
+      }
+      this._rollupStartupRebuildDone = true;
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1484,12 +1535,12 @@ export class TurnStore {
   }
 
   getPricingVersionTag() {
-    if (!this.customPricingPath || !existsSync(this.customPricingPath)) return '0';
+    if (!this.customPricingPath || !existsSync(this.customPricingPath)) return PRICING_DATA_VERSION;
     try {
       const st = statSync(this.customPricingPath);
-      return `${st.mtimeMs || 0}:${st.size || 0}`;
+      return `${PRICING_DATA_VERSION}+custom:${st.mtimeMs || 0}:${st.size || 0}`;
     } catch {
-      return '0';
+      return PRICING_DATA_VERSION;
     }
   }
 
@@ -1725,6 +1776,18 @@ export class TurnStore {
       this._invalidateWriteCaches();
     }
     return removed;
+  }
+
+  /** Delete rows for one tool whose ids are absent from an authoritative full-parse keep set. */
+  deleteMissingToolTurns(tool, keepTurnUids) {
+    if (typeof tool !== 'string' || !tool.trim()) return 0;
+    const keep = keepTurnUids instanceof Set ? keepTurnUids : new Set(keepTurnUids || []);
+    const stale = this.db
+      .prepare('SELECT turn_uid FROM turns WHERE tool = ?')
+      .all(tool)
+      .map((r) => String(r.turn_uid))
+      .filter((uid) => !keep.has(uid));
+    return this.deleteTurns(stale);
   }
 
   /**
@@ -2344,6 +2407,8 @@ export class TurnStore {
           ? Math.min(36500, Math.max(1, Math.round(parsedDays)))
           : 7;
 
+    this.ensureRollupsReady();
+
     const enabledKey = buildEnabledToolsKey(enabledTools);
     const pricingVer = this.getPricingVersionTag();
     const localDayKey = toLocalDateKey(nowMs);
@@ -2353,8 +2418,6 @@ export class TurnStore {
     // them out of the per-minute cache bucket so all-history scans are not repeated every minute.
     const baseCacheKey = `${this.writeGeneration}|${pricingVer}|${localDayKey}|${resolvedDays}|${tool || ''}|${enabledKey}`;
     const cardsCacheKey = `${this.writeGeneration}|${pricingVer}|${localDayKey}|${minuteBucket}|${enabledKey}`;
-
-    this.ensureRollupsReady();
 
     let customRatesLoaded = false;
     let customRatesCache = null;
@@ -3173,13 +3236,22 @@ export class TurnStore {
       }),
     };
     for (const k of CARD_TOOL_KEYS) {
-      cards[k] = this._buildCardSnapshotFromRollups({
+      const card = this._buildCardSnapshotFromRollups({
         rollupRows: rollupsByTool.get(k) || [],
         windowAccs: winAccsByTool.get(k),
         latestRows: latestRowsByTool.get(k) || [],
         nowMs,
         quotaInfo: quotasByTool?.[k] || null,
       });
+      if (k === 'cursor') {
+        const syncError = this.getMeta?.('cursor_history_sync_error_kind') || '';
+        if (syncError === 'unauthorized' || syncError === 'no_credentials') {
+          card.quotaHint = 'Cursor 登录态已过期，云端计费事件已停止同步，请重新登录';
+        } else if (syncError && !card.quotaHint) {
+          card.quotaHint = 'Cursor 云端计费事件同步失败，请检查网络或稍后刷新';
+        }
+      }
+      cards[k] = card;
     }
     return cards;
   }

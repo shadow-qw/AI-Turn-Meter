@@ -592,8 +592,11 @@ function validateSshPort(port) {
   return n;
 }
 
-export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT) {
+export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT, { token = null } = {}) {
   const safePort = validateSshPort(port);
+  const authPart = typeof token === 'string' && /^[0-9a-f]+$/i.test(token.trim())
+    ? ` -H "X-ATM-Token: ${token.trim()}"`
+    : '';
   return {
     version: 1,
     hooks: Object.fromEntries(
@@ -601,7 +604,7 @@ export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT) {
         ev,
         [
           {
-            command: `curl -fsS -m 1 -X POST -H "Content-Type: application/json" --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true`,
+            command: `curl -fsS -m 1 -X POST -H "Content-Type: application/json"${authPart} --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true`,
           },
         ],
       ])
@@ -682,8 +685,11 @@ export function applyLocalSshConfig(
   };
 }
 
-export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT) {
+export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT, { token = null } = {}) {
   const safePort = validateSshPort(port);
+  const authPartPy = typeof token === 'string' && /^[0-9a-f]+$/i.test(token.trim())
+    ? ` -H \\"X-ATM-Token: ${token.trim()}\\"`
+    : '';
   const py = [
     'import json,os',
     'p=os.path.expanduser("~/.cursor/hooks.json")',
@@ -691,7 +697,7 @@ export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT) {
     'd=json.load(open(p)) if os.path.exists(p) else {}',
     'if not isinstance(d.get("version"),int): d["version"]=1',
     'h=d.setdefault("hooks",{})',
-    `cmd="curl -fsS -m 1 -X POST -H \\"Content-Type: application/json\\" --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true"`,
+    `cmd="curl -fsS -m 1 -X POST -H \\"Content-Type: application/json\\"${authPartPy} --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true"`,
     `evs=${JSON.stringify(CURSOR_EVENTS)}`,
     'for e in evs:',
     ' arr=h.get(e) if isinstance(h.get(e),list) else []',
@@ -705,16 +711,16 @@ export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT) {
   return `echo ${b64} | (base64 -d 2>/dev/null || base64 -D) | python3 -`;
 }
 
-export function buildRemoteSshOneLiner(host, { port = DEFAULT_DAEMON_PORT } = {}) {
+export function buildRemoteSshOneLiner(host, { port = DEFAULT_DAEMON_PORT, token = null } = {}) {
   const trimmed = String(host || '').trim();
   const cleanHost = !trimmed || trimmed === '<remote-host>' ? '<remote-host>' : validateSshHost(trimmed);
-  const remoteCmd = buildRemoteHookInstallCommand(port);
+  const remoteCmd = buildRemoteHookInstallCommand(port, { token });
   return `ssh ${quoteShellArg(cleanHost)} '${remoteCmd}'`;
 }
 
-export function applyRemoteCursorHooks(host, { port = DEFAULT_DAEMON_PORT } = {}) {
+export function applyRemoteCursorHooks(host, { port = DEFAULT_DAEMON_PORT, token = null } = {}) {
   const cleanHost = validateSshHost(host);
-  const remoteCmd = buildRemoteHookInstallCommand(port);
+  const remoteCmd = buildRemoteHookInstallCommand(port, { token });
   const out = execFileSync(
     '/usr/bin/ssh',
     ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', cleanHost, remoteCmd],

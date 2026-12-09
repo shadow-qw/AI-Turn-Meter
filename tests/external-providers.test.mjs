@@ -254,13 +254,13 @@ test('Daemon HTTP integrates /v1/providers, /v1/providers/reload auth, /v1/usage
     assert.equal(reloadJson.providers[0].key, 'ext:team-billing');
 
     // /v1/apps includes externalProviders
-    const appsJson = await (await fetch(`${base}/v1/apps`)).json();
+    const appsJson = await (await fetch(`${base}/v1/apps`, { headers: { 'x-atm-token': meter.authToken } })).json();
     assert.equal(appsJson.providersDir, providersDir);
     assert.equal(appsJson.externalProviders.length, 1);
     assert.equal(appsJson.externalProviders[0].shortName, 'Team');
 
     // /v1/usage includes ext:team-billing card + overview quota window
-    const usage1 = await (await fetch(`${base}/v1/usage?days=7`)).json();
+    const usage1 = await (await fetch(`${base}/v1/usage?days=7`, { headers: { 'x-atm-token': meter.authToken } })).json();
     assert.ok(usage1.cards['ext:team-billing']);
     assert.equal(usage1.cards['ext:team-billing'].quotaWindows[0].remainingPct, 75);
     assert.equal(usage1.cards.all.quotaWindows.some((w) => w.id === 'overview-ext:team-billing'), true);
@@ -275,7 +275,7 @@ test('Daemon HTTP integrates /v1/providers, /v1/providers/reload auth, /v1/usage
     const cfgJson = await disableRes.json();
     assert.equal(cfgJson.config.tools['ext:team-billing'], false);
 
-    const usage2 = await (await fetch(`${base}/v1/usage?days=7`)).json();
+    const usage2 = await (await fetch(`${base}/v1/usage?days=7`, { headers: { 'x-atm-token': meter.authToken } })).json();
     assert.equal(usage2.cards.all.quotaWindows.some((w) => w.id === 'overview-ext:team-billing'), false);
     assert.equal(usage2.externalProviders[0].enabled, false);
 

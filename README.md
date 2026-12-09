@@ -240,7 +240,7 @@ npm run uninstall:all                # 等价于本地仓库运行 ai-turn-meter
 
 ### Daemon HTTP / SSE 接口（默认 `http://127.0.0.1:47831`）
 
-> 安全模型：守护进程仅监听回环地址，所有接口均校验 `Host` 并拒绝浏览器 `Origin` / 跨站 `Sec-Fetch-Site`；写入与敏感接口（`POST /v1/config`、`POST /v1/cursor/sync-local`、`/v1/providers/*` 变更/认证接口：`POST /v1/providers/import`、`POST /v1/providers/reload`、`DELETE /v1/providers`、`POST / DELETE /v1/providers/auth`，以及 `/v1/fingerprint/*`、`POST /v1/ingest`）额外要求请求头携带 `~/.local/share/ai-turn-meter/daemon.token`（`X-ATM-Token`）；`POST /v1/ingest/cursor-hook` 豁免 Token 以便 Remote-SSH 转发上报，仍执行回环与事件白名单校验。
+> 安全模型：守护进程仅监听回环地址，所有接口均校验 `Host` 并拒绝浏览器 `Origin` / 跨站 `Sec-Fetch-Site`；除 `GET /health` 外所有 `/v1/*` 与 `/events` 接口都要求请求头携带 `~/.local/share/ai-turn-meter/daemon.token`（`X-ATM-Token`）。`POST /v1/ingest/cursor-hook` 另接受独立的 `ingest.token`（仅授权 Hook 上报，供 Remote-SSH 场景嵌入远端 `hooks.json`；重新运行 `ai-turn-meter install` / `ssh-info` 会生成携带该 Token 的钩子命令）。状态目录与 `meter.db`、inflight、spool 等文件在启动时自动收紧为 `0700`/`0600`。
 
 - `GET /health`：健康检查（返回 `ok`、`pid`、`port`、`version`）
 - `GET /v1/apps`：各客户端安装状态、调试端口（5s 异步缓存）、外部数据源插件列表与最新轮次状态

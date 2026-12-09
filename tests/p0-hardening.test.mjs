@@ -32,7 +32,7 @@ function rawHttpRequest({ port, method = 'GET', path = '/', headers = {} }) {
 
 test('p0: daemon handles malformed URLs, float limits, and Infinity days without crashing', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'atm-p0-srv-'));
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: ':memory:',
     stateDir: tmpDir,

@@ -36,7 +36,7 @@ import {
   httpRequestRaw,
   resetNetProxyCacheForTests,
 } from '../packages/daemon/src/net.mjs';
-import { estimateTurnCost, getPricingDataMeta, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
+import { estimateTurnCost, getPricingDataMeta, PRICING_DATA_VERSION, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
 import {
   fetchAntigravityQuota,
   fetchCodexQuota,
@@ -1049,7 +1049,7 @@ test('server: caches getSessionTitles (15s TTL / 3s forceRefresh guard), normali
   let fakeNow = Date.UTC(2026, 10, 23, 15, 0, 0);
   let titleLoadCount = 0;
 
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: join(tmpDir, 'meter.db'),
     stateDir: tmpDir,
@@ -1319,7 +1319,7 @@ test('server: drainCursorSpool respects config.enabled and tools.cursor on start
     })}\n`
   );
 
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: join(tmpDir, 'meter.db'),
     stateDir: tmpDir,
@@ -1682,6 +1682,74 @@ test('pricing: supports Grok 4.6/4.7, -fast multipliers, Gemini 4 schedule, Clau
     callCount: 1,
   });
   assert.equal(grokFast.costUsd, 0.42);
+
+  // 1b. Cognition SWE 2.1 trial pricing now, list pricing after the promo window
+  const sweTrial = estimateTurnCost({
+    model: 'swe-2-1-xhigh',
+    completedAtMs: Date.UTC(2026, 11, 9),
+    totalInputTokens: 1_000_000,
+    uncachedInputTokens: 500_000,
+    cacheReadTokens: 500_000,
+    outputTokens: 100_000,
+    callCount: 2,
+  });
+  // 0.5*0.5 + 0.5*0.05 + 0.1*2.5 = 0.525
+  assert.equal(sweTrial.costUsd, 0.525);
+
+  const sweList = estimateTurnCost({
+    model: 'swe-2-1-max',
+    completedAtMs: Date.UTC(2027, 0, 31, 8),
+    totalInputTokens: 1_000_000,
+    uncachedInputTokens: 500_000,
+    cacheReadTokens: 500_000,
+    outputTokens: 100_000,
+    callCount: 2,
+  });
+  // 0.5*2 + 0.5*0.2 + 0.1*10 = 2.1
+  assert.equal(sweList.costUsd, 2.1);
+
+  const sweUltrafastTrial = estimateTurnCost({
+    model: 'swe-2-1-xhigh-ultrafast',
+    completedAtMs: Date.UTC(2026, 11, 9),
+    totalInputTokens: 1_000_000,
+    uncachedInputTokens: 500_000,
+    cacheReadTokens: 500_000,
+    outputTokens: 100_000,
+    callCount: 2,
+  });
+  // Ultrafast never uses the promo: 0.5*5 + 0.5*0.5 + 0.1*25 = 5.25
+  assert.equal(sweUltrafastTrial.costUsd, 5.25);
+
+  const sweLightningTrial = estimateTurnCost({
+    model: 'swe-2-1-xhigh-lightning',
+    completedAtMs: Date.UTC(2026, 11, 9),
+    totalInputTokens: 1_000_000,
+    uncachedInputTokens: 500_000,
+    cacheReadTokens: 500_000,
+    outputTokens: 100_000,
+    callCount: 2,
+  });
+  assert.equal(sweLightningTrial.costUsd, 5.25);
+
+  const sweUltrafastList = estimateTurnCost({
+    model: 'swe-2-1-xhigh-ultrafast',
+    completedAtMs: Date.UTC(2027, 0, 31, 8),
+    totalInputTokens: 1_000_000,
+    uncachedInputTokens: 500_000,
+    cacheReadTokens: 500_000,
+    outputTokens: 100_000,
+    callCount: 2,
+  });
+  assert.equal(sweUltrafastList.costUsd, 5.25);
+
+  // Built-in pricing table changes must participate in the cached-cost signature so existing
+  // unpriced historical turns are re-priced when a newly added model rate ships.
+  const sigStore = new TurnStore(':memory:');
+  try {
+    assert.equal(sigStore.getPricingVersionTag(), PRICING_DATA_VERSION);
+  } finally {
+    sigStore.close();
+  }
 
   // 2. claude-opus-5-5-xhigh-fast (2x on $4/$0.2/$20) vs composer-2.5-fast (dedicated rate, no double mult)
   const opus55Fast = estimateTurnCost({

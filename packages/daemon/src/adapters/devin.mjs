@@ -204,18 +204,19 @@ function finalizeDevinTurn(session, userNode, turnNodes, ordinal, idPrefix = 'u'
 }
 
 /**
- * Parse one Devin CLI session forest into user-turn usage records. `main_chain_id` selects the
- * currently active branch; older reload branches are ignored because they repeat the same history.
+ * Parse one Devin CLI session forest into user-turn usage records.
+ *
+ * Devin persists repeated snapshots of the same inference responses while reloading/re-anchoring a
+ * session. Those copies share a stable request_id, so only the earliest copy of each request is
+ * attributed. That first copy normally still has the original ancestry, which makes the dedupe both
+ * safe against reload inflation and able to retain real usage from compacted/off-chain history.
  *
  * Context compaction re-roots the chain but never deletes old nodes, so grouping is done over the
- * whole forest rather than only the visible chain: each inference node is attributed to its nearest
- * user-input ancestor via parent links. Inference nodes written after a compaction can no longer
- * reach their input ancestor (the chain is cut at the compaction root); they fall back to the
- * latest preceding user input in node order, which is exactly the turn that was in progress when
- * the compaction hit. This keeps such a turn whole instead of freezing it at the compaction point
- * and sharding the remainder into a synthetic fragment. Branch inference nodes still resolve to
- * their own branch input, and branches never pass the on-chain emission filter, so reload history
- * is not double counted.
+ * whole forest rather than only the visible chain: each unique inference node is attributed to its
+ * nearest user-input ancestor via parent links. Inference nodes written after a compaction can no
+ * longer reach their input ancestor (the chain is cut at the compaction root); they fall back to
+ * the latest preceding user input in node order, which is exactly the turn that was in progress
+ * when the compaction hit.
  */
 export function parseDevinSessionRows(session, nodeRows) {
   if (!session?.id || !Array.isArray(nodeRows) || nodeRows.length === 0) return [];
@@ -289,6 +290,7 @@ export function parseDevinSessionRows(session, nodeRows) {
   };
 
   const orphanRows = [];
+  const seenInferenceKeys = new Set();
   let latestInputId = null;
   for (const row of sorted) {
     const id = Number(row.node_id);
@@ -300,6 +302,15 @@ export function parseDevinSessionRows(session, nodeRows) {
     }
     const msg = parseJsonObject(row.chat_message);
     if (!msg) continue;
+    if (inferenceFromNode(row, msg)) {
+      const md = messageMeta(msg);
+      const requestKey =
+        typeof md.request_id === 'string' && md.request_id.trim()
+          ? `req:${md.request_id.trim()}`
+          : `node:${id}`;
+      if (seenInferenceKeys.has(requestKey)) continue;
+      seenInferenceKeys.add(requestKey);
+    }
     let inputId = resolveInputAncestor(id);
     if (inputId === null || inputId === undefined) {
       // Post-compaction chain nodes cannot reach their input ancestor; they continue
@@ -321,15 +332,13 @@ export function parseDevinSessionRows(session, nodeRows) {
   const turns = [];
   let ordinal = 0;
   // Nodes before the first user input (session bootstrap) keep the synthetic orphan bucket
-  // so their usage is not lost. Only visible (on-chain) rows qualify.
-  const visibleOrphans = orphanRows.filter((row) => chainIds.has(Number(row.node_id)));
-  if (visibleOrphans.length > 0) {
+  // so their usage is not lost.
+  if (orphanRows.length > 0) {
     ordinal += 1;
-    const rec = finalizeDevinTurn(session, visibleOrphans[0], visibleOrphans, ordinal, 'x');
+    const rec = finalizeDevinTurn(session, orphanRows[0], orphanRows, ordinal, 'x');
     if (rec) turns.push(rec);
   }
   for (const seg of segmentByKey.values()) {
-    if (!seg.onChainInput && !seg.onChainInference) continue;
     ordinal += 1;
     const rec = finalizeDevinTurn(session, seg.anchorRow, seg.rows, ordinal);
     if (rec) turns.push(rec);
@@ -471,6 +480,14 @@ export class DevinAdapter {
             }
           }
         }
+        // A full parse is the authoritative forest for this single sqlite file. Earlier app
+        // versions ingested duplicated re-anchor shards under turn ids the current parser no
+        // longer emits; remove only those stale rows on full scans. Incremental 20-session
+        // scans intentionally do not prune because they are not authoritative for older sessions.
+        if (!Number.isFinite(maxRecentSessions) && turns.length > 0 && typeof this.store.deleteMissingToolTurns === 'function') {
+          const removed = this.store.deleteMissingToolTurns('devin', new Set(turns.map((t) => t.turnUid)));
+          if (removed > 0) scanStats.staleTurnsPruned = removed;
+        }
         scanStats.filesParsed = 1;
         scanStats.turnsParsed = turns.length;
         this.lastScanKey = scanKey;
@@ -504,9 +521,10 @@ export class DevinAdapter {
       w.on('error', () => {});
       this.watchers.push(w);
     } catch {}
+    const pollMs = this.watchers.length > 0 ? 10_000 : 2500;
     this.timer = setInterval(() => {
       this.scan({ maxRecentSessions: 20 }).catch(() => {});
-    }, 2500);
+    }, pollMs);
     this.timer.unref?.();
   }
 

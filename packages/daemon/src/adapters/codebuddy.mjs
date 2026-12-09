@@ -696,7 +696,8 @@ export class CodeBuddyAdapter {
         // Poll covers fallback
       }
     }
-    this.timer = setInterval(() => this.scan({ maxRecent: 10 }), 2000);
+    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
+    this.timer = setInterval(() => this.scan({ maxRecent: 10 }), pollMs);
     this.timer.unref?.();
   }
 

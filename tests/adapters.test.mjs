@@ -475,7 +475,7 @@ test('Cursor hook lifecycle deduplicates stop and subtracts Shell/MCP time', () 
 
 test('TurnStore & HTTP server separate per-turn from sessionTotal and match workspace', async () => {
   const serverStateDir = mkdtempSync(join(tmpdir(), 'meter-srv-'));
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: ':memory:',
     stateDir: serverStateDir,
@@ -1754,7 +1754,7 @@ test('Pricing engine computes standard, long-context, cache savings, custom over
 });
 
 test('TurnStore.getUsageSummary & /v1/usage aggregate today, 7d, byTool, byModel, and daily series', async () => {
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: ':memory:',
     enableWatchers: false,
@@ -2054,7 +2054,7 @@ test('Codex adapter filters third-party proxy models, recovers superseded turns,
   assert.equal(parseCodexSessionContent(forkedBaselineJsonl, 'rollout_fork.jsonl', { flushOpenTurns: true }).length, 0);
 
   // Disabled provider excluded from Overview (cards.all + todaySummary) & topModel ranked by token volume
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: ':memory:',
     enableWatchers: false,
@@ -2214,7 +2214,7 @@ test('parseCursorQuotaSummary splits Cursor dual-pool model quotas cleanly and s
   const stateTmp = mkdtempSync(join(tmpdir(), 'atm-cfg-'));
   const prevEnvDb = process.env.AI_TURN_METER_DB;
   process.env.AI_TURN_METER_DB = join(stateTmp, 'meter.db');
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     enableWatchers: false,
     enableCdp: false,
@@ -2355,7 +2355,10 @@ test('CodexAdapter decompresses historical .jsonl.zst archives and syncCursorHis
     });
     assert.equal(res.synced, 2);
     assert.equal(res.completed, true);
+    assert.equal(res.errorKind, null);
     assert.equal(store.getMeta('cursor_history_backfilled_v1'), '1');
+    assert.equal(store.getMeta('cursor_history_sync_status'), 'ok');
+    assert.equal(store.getMeta('cursor_history_sync_error_kind'), '');
 
     const usageAll = store.getUsageSummary({ days: 0, nowMs: hookTimeMs + 120_000 });
     assert.equal(usageAll.cards.cursor.today.turnCount, 2); // hook + ev-grok (ev-dup skipped!)

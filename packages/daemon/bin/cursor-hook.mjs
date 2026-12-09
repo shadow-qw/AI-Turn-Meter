@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { defaultStateDir, processCursorHookPayload } from '../src/adapters/cursor-hook-state.mjs';
 import { AUTH_TOKEN_HEADER, readDaemonToken } from '../src/auth.mjs';
@@ -50,8 +50,9 @@ async function main() {
   if (!turn) return;
 
   const spoolFile = join(stateDir, 'cursor-spool.jsonl');
-  mkdirSync(dirname(spoolFile), { recursive: true });
+  mkdirSync(dirname(spoolFile), { recursive: true, mode: 0o700 });
   appendFileSync(spoolFile, `${JSON.stringify(turn)}\n`);
+  try { chmodSync(spoolFile, 0o600); } catch {}
 }
 
 main().catch(() => {});

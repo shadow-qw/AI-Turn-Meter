@@ -1304,9 +1304,10 @@ export class AntigravityAdapter {
         // Poll covers fallback
       }
     }
+    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
     this.timer = setInterval(() => {
       this.scan({ maxRecentFiles: 8 }).catch(() => {});
-    }, 2000);
+    }, pollMs);
     this.timer.unref?.();
   }
 

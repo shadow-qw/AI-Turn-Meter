@@ -78,6 +78,7 @@ final class MeterViewModel: ObservableObject {
     static let hideDockIcon = "aiTurnMeter.hideDockIcon"
     static let showRecentWindowsInMenu = "atm.showRecentWindowsInMenu.v2"
     static let receiptCurrencyMode = "atm.receiptCurrencyMode.v1"
+    static let receiptMetricMode = "atm.receiptMetricMode.v1"
     static let receiptUsdToCny = "atm.receiptUsdToCny.v1"
     static let receiptTheme = "atm.receiptTheme.v1"
     static let receiptHideProjects = "atm.receiptHideProjects.v1"
@@ -279,6 +280,7 @@ final class MeterViewModel: ObservableObject {
   @Published var receiptScope: String = "day"
   @Published var receiptGroupBy: String = "model"
   @Published var receiptCurrencyMode: String = UserDefaults.standard.string(forKey: PrefKey.receiptCurrencyMode) ?? "both"
+  @Published var receiptMetricMode: String = UserDefaults.standard.string(forKey: PrefKey.receiptMetricMode) ?? "cost"
   @Published var receiptUsdToCny: Double = {
     let v = UserDefaults.standard.double(forKey: PrefKey.receiptUsdToCny)
     return v > 0 ? v : 7.0
@@ -2336,6 +2338,12 @@ export default {
     UserDefaults.standard.set(mode, forKey: PrefKey.receiptCurrencyMode)
   }
 
+  func setReceiptMetricMode(_ mode: String) {
+    let normalized = mode == "tokens" ? "tokens" : "cost"
+    receiptMetricMode = normalized
+    UserDefaults.standard.set(normalized, forKey: PrefKey.receiptMetricMode)
+  }
+
   func setReceiptUsdToCny(_ rate: Double) {
     let clamped = max(0.01, min(1000.0, rate))
     receiptUsdToCny = clamped
@@ -2479,6 +2487,7 @@ export default {
       URLQueryItem(name: "format", value: format),
       URLQueryItem(name: "theme", value: receiptTheme),
       URLQueryItem(name: "currency", value: receiptCurrencyMode),
+      URLQueryItem(name: "metric", value: receiptMetricMode),
       URLQueryItem(name: "rate", value: String(format: "%.4g", locale: Self.posixLocale, receiptUsdToCny)),
       URLQueryItem(name: "punchline", value: String(receiptPunchlineIndex)),
     ]

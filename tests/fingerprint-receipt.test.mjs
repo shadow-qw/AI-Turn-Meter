@@ -401,6 +401,17 @@ test('Daily thermal receipt aggregates items, currency conversion (1:7 & custom)
     assert.ok(svg.includes('AI Turn Meter'));
     assert.ok(svg.includes('ATM-20261119-002'));
     assert.ok(svg.includes('1:7.2'));
+
+    const tokenAscii = renderReceiptAscii(receipt, { metric: 'tokens' });
+    assert.ok(tokenAscii.includes('TOKEN 总量'));
+    assert.ok(tokenAscii.includes('按本地采集统计 · 非 API 计费'));
+    assert.ok(!tokenAscii.includes('API 总费用'));
+    assert.ok(!tokenAscii.includes('未定价'), 'token mode should still show usage for unpriced rows');
+
+    const tokenSvg = renderReceiptSvg(receipt, { metric: 'tokens' });
+    assert.ok(tokenSvg.includes('TOKEN 总量'));
+    assert.ok(tokenSvg.includes('按本地采集统计 · 非 API 计费'));
+    assert.ok(!tokenSvg.includes('API 总费用'));
   } finally {
     store.close();
   }
@@ -503,7 +514,7 @@ test('parseCursorQuotaSummary appends standalone Grok Bot weekly quota alongside
 test('HTTP server exposes /v1/receipt (json/ascii/svg) and /v1/fingerprint/* CRUD & run endpoints', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'atm-fp-test-'));
   const dbPath = join(tmpDir, 'meter.db');
-  const meter = createMeterServer({
+  const meter = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath,
     stateDir: tmpDir,
@@ -539,6 +550,11 @@ test('HTTP server exposes /v1/receipt (json/ascii/svg) and /v1/fingerprint/* CRU
     assert.ok(recSvg.includes('<svg '));
     const recAscii = await (await fetch(`${base}/v1/receipt?format=ascii&currency=both&rate=7`)).text();
     assert.ok(recAscii.includes('DAILY RECEIPT'));
+    const recTokenAscii = await (await fetch(`${base}/v1/receipt?format=ascii&metric=tokens`)).text();
+    assert.ok(recTokenAscii.includes('TOKEN 总量'));
+    assert.ok(!recTokenAscii.includes('API 总费用'));
+    const recTokenSvg = await (await fetch(`${base}/v1/receipt?format=svg&metric=tokens`)).text();
+    assert.ok(recTokenSvg.includes('TOKEN 总量'));
 
     const authHeaders = { 'Content-Type': 'application/json', 'x-atm-token': meter.authToken };
 
@@ -713,7 +729,7 @@ test('Server /v1/fingerprint/run executes 3-round lmfpd check with injected dete
     await new Promise((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve));
     const upstreamPort = mockUpstream.address().port;
 
-    meter = createMeterServer({
+    meter = createMeterServer({ requireAuthToken: false,
       port: 0,
       dbPath: ':memory:',
       stateDir: tmpDir,
@@ -895,7 +911,7 @@ test('Fingerprint regressions: endpoint protocols persist across restarts, SSE i
   let meter2 = null;
   try {
     // 1. Persisting gemini & responses protocols survives daemon restart
-    meter1 = createMeterServer({
+    meter1 = createMeterServer({ requireAuthToken: false,
       port: 0,
       dbPath: ':memory:',
       stateDir: tmpState,
@@ -935,7 +951,7 @@ test('Fingerprint regressions: endpoint protocols persist across restarts, SSE i
     const slowGate = new Promise((resolve) => {
       releaseSlow = resolve;
     });
-    meter2 = createMeterServer({
+    meter2 = createMeterServer({ requireAuthToken: false,
       port: 0,
       dbPath: ':memory:',
       stateDir: tmpState,

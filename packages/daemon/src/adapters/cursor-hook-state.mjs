@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   mkdirSync,
   openSync,
@@ -11,9 +12,10 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { normalizeFsPath } from '../auth.mjs';
 
 export function defaultStateDir() {
-  return process.env.AI_TURN_METER_STATE_DIR || join(homedir(), '.local', 'share', 'ai-turn-meter');
+  return normalizeFsPath(process.env.AI_TURN_METER_STATE_DIR) || join(homedir(), '.local', 'share', 'ai-turn-meter');
 }
 
 function normalizeState(state) {
@@ -33,10 +35,11 @@ function loadState(filePath) {
 }
 
 function saveState(filePath, state) {
-  mkdirSync(dirname(filePath), { recursive: true });
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpFile = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  writeFileSync(tmpFile, JSON.stringify(state));
+  writeFileSync(tmpFile, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmpFile, filePath);
+  try { chmodSync(filePath, 0o600); } catch {}
 }
 
 function pruneOldEntries(state, nowMs) {

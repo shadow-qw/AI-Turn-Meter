@@ -334,7 +334,7 @@ private struct CodexBarStyleCardView: View {
   }
 
   private var visibleWindows: [CardRecentWindow] {
-    guard vm.menuBarConfig.popoverSections.showRecentWindows else { return [] }
+    guard vm.menuBarConfig.popoverSections.showRecentWindows, !isBillingOnlyExternal else { return [] }
     return card.recentWindows.filter { $0.index == 0 || $0.turnCount > 0 }
   }
 
@@ -628,7 +628,7 @@ private struct CodexBarStyleCardView: View {
         }
       }
 
-      if !(selection == "claude" && !vm.claudeQuotaEnabled), let resetCredits = card.resetCreditsText, !resetCredits.isEmpty {
+      if !isBillingOnlyExternal, !(selection == "claude" && !vm.claudeQuotaEnabled), let resetCredits = card.resetCreditsText, !resetCredits.isEmpty {
         if selection == "cursor" || selection == "claude" {
           VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
@@ -686,21 +686,6 @@ private struct CodexBarStyleCardView: View {
                 .monospacedDigit()
                 .foregroundColor(primaryText)
             }
-            if let rem = b?.periodRemaining {
-              metricGridRow(
-                leftLabel: "\(periodLabel)剩余",
-                leftVal: MeterFormat.money(rem, symbol: curSym),
-                rightLabel: "今日消耗",
-                rightVal: MeterFormat.money(b?.todayCost ?? card.today.costUsd, symbol: curSym)
-              )
-            } else {
-              metricGridRow(
-                leftLabel: "\(periodLabel)限额",
-                leftVal: MeterFormat.money(b?.periodLimit, symbol: curSym),
-                rightLabel: "今日消耗",
-                rightVal: MeterFormat.money(b?.todayCost ?? card.today.costUsd, symbol: curSym)
-              )
-            }
           }
         } else if let rem = b?.periodRemaining {
           VStack(alignment: .leading, spacing: 8) {
@@ -713,30 +698,6 @@ private struct CodexBarStyleCardView: View {
                 .monospacedDigit()
                 .foregroundColor(primaryText)
             }
-            if let used = periodUsed {
-              metricGridRow(
-                leftLabel: "\(periodLabel)已消耗",
-                leftVal: MeterFormat.money(used, symbol: curSym),
-                rightLabel: "今日消耗",
-                rightVal: MeterFormat.money(b?.todayCost ?? card.today.costUsd, symbol: curSym)
-              )
-            } else {
-              metricGridRow(
-                leftLabel: "\(periodLabel)限额",
-                leftVal: MeterFormat.money(b?.periodLimit, symbol: curSym),
-                rightLabel: "今日消耗",
-                rightVal: MeterFormat.money(b?.todayCost ?? card.today.costUsd, symbol: curSym)
-              )
-            }
-          }
-        } else {
-          VStack(alignment: .leading, spacing: 6) {
-            metricGridRow(
-              leftLabel: "今日消耗",
-              leftVal: MeterFormat.money(b?.todayCost ?? card.today.costUsd, symbol: curSym),
-              rightLabel: "\(periodLabel)已消耗",
-              rightVal: MeterFormat.money(periodUsed ?? card.days30.costUsd, symbol: curSym)
-            )
           }
         }
       } else {
@@ -744,18 +705,12 @@ private struct CodexBarStyleCardView: View {
           metricGridRow(
             leftLabel: "今日",
             leftVal: MeterFormat.money(card.today.costUsd, symbol: curSym),
-            rightLabel: "估算：当前窗口",
-            rightVal: MeterFormat.money(card.currentWindow.costUsd, symbol: curSym)
+            rightLabel: "近 30 天",
+            rightVal: MeterFormat.money(card.days30.costUsd, symbol: curSym)
           )
           metricGridRow(
             leftLabel: "今日 token 用量",
             leftVal: MeterFormat.tokens(card.today.totalTokens),
-            rightLabel: "估算：当前窗口 token 用量",
-            rightVal: MeterFormat.tokens(card.currentWindow.totalTokens)
-          )
-          metricGridRow(
-            leftLabel: "近 30 天",
-            leftVal: MeterFormat.money(card.days30.costUsd, symbol: curSym),
             rightLabel: "近 30 天 token 用量",
             rightVal: MeterFormat.tokens(card.days30.totalTokens)
           )
@@ -763,7 +718,7 @@ private struct CodexBarStyleCardView: View {
       }
 
       // 30-day Mini Usage Chart
-      if vm.menuBarConfig.popoverSections.showMiniChart && !card.daily30.isEmpty {
+      if vm.menuBarConfig.popoverSections.showMiniChart && !isBillingOnlyExternal && !card.daily30.isEmpty {
         MiniUsageBarsView(
           points: card.daily30,
           cardHovered: isCardHovered,
@@ -809,30 +764,32 @@ private struct CodexBarStyleCardView: View {
       }
 
       // Quiet Unboxed Footer Lines
-      VStack(alignment: .leading, spacing: 2) {
-        if vm.menuBarConfig.popoverSections.showFooterModelInfo {
-          if let topModel = card.topModel {
-            let tpsSuffix: String = resolvedTpsBadge.map {
-              let clean = $0.hasPrefix("均 ") ? String($0.dropFirst(2)) : $0
-              return " · \(clean)"
-            } ?? ""
-            Text("最常用模型: \(topModel)\(tpsSuffix)")
-              .font(.system(size: 10.5))
-              .monospacedDigit()
-              .foregroundColor(secondaryText)
-              .lineLimit(1)
-              .truncationMode(.middle)
-          } else if let tps = resolvedTpsBadge {
-            Text("最近速率: \(tps)")
-              .font(.system(size: 10.5))
-              .monospacedDigit()
-              .foregroundColor(secondaryText)
-              .lineLimit(1)
+      if !isBillingOnlyExternal {
+        VStack(alignment: .leading, spacing: 2) {
+          if vm.menuBarConfig.popoverSections.showFooterModelInfo {
+            if let topModel = card.topModel {
+              let tpsSuffix: String = resolvedTpsBadge.map {
+                let clean = $0.hasPrefix("均 ") ? String($0.dropFirst(2)) : $0
+                return " · \(clean)"
+              } ?? ""
+              Text("最常用模型: \(topModel)\(tpsSuffix)")
+                .font(.system(size: 10.5))
+                .monospacedDigit()
+                .foregroundColor(secondaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            } else if let tps = resolvedTpsBadge {
+              Text("最近速率: \(tps)")
+                .font(.system(size: 10.5))
+                .monospacedDigit()
+                .foregroundColor(secondaryText)
+                .lineLimit(1)
+            }
           }
+          Text(card.footnote ?? "根据 Token 用量估算 · 不是订阅账单")
+            .font(.system(size: 10))
+            .foregroundColor(secondaryText)
         }
-        Text(card.footnote ?? "根据 Token 用量估算 · 不是订阅账单")
-          .font(.system(size: 10))
-          .foregroundColor(secondaryText)
       }
     }
     .padding(.horizontal, 10)
@@ -1362,8 +1319,6 @@ struct MenuBarPopoverView: View {
   }
 
   private var popoverFooter: some View {
-    let pending = vm.runningAppsNeedingInlineCdp
-    let targets = pending.contains(effectiveSelection) ? [effectiveSelection] : pending
     return VStack(alignment: .leading, spacing: 0) {
       if showsContextStrip {
         HStack {
@@ -1380,30 +1335,6 @@ struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 5)
-      } else if !vm.runtime.runningFromDmg && (!targets.isEmpty || vm.inlineReconnectFeedback != nil) {
-        VStack(alignment: .leading, spacing: 4) {
-          if !targets.isEmpty {
-            HStack(spacing: 6) {
-              Text(targets.map { vm.displayTitle(for: $0) }.joined(separator: "、") + " 消息旁胶囊待接入")
-                .fixedSize(horizontal: false, vertical: true)
-              Spacer(minLength: 0)
-              Button("重启并接入") { vm.restartPendingAppsForInlineTPS(targets) }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(vm.busy)
-                .help("退出并重新打开列出的客户端")
-            }
-          }
-          if let feedback = vm.inlineReconnectFeedback {
-            Text(feedback)
-              .foregroundStyle(.secondary)
-              .lineLimit(4)
-              .help(feedback)
-          }
-        }
-        .font(.system(size: 11))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
       } else {
         Spacer().frame(height: 4)
       }
@@ -1411,24 +1342,6 @@ struct MenuBarPopoverView: View {
       Divider().padding(.horizontal, 10)
 
       VStack(spacing: 1) {
-        if !vm.inlineLaunchableApps.isEmpty && !vm.runtime.runningFromDmg {
-          Menu {
-            ForEach(vm.inlineLaunchableApps, id: \.self) { key in
-              Button(vm.displayTitle(for: key)) {
-                onClosePopover()
-                vm.openClientApp(key)
-              }
-            }
-          } label: {
-            Text("打开客户端")
-              .font(.system(size: 12))
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .menuStyle(.borderlessButton)
-          .padding(.horizontal, 8)
-          .disabled(vm.busy)
-        }
-
         if let rawUrl = activeCard.detailUrl ?? vm.externalProviderMeta(for: effectiveSelection)?.detailUrl,
            let url = URL(string: rawUrl),
            CookieUtils.isAllowedExternalUrl(url) {

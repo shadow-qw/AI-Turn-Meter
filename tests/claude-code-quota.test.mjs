@@ -1064,7 +1064,7 @@ test('createMeterServer exposes hasClaudeCookie config and ingests ~/.claude ses
     ].join('\n') + '\n'
   );
 
-  const srv = createMeterServer({
+  const srv = createMeterServer({ requireAuthToken: false,
     port: 0,
     dbPath: join(stateDir, 'meter.db'),
     stateDir,

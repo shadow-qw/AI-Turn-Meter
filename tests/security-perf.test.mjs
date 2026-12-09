@@ -61,7 +61,7 @@ test('retired window TPS settings are ignored while provider display preferences
   }
   try {
     await withMeter(async (url, token) => {
-      const initial = await (await fetch(url)).json();
+      const initial = await (await fetch(url, { headers: { 'x-atm-token': token } })).json();
       assert.equal(initial.inlineModes, undefined);
       assert.equal(initial.inlineTools.codex, false);
       const response = await fetch(url, {
@@ -72,8 +72,8 @@ test('retired window TPS settings are ignored while provider display preferences
       assert.equal(response.status, 200);
       assert.equal((await response.json()).config.inlineTools.antigravity, true);
     });
-    await withMeter(async (url) => {
-      const saved = await (await fetch(url)).json();
+    await withMeter(async (url, token) => {
+      const saved = await (await fetch(url, { headers: { 'x-atm-token': token } })).json();
       assert.equal(saved.inlineModes, undefined);
       assert.equal(saved.inlineTools.codex, false);
     });
@@ -169,16 +169,26 @@ test('Daemon enforces local Host, blocks browser Origins, requires X-ATM-Token, 
     assert.equal(cfgMode, 0o600);
 
     // Remote-SSH /v1/ingest/cursor-hook works without token, rejects invalid event names, and rejects browser Origin
-    const badHook = await fetch(`${base}/v1/ingest/cursor-hook`, {
+    // Unauthenticated reads and hooks are rejected by default now
+    const noAuthState = await fetch(`${base}/v1/state`);
+    assert.equal(noAuthState.status, 401);
+    const noAuthHook = await fetch(`${base}/v1/ingest/cursor-hook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hook_event_name: 'beforeSubmitPrompt' }),
+    });
+    assert.equal(noAuthHook.status, 401);
+
+    const badHook = await fetch(`${base}/v1/ingest/cursor-hook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-atm-token': meter.ingestToken },
       body: JSON.stringify({ hook_event_name: 'arbitraryUnknownEvent' }),
     });
     assert.equal(badHook.status, 400);
 
     const okHook = await fetch(`${base}/v1/ingest/cursor-hook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-atm-token': meter.ingestToken },
       body: JSON.stringify({
         hook_event_name: 'beforeSubmitPrompt',
         conversation_id: 'sec-conv',
@@ -193,6 +203,7 @@ test('Daemon enforces local Host, blocks browser Origins, requires X-ATM-Token, 
       path: '/v1/ingest/cursor-hook',
       headers: {
         'Content-Type': 'application/json',
+        'x-atm-token': meter.ingestToken,
         Origin: 'https://evil.example',
       },
       body: JSON.stringify({ hook_event_name: 'beforeSubmitPrompt' }),
@@ -364,7 +375,7 @@ test('Cursor local sync persists validated quota independently of the Claude quo
     });
     assert.equal(response.status, 200);
     assert.deepEqual((await response.json()).quotaWindows, windows);
-    const { config } = await (await fetch(base + '/v1/state?limit=1')).json();
+    const { config } = await (await fetch(base + '/v1/state?limit=1', { headers: { 'x-atm-token': 'test-token' } })).json();
     assert.equal(config.hasCursorCookie, true);
     assert.equal(config.claudeQuotaEnabled, false);
   } finally {
@@ -494,7 +505,7 @@ test('TurnStore caches aggregations with generation invalidation, deduplicates C
     assert.equal(r2.totals.turnCount, 2);
 
     // /v1/apps endpoint returns StatusResponse shape
-    const appsRes = await fetch(`${base}/v1/apps`);
+    const appsRes = await fetch(`${base}/v1/apps`, { headers: { 'x-atm-token': meter.authToken } });
     assert.equal(appsRes.status, 200);
     const appsJson = await appsRes.json();
     assert.equal(appsJson.online, true);
@@ -537,7 +548,7 @@ test('TurnStore caches aggregations with generation invalidation, deduplicates C
       cache_read_tokens: 4000,
       output_tokens: 250,
     });
-    const matchRes = await (await fetch(`${base}/v1/match?tool=cursor&workspace=${encodeURIComponent('/tmp/ws-online')}`)).json();
+    const matchRes = await (await fetch(`${base}/v1/match?tool=cursor&workspace=${encodeURIComponent('/tmp/ws-online')}`, { headers: { 'x-atm-token': meter.authToken } })).json();
     assert.equal(matchRes.turn.turnId, 'online-gen');
     assert.ok(typeof matchRes.turn.startedAtMs === 'number');
   } finally {

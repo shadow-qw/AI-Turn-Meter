@@ -5,7 +5,7 @@
  * Rates are USD per 1M tokens and mirror public API list prices / CodexBar CostUsagePricing.
  * `thresholdTokens` indicates per-request input size above which long-context rates apply.
  */
-export const PRICING_DATA_VERSION = '2026-12-09.1';
+export const PRICING_DATA_VERSION = '2026-12-09.2';
 export const PRICING_DATA_SOURCE = 'built-in-static-table';
 
 export const MODEL_PRICING_PER_M = {
@@ -402,6 +402,29 @@ export const MODEL_PRICING_PER_M = {
     output: 40.0,
     fastMultiplier: 2,
     regionalUsMultiplier: 1.1,
+  },
+
+  // Cognition Devin SWE 2.1 (docs.devin.ai/desktop/models, checked 2026-12-09):
+  // trial API-equivalent pricing is $0.50 / $0.05 / $2.50 through Jan 30, 2027 PT,
+  // then list pricing becomes $2.00 / $0.20 / $10.00. Devin does not bill cache writes.
+  'swe-2.1': {
+    input: 0.5,
+    cacheRead: 0.05,
+    cacheWrite: 0,
+    output: 2.5,
+    // Ultrafast is a separate always-list-price SKU ($5 / $0.50 / $25): 10x the
+    // promotional standard rate now and 2.5x the post-promo standard rate.
+    ultrafastMultiplier: 10,
+    effectiveChanges: [
+      {
+        fromMs: Date.UTC(2027, 0, 31, 8),
+        input: 2.0,
+        cacheRead: 0.2,
+        cacheWrite: 0,
+        output: 10.0,
+        ultrafastMultiplier: 2.5,
+      },
+    ],
   },
 
   // Cursor Composer

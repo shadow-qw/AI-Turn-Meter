@@ -1062,9 +1062,10 @@ export class CodexAdapter {
         // Directory may not exist yet; poll fallback covers it
       }
     }
+    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
     this.timer = setInterval(() => {
       if (!this._stopped) this.scan({ maxRecentFiles: 12 }).catch(() => {});
-    }, 2000);
+    }, pollMs);
     this.timer.unref?.();
   }
 

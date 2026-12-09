@@ -323,3 +323,91 @@ test('Devin parser reassembles a turn that straddles a mid-turn compaction', () 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test('Devin parser globally dedupes snapshot copies and keeps compacted off-chain usage once', () => {
+  const root = mkdtempSync(join(tmpdir(), 'atm-devin-snapshot-dedupe-'));
+  try {
+    const dbPath = join(root, 'sessions.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE sessions(
+        id TEXT PRIMARY KEY, working_directory TEXT, model TEXT, main_chain_id INTEGER,
+        created_at INTEGER, last_activity_at INTEGER, title TEXT
+      );
+      CREATE TABLE message_nodes(
+        row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT, node_id INTEGER, parent_node_id INTEGER, created_at INTEGER,
+        chat_message TEXT, metadata TEXT,
+        UNIQUE(session_id,node_id)
+      );
+    `);
+    db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?,?,?)').run(
+      's1', '/tmp/work', 'swe-2-1-xhigh', 12, 990, 1000, 'snapshot session'
+    );
+    const ins = db.prepare('INSERT INTO message_nodes(session_id,node_id,parent_node_id,created_at,chat_message,metadata) VALUES(?,?,?,?,?,NULL)');
+    const user = (nodeId, parent, text, messageId, createdSec) => ins.run(
+      's1', nodeId, parent, createdSec,
+      JSON.stringify({ role: 'user', content: text, message_id: messageId, metadata: { is_user_input: true } })
+    );
+    const usage = (input, output) => ({
+      input_tokens: input,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: output,
+      total_time_ms: 1000,
+      ttft_ms: 100,
+    });
+    ins.run('s1', 3, null, 992, JSON.stringify({ role: 'system', content: 'boot', metadata: {} }));
+    user(4, 3, 'first prompt', 'm-1', 993);
+    ins.run('s1', ...assistant(5, 4, 'snap-r1', usage(100, 100), 'first original', 994));
+    // Re-anchor of the same logical input: the copied r1 response must not be counted again.
+    user(6, 5, 'first prompt', 'm-1', 995);
+    ins.run('s1', ...assistant(7, 6, 'snap-r1', usage(100, 100), 'first copied', 996));
+    ins.run('s1', ...assistant(8, 7, 'snap-r2', usage(200, 200), 'first continued', 997));
+    // A later input carries another snapshot of the earlier history. Those copies must not move
+    // r1/r2 into the second turn; only genuinely new r3 belongs there.
+    user(9, 8, 'second prompt', 'm-2', 998);
+    ins.run('s1', ...assistant(10, 9, 'snap-r1', usage(100, 100), 'first recopied', 999));
+    ins.run('s1', ...assistant(11, 10, 'snap-r2', usage(200, 200), 'continued recopied', 1000));
+    ins.run('s1', ...assistant(12, 11, 'snap-r3', usage(50, 50), 'second answer', 1001));
+    db.close();
+
+    const readDb = new DatabaseSync(dbPath, { readOnly: true });
+    const turns = parseDevinSessionsDatabase(readDb, { maxRecentSessions: 10 });
+    readDb.close();
+    assert.equal(turns.length, 2);
+    assert.equal(turns[0].turnUid, 'devin:s1:u4');
+    assert.equal(turns[0].callCount, 2);
+    assert.equal(turns[0].totalInputTokens, 300);
+    assert.equal(turns[0].outputTokens, 300);
+    assert.equal(turns[1].turnUid, 'devin:s1:u9');
+    assert.equal(turns[1].callCount, 1);
+    assert.equal(turns[1].totalInputTokens, 50);
+    assert.equal(turns[1].outputTokens, 50);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('DevinAdapter full scan prunes obsolete parser-era Devin turns', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'atm-devin-prune-'));
+  try {
+    makeFixture(root);
+    mkdirSync(join(root, 'state'), { recursive: true });
+    const store = new TurnStore(join(root, 'state', 'meter.db'));
+    const adapter = new DevinAdapter({ store, devinRoot: root, isEnabled: () => true });
+    const probeDb = new DatabaseSync(join(root, 'sessions.db'), { readOnly: true });
+    const probeTurns = parseDevinSessionsDatabase(probeDb, { maxRecentSessions: Infinity });
+    probeDb.close();
+    store.upsertTurn({ ...probeTurns[0], turnUid: 'devin:s1:u999' });
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM turns WHERE tool='devin'").get().n, 1);
+    await adapter.scan({ maxRecentSessions: Infinity });
+    adapter.stop();
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM turns WHERE turn_uid='devin:s1:u999'").get().n, 0);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM turns WHERE tool='devin'").get().n, probeTurns.length);
+    store.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

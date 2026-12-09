@@ -29,7 +29,7 @@ import {
   resolveAppPaths,
 } from '../src/apps.mjs';
 import { formatTokens, formatTps } from '../src/format.mjs';
-import { AUTH_TOKEN_HEADER, defaultTokenPath, readDaemonToken } from '../src/auth.mjs';
+import { AUTH_TOKEN_HEADER, defaultTokenPath, readDaemonToken, readIngestToken } from '../src/auth.mjs';
 import { normalizeProxyUrl, resolveClaudeProxyConfig } from '../src/net.mjs';
 import {
   applyLocalSshConfig,
@@ -877,8 +877,9 @@ async function cmdFingerprint(flags, jsonMode = false) {
 }
 
 function cmdSshInfo(host = '<remote-host>', jsonMode = false) {
-  const remoteHooks = buildRemoteHooksConfig(PORT);
-  const oneLiner = buildRemoteSshOneLiner(host, { port: PORT });
+  const ingestToken = readIngestToken();
+  const remoteHooks = buildRemoteHooksConfig(PORT, { token: ingestToken });
+  const oneLiner = buildRemoteSshOneLiner(host, { port: PORT, token: ingestToken });
   if (jsonMode) {
     console.log(JSON.stringify({ host, port: PORT, remoteHooks, oneLiner }));
     return;
@@ -902,7 +903,7 @@ function cmdSshApply(host, flags, dryRun = false, jsonMode = false) {
   const localRes = applyLocalSshConfig(host, { port: PORT, dryRun });
   let remoteRes = null;
   if (flags.includes('--remote') && !dryRun) {
-    remoteRes = applyRemoteCursorHooks(host, { port: PORT });
+    remoteRes = applyRemoteCursorHooks(host, { port: PORT, token: readIngestToken() });
   }
   if (jsonMode) {
     console.log(JSON.stringify({ ok: true, local: localRes, remote: remoteRes }));
