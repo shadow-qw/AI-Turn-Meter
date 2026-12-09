@@ -114,6 +114,7 @@ final class MeterViewModel: ObservableObject {
   @Published var claudeQuotaEnabled: Bool = false
   @Published var costBudgetDailyUsd: Double = 0
   @Published var costBudgetWeeklyUsd: Double = 0
+  @Published var quotaRefreshSecs: Double = 0
   @Published var claudeProxyUrl: String = ""
   @Published var effectiveClaudeProxyUrl: String? = nil
   @Published var claudeProxySource: String = "none"
@@ -1316,6 +1317,10 @@ export default {
     evaluateCostBudgetAlerts()
   }
 
+  func setQuotaRefreshSecs(_ secs: Double) {
+    postConfig(["quotaRefreshSecs": secs >= 5 ? secs : NSNull()], quietBanner: true)
+  }
+
   func setCostBudgets(dailyUsd: Double, weeklyUsd: Double) {
     let body: [String: Any] = [
       "costBudgetDailyUsd": dailyUsd > 0 ? dailyUsd : NSNull(),
@@ -1693,6 +1698,8 @@ export default {
     if self.costBudgetDailyUsd != nextDailyBudget { self.costBudgetDailyUsd = nextDailyBudget }
     let nextWeeklyBudget = cfg.costBudgetWeeklyUsd ?? 0
     if self.costBudgetWeeklyUsd != nextWeeklyBudget { self.costBudgetWeeklyUsd = nextWeeklyBudget }
+    let nextRefreshSecs = cfg.quotaRefreshSecs ?? 0
+    if self.quotaRefreshSecs != nextRefreshSecs { self.quotaRefreshSecs = nextRefreshSecs }
     if let hasClaude = cfg.hasClaudeCookie {
       if self.hasClaudeCookie != hasClaude { self.hasClaudeCookie = hasClaude }
       if self.claudeQuotaEnabled && !hasClaude && !didTryRestoreClaudeWebCookie && !busy && !runtime.runningFromDmg {

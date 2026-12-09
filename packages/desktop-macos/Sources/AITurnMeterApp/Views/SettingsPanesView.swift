@@ -1493,6 +1493,20 @@ struct GeneralSettingsPaneView: View {
   @State private var budgetDailyText: String = ""
   @State private var budgetWeeklyText: String = ""
   @State private var budgetFieldsLoaded: Bool = false
+  @State private var quotaRefreshText: String = ""
+  @State private var quotaRefreshLoaded: Bool = false
+
+  private func syncQuotaRefreshField(vm: MeterViewModel) {
+    if !quotaRefreshLoaded {
+      quotaRefreshText = vm.quotaRefreshSecs > 0 ? String(Int(vm.quotaRefreshSecs)) : ""
+      quotaRefreshLoaded = true
+    }
+  }
+
+  private func saveQuotaRefresh() {
+    let secs = Double(quotaRefreshText.trimmingCharacters(in: .whitespaces)) ?? 0
+    vm.setQuotaRefreshSecs(secs)
+  }
 
   private func syncBudgetFields(vm: MeterViewModel) {
     if !budgetFieldsLoaded {
@@ -1635,6 +1649,25 @@ struct GeneralSettingsPaneView: View {
           .padding(.horizontal, 14)
           .padding(.vertical, 8)
           .onAppear { syncBudgetFields(vm: vm) }
+
+          Divider().padding(.leading, 14)
+          HStack(spacing: 10) {
+            Text("配额刷新间隔 (秒)")
+              .font(.system(size: 12.5))
+            Spacer()
+            TextField("45", text: $quotaRefreshText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 62)
+              .font(.system(size: 11.5))
+              .onSubmit { saveQuotaRefresh() }
+            Button("保存") { saveQuotaRefresh() }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+              .disabled(vm.busy)
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 8)
+          .onAppear { syncQuotaRefreshField(vm: vm) }
         }
 
         SettingsGroupCard {

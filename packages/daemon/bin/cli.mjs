@@ -842,6 +842,50 @@ async function cmdSearch(flags, jsonMode = false) {
   if (body.nextCursor) console.log(`-- 更多结果: 追加 --cursor=${body.nextCursor}`);
 }
 
+
+async function cmdStatusline(flags, jsonMode = false) {
+  let usage = null;
+  try {
+    const qs = new URLSearchParams({ days: '1' });
+    const res = await fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
+      signal: AbortSignal.timeout(2000),
+      headers: cliAuthHeaders(),
+    });
+    if (res.ok) usage = await res.json();
+  } catch {}
+  if (!usage) {
+    ensureSqliteRuntime();
+    const { TurnStore } = await import('../src/store.mjs');
+    const store = new TurnStore(undefined, { allowIngestReset: false });
+    try {
+      usage = store.getUsageSummary({ days: 1 });
+    } finally {
+      store.close();
+    }
+  }
+  const cost = usage?.totals?.estimatedCostUsd;
+  const turns = usage?.totals?.turnCount ?? 0;
+  const outTok = usage?.totals?.outputTokens ?? 0;
+  const compactTokens = (n) => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+    return String(n);
+  };
+  let quotaText = '';
+  const allCard = usage?.cards?.all;
+  const win = Array.isArray(allCard?.quotaWindows) ? allCard.quotaWindows[0] : null;
+  if (win && Number.isFinite(win.remainingPct)) {
+    quotaText = ` | ${Math.round(win.remainingPct)}% left`;
+  }
+  const costText = typeof cost === 'number' ? `$${cost.toFixed(2)}` : '$-';
+  const line = `AI ${costText}/today | ${turns} turns | out ${compactTokens(outTok)}${quotaText}`;
+  if (jsonMode) {
+    console.log(JSON.stringify({ costUsd: cost ?? null, turns, outputTokens: outTok, quotaRemainingPct: win?.remainingPct ?? null, text: line }));
+  } else {
+    console.log(line);
+  }
+}
+
 async function cmdFingerprint(flags, jsonMode = false) {
   const getVal = (prefix) => {
     const f = flags.find((a) => a.startsWith(prefix));
@@ -1287,6 +1331,8 @@ async function main() {
     await cmdCost(flags, jsonMode);
   } else if (cmd === 'search') {
     await cmdSearch(flags, jsonMode);
+  } else if (cmd === 'statusline') {
+    await cmdStatusline(flags, jsonMode);
   } else if (cmd === 'receipt') {
     await cmdReceipt(flags, jsonMode);
   } else if (cmd === 'fingerprint') {

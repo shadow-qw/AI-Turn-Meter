@@ -674,6 +674,8 @@ public struct UsageSummaryResponse: Decodable {
   public let externalProviders: [ExternalProviderMeta]?
   public let providersDir: String?
   public let costBudgets: CostBudgetsSnapshot?
+  public let quotaPartial: Bool?
+  public let quotaFetchedAtMs: Double?
 
   public init(
     days: Int = 7,
@@ -688,7 +690,9 @@ public struct UsageSummaryResponse: Decodable {
     cards: [String: CodexBarCardSnapshot]? = nil,
     externalProviders: [ExternalProviderMeta]? = nil,
     providersDir: String? = nil,
-    costBudgets: CostBudgetsSnapshot? = nil
+    costBudgets: CostBudgetsSnapshot? = nil,
+    quotaPartial: Bool? = nil,
+    quotaFetchedAtMs: Double? = nil
   ) {
     self.days = days
     self.tool = tool
@@ -703,6 +707,8 @@ public struct UsageSummaryResponse: Decodable {
     self.externalProviders = externalProviders
     self.providersDir = providersDir
     self.costBudgets = costBudgets
+    self.quotaPartial = quotaPartial
+    self.quotaFetchedAtMs = quotaFetchedAtMs
   }
 }
 

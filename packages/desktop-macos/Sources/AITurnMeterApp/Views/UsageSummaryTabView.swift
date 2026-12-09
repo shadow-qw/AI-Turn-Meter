@@ -92,6 +92,19 @@ struct UsageSummaryTabView: View {
           }
           .buttonStyle(.borderless)
           .help("刷新")
+          .accessibilityLabel("刷新用量统计")
+        }
+
+        if vm.usageData?.quotaPartial == true {
+          HStack(spacing: 3) {
+            Circle()
+              .fill(Color.orange)
+              .frame(width: 5, height: 5)
+            Text("配额后台刷新中")
+              .font(.system(size: 10))
+              .foregroundColor(.secondary)
+          }
+          .help("部分提供商配额尚未返回，显示的是最近可用数据")
         }
 
         Button("导出") {
