@@ -739,6 +739,30 @@ export function createMeterServer({
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/v1/turns/search') {
+      const parseMs = (raw) => {
+        if (!raw) return null;
+        const asNum = Number(raw);
+        if (Number.isFinite(asNum) && asNum > 0) return asNum;
+        const parsed = Date.parse(raw);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
+      const result = store.searchTurns({
+        q: url.searchParams.get('q'),
+        tool: normalizeToolParam(url.searchParams.get('tool')),
+        model: url.searchParams.get('model'),
+        workspace: url.searchParams.get('workspace'),
+        fromMs: parseMs(url.searchParams.get('from')),
+        toMs: parseMs(url.searchParams.get('to')),
+        limit: Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(200, parsedLimit) : 50,
+        cursor: url.searchParams.get('cursor'),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/v1/sessions') {
       const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 10));
       const tool = normalizeToolParam(url.searchParams.get('tool'));
@@ -777,10 +801,13 @@ export function createMeterServer({
         const withQuotaBudget = (promise) => {
           let timer = null;
           const timeout = new Promise((resolve) => {
-            timer = setTimeout(() => resolve(null), quotaBudgetMs);
+            timer = setTimeout(() => resolve({ value: null, timedOut: true }), quotaBudgetMs);
             timer.unref?.();
           });
-          return Promise.race([promise.catch(() => null), timeout]).finally(() => clearTimeout(timer));
+          return Promise.race([
+            promise.then((value) => ({ value, timedOut: false })).catch(() => ({ value: null, timedOut: false })),
+            timeout,
+          ]).finally(() => clearTimeout(timer));
         };
         const [quotasByTool, externalData] = await Promise.all([
           enableQuotaProbe
@@ -800,12 +827,17 @@ export function createMeterServer({
           days,
           tool,
           nowMs,
-          quotasByTool,
+          quotasByTool: quotasByTool?.value ?? quotasByTool,
           enabledTools: config.tools,
-          externalData,
+          externalData: externalData?.value ?? externalData,
           sessionTitles,
         });
-        const usageBody = JSON.stringify({ ...usageSummary, pricing: pricingMeta });
+        const usageBody = JSON.stringify({
+          ...usageSummary,
+          pricing: pricingMeta,
+          quotaPartial: Boolean(quotasByTool?.timedOut) || Boolean(externalData?.timedOut),
+          quotaFetchedAtMs: nowMs,
+        });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(usageBody);
       };

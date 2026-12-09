@@ -2001,6 +2001,79 @@ export class TurnStore {
     return this.batchEnrichRows(rows);
   }
 
+  searchTurns(...args) {
+    return this._measureSqliteOperation(
+      'searchTurns',
+      () => this._searchTurnsInternal(...args),
+      (result) => ({ rows: result?.turns?.length ?? 0 })
+    );
+  }
+
+  /**
+   * Full-history server-side search with keyset pagination.
+   * cursor format: `${completedAtMs}:${turnUid}` from the last row of the previous page.
+   */
+  _searchTurnsInternal({
+    q = null,
+    tool = null,
+    model = null,
+    workspace = null,
+    fromMs = null,
+    toMs = null,
+    limit = 50,
+    cursor = null,
+  } = {}) {
+    const clauses = [];
+    const params = [];
+    if (typeof tool === 'string' && tool.trim() && tool.trim() !== 'all') {
+      clauses.push('tool = ?');
+      params.push(tool.trim());
+    }
+    if (typeof model === 'string' && model.trim()) {
+      clauses.push('model LIKE ?');
+      params.push(`%${model.trim()}%`);
+    }
+    if (typeof workspace === 'string' && workspace.trim()) {
+      clauses.push('workspace_path LIKE ?');
+      params.push(`%${workspace.trim()}%`);
+    }
+    if (typeof q === 'string' && q.trim()) {
+      const like = `%${q.trim()}%`;
+      clauses.push('(model LIKE ? OR workspace_path LIKE ? OR reply_preview LIKE ? OR session_id LIKE ? OR turn_id LIKE ?)');
+      params.push(like, like, like, like, like);
+    }
+    if (Number.isFinite(fromMs)) {
+      clauses.push('completed_at_ms >= ?');
+      params.push(Math.trunc(fromMs));
+    }
+    if (Number.isFinite(toMs)) {
+      clauses.push('completed_at_ms <= ?');
+      params.push(Math.trunc(toMs));
+    }
+    if (typeof cursor === 'string' && cursor.includes(':')) {
+      const sep = cursor.indexOf(':');
+      const cursorMs = Number(cursor.slice(0, sep));
+      const cursorUid = cursor.slice(sep + 1);
+      if (Number.isFinite(cursorMs) && cursorUid) {
+        clauses.push('(completed_at_ms < ? OR (completed_at_ms = ? AND turn_uid < ?))');
+        params.push(Math.trunc(cursorMs), Math.trunc(cursorMs), cursorUid);
+      }
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const pageLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+    const rows = this.db
+      .prepare(`SELECT * FROM turns ${whereSql} ORDER BY completed_at_ms DESC, turn_uid DESC LIMIT ?`)
+      .all(...params, pageLimit + 1);
+    const hasMore = rows.length > pageLimit;
+    const pageRows = hasMore ? rows.slice(0, pageLimit) : rows;
+    const enriched = this.batchEnrichRows(pageRows);
+    const last = pageRows[pageRows.length - 1];
+    return {
+      turns: enriched,
+      nextCursor: hasMore && last ? `${last.completed_at_ms}:${last.turn_uid}` : null,
+    };
+  }
+
   getTurnsByUid(...args) {
     return this._measureSqliteOperation(
       'getTurnsByUid',

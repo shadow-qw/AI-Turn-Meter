@@ -30,6 +30,11 @@ import {
 } from '../src/apps.mjs';
 import { formatTokens, formatTps } from '../src/format.mjs';
 import { AUTH_TOKEN_HEADER, defaultTokenPath, readDaemonToken, readIngestToken } from '../src/auth.mjs';
+
+function cliAuthHeaders() {
+  const token = readDaemonToken();
+  return token ? { [AUTH_TOKEN_HEADER]: token } : {};
+}
 import { normalizeProxyUrl, resolveClaudeProxyConfig } from '../src/net.mjs';
 import {
   applyLocalSshConfig,
@@ -176,13 +181,13 @@ Usage:
 async function cmdStatus(jsonMode = false) {
   let snapshot = null;
   try {
-    const res = await fetch(`http://127.0.0.1:${PORT}/v1/apps?refresh=1`, { signal: AbortSignal.timeout(4000) });
+    const res = await fetch(`http://127.0.0.1:${PORT}/v1/apps?refresh=1`, { signal: AbortSignal.timeout(4000), headers: cliAuthHeaders() });
     if (res.ok) snapshot = await res.json();
   } catch {}
   let state = snapshot?.state ?? null;
   if (!snapshot) {
     try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/v1/state`, { signal: AbortSignal.timeout(1500) });
+      const res = await fetch(`http://127.0.0.1:${PORT}/v1/state`, { signal: AbortSignal.timeout(1500), headers: cliAuthHeaders() });
       if (res.ok) state = await res.json();
     } catch {}
   }
@@ -636,6 +641,7 @@ async function cmdCost(flags, jsonMode = false) {
     if (tool) qs.set('tool', tool);
     const res = await fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
       signal: AbortSignal.timeout(2000),
+      headers: cliAuthHeaders(),
     });
     if (res.ok) usage = await res.json();
   } catch {}
@@ -720,6 +726,7 @@ async function cmdReceipt(flags, jsonMode = false) {
     if (tool) qs.set('tool', tool);
     const res = await fetch(`http://127.0.0.1:${PORT}/v1/receipt?${qs.toString()}`, {
       signal: AbortSignal.timeout(2500),
+      headers: cliAuthHeaders(),
     });
     if (res.ok) receipt = await res.json();
   } catch {}
@@ -783,6 +790,56 @@ export function formatFingerprintOutput(out) {
     }
   }
   return lines;
+}
+
+
+async function cmdSearch(flags, jsonMode = false) {
+  const getVal = (prefix) => {
+    const f = flags.find((a) => a.startsWith(prefix));
+    return f ? f.slice(prefix.length).trim() : '';
+  };
+  const qs = new URLSearchParams();
+  for (const [key, flag] of [['q', '--q='], ['tool', '--tool='], ['model', '--model='], ['workspace', '--workspace='], ['from', '--from='], ['to', '--to='], ['cursor', '--cursor=']]) {
+    const v = getVal(flag);
+    if (v) qs.set(key, v);
+  }
+  qs.set('limit', getVal('--limit=') || '30');
+  let body = null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${PORT}/v1/turns/search?${qs.toString()}`, {
+      signal: AbortSignal.timeout(5000),
+      headers: cliAuthHeaders(),
+    });
+    if (res.ok) body = await res.json();
+  } catch {}
+  if (!body) {
+    ensureSqliteRuntime();
+    const { TurnStore } = await import('../src/store.mjs');
+    const store = new TurnStore(undefined, { allowIngestReset: false });
+    try {
+      body = store.searchTurns({
+        q: getVal('--q=') || null,
+        tool: getVal('--tool=') || null,
+        model: getVal('--model=') || null,
+        workspace: getVal('--workspace=') || null,
+        limit: Number(qs.get('limit')) || 30,
+        cursor: getVal('--cursor=') || null,
+      });
+    } finally {
+      store.close();
+    }
+  }
+  if (jsonMode) {
+    console.log(JSON.stringify(body, null, 2));
+    return;
+  }
+  for (const t of body.turns || []) {
+    const when = t.completedAtMs ? new Date(t.completedAtMs).toISOString().slice(0, 16).replace('T', ' ') : '-';
+    const cost = typeof t.costUsd === 'number' ? ` $${t.costUsd.toFixed(4)}` : '';
+    const ws = t.workspacePath ? ` ${t.workspacePath}` : '';
+    console.log(`${when} [${t.tool}] ${t.model || '-'} in=${t.totalInputTokens ?? 0} out=${t.outputTokens ?? 0}${cost}${ws}`);
+  }
+  if (body.nextCursor) console.log(`-- 更多结果: 追加 --cursor=${body.nextCursor}`);
 }
 
 async function cmdFingerprint(flags, jsonMode = false) {
@@ -1228,6 +1285,8 @@ async function main() {
     await cmdProviders(posArgs, flags, jsonMode);
   } else if (cmd === 'cost') {
     await cmdCost(flags, jsonMode);
+  } else if (cmd === 'search') {
+    await cmdSearch(flags, jsonMode);
   } else if (cmd === 'receipt') {
     await cmdReceipt(flags, jsonMode);
   } else if (cmd === 'fingerprint') {
