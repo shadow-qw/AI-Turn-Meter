@@ -1,453 +1,20 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { MODEL_PRICING_PER_M, PRICING_DATA_SOURCE, PRICING_DATA_VERSION } from './pricing-data.mjs';
 
-/**
- * USD per 1M tokens. Rates mirror public API list prices and CodexBar CostUsagePricing.
- * `thresholdTokens` indicates per-request input size above which long-context rates apply.
- */
-const MODEL_PRICING_PER_M = {
-  // OpenAI / Codex
-  'gpt-6.2-sol': {
-    input: 2.0,
-    cacheRead: 0.1,
-    cacheWrite: 2.5,
-    output: 10.0,
-    thresholdTokens: 272_000,
-    above: { input: 4.0, cacheRead: 0.2, cacheWrite: 5.0, output: 15.0 },
-    fastMultiplier: 2,
-    ultrafastMultiplier: 3,
-  },
-  'gpt-6.2-astra': {
-    input: 8.0,
-    cacheRead: 0.4,
-    cacheWrite: 10.0,
-    output: 40.0,
-    thresholdTokens: 272_000,
-    above: { input: 16.0, cacheRead: 0.8, cacheWrite: 20.0, output: 60.0 },
-    fastMultiplier: 2,
-    ultrafastMultiplier: 3,
-  },
-  'gpt-6.1-sol': {
-    input: 2.0,
-    cacheRead: 0.1,
-    cacheWrite: 2.5,
-    output: 10.0,
-    thresholdTokens: 272_000,
-    above: { input: 4.0, cacheRead: 0.2, cacheWrite: 5.0, output: 15.0 },
-    fastMultiplier: 2,
-    ultrafastMultiplier: 3,
-  },
-  'gpt-6.1-terra': {
-    input: 1.0,
-    cacheRead: 0.05,
-    cacheWrite: 1.25,
-    output: 5.0,
-    thresholdTokens: 272_000,
-    above: { input: 2.0, cacheRead: 0.1, cacheWrite: 2.5, output: 7.5 },
-    fastMultiplier: 2,
-  },
-  'gpt-6-astra': {
-    input: 10.0,
-    cacheRead: 1.0,
-    cacheWrite: 12.5,
-    output: 50.0,
-    thresholdTokens: 272_000,
-    above: { input: 20.0, cacheRead: 2.0, cacheWrite: 25.0, output: 75.0 },
-    fastMultiplier: 2,
-  },
-  'gpt-6-sol': {
-    input: 2.0,
-    cacheRead: 0.2,
-    cacheWrite: 2.5,
-    output: 10.0,
-    thresholdTokens: 272_000,
-    above: { input: 4.0, cacheRead: 0.4, cacheWrite: 5.0, output: 15.0 },
-    fastMultiplier: 2,
-  },
-  'gpt-6-luna': {
-    input: 0.1,
-    cacheRead: 0.01,
-    cacheWrite: 0.125,
-    output: 0.5,
-    thresholdTokens: 272_000,
-    above: { input: 0.2, cacheRead: 0.02, cacheWrite: 0.25, output: 0.75 },
-    fastMultiplier: 2,
-  },
-  'gpt-5.6-sol': {
-    input: 4.0,
-    cacheRead: 0.4,
-    cacheWrite: 5.0,
-    output: 20.0,
-    thresholdTokens: 272_000,
-    above: { input: 8.0, cacheRead: 0.8, cacheWrite: 10.0, output: 30.0 },
-    fastMultiplier: 2,
-  },
-  'gpt-5.6-terra': {
-    input: 2.0,
-    cacheRead: 0.2,
-    cacheWrite: 2.5,
-    output: 12.0,
-    thresholdTokens: 272_000,
-    above: { input: 4.0, cacheRead: 0.4, cacheWrite: 5.0, output: 18.0 },
-    fastMultiplier: 2,
-  },
-  'gpt-5.6-luna': {
-    input: 0.2,
-    cacheRead: 0.02,
-    cacheWrite: 0.25,
-    output: 1.2,
-    thresholdTokens: 272_000,
-    above: { input: 0.4, cacheRead: 0.04, cacheWrite: 0.5, output: 1.8 },
-    fastMultiplier: 2,
-  },
-  'gpt-5.6-cyber': { input: 12.5, cacheRead: 1.25, cacheWrite: 15.625, output: 75.0, fastMultiplier: 2 },
-  'gpt-5.5-cyber': { input: 12.5, cacheRead: 1.25, output: 75.0 },
-  'gpt-5.5': {
-    input: 5.0,
-    cacheRead: 0.5,
-    output: 30.0,
-    thresholdTokens: 272_000,
-    above: { input: 10.0, cacheRead: 1.0, output: 45.0 },
-    fastMultiplier: 2,
-  },
-  'gpt-5.5-pro': {
-    input: 30.0,
-    output: 180.0,
-    thresholdTokens: 272_000,
-    above: { input: 60.0, output: 270.0 },
-  },
-  'gpt-5.4': {
-    input: 2.5,
-    cacheRead: 0.25,
-    output: 15.0,
-    thresholdTokens: 272_000,
-    above: { input: 5.0, cacheRead: 0.5, output: 22.5 },
-    fastMultiplier: 2,
-  },
-  'gpt-5.4-pro': {
-    input: 30.0,
-    output: 180.0,
-    thresholdTokens: 272_000,
-    above: { input: 60.0, output: 270.0 },
-  },
-  'gpt-5.4-mini': { input: 0.75, cacheRead: 0.075, output: 4.5 },
-  'gpt-5.4-nano': { input: 0.2, cacheRead: 0.02, output: 1.25 },
-  'gpt-5.3-codex': { input: 1.75, cacheRead: 0.175, output: 14.0, fastMultiplier: 2 },
-  'gpt-5.3': { input: 1.75, cacheRead: 0.175, output: 14.0, fastMultiplier: 2 },
-  'gpt-5.4-codex': { input: 2.5, cacheRead: 0.25, output: 15.0, fastMultiplier: 2 },
-  'gpt-5.3-codex-spark': { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
-  'gpt-5.2': { input: 1.75, cacheRead: 0.175, output: 14.0, fastMultiplier: 2 },
-  'gpt-5.2-codex': { input: 1.75, cacheRead: 0.175, output: 14.0, fastMultiplier: 2 },
-  'gpt-5.1': { input: 1.25, cacheRead: 0.125, output: 10.0, fastMultiplier: 2 },
-  'gpt-5.1-codex': { input: 1.25, cacheRead: 0.125, output: 10.0, fastMultiplier: 2 },
-  'gpt-5.1-codex-max': { input: 1.25, cacheRead: 0.125, output: 10.0 },
-  'gpt-5.1-codex-mini': { input: 0.25, cacheRead: 0.025, output: 2.0 },
-  'gpt-5': { input: 1.25, cacheRead: 0.125, output: 10.0, fastMultiplier: 2 },
-  'gpt-5-pro': { input: 15.0, output: 120.0 },
-  'gpt-5-codex': { input: 1.25, cacheRead: 0.125, output: 10.0 },
-  'gpt-5-mini': { input: 0.25, cacheRead: 0.025, output: 2.0 },
-  'gpt-5-nano': { input: 0.05, cacheRead: 0.005, output: 0.4 },
-  'gpt-6-mini': { input: 0.25, cacheRead: 0.025, cacheWrite: 0.3, output: 2.0 },
-  'gpt-6.1-mini': { input: 0.25, cacheRead: 0.025, cacheWrite: 0.3, output: 2.0 },
-  'gpt-6.2-mini': { input: 0.25, cacheRead: 0.025, cacheWrite: 0.3, output: 2.0 },
-  'gpt-6-nano': { input: 0.05, cacheRead: 0.005, cacheWrite: 0.0625, output: 0.4 },
-  'gpt-4.1': { input: 2.0, cacheRead: 0.5, output: 8.0 },
-  'gpt-4.1-mini': { input: 0.4, cacheRead: 0.1, output: 1.6 },
-  'gpt-4.1-nano': { input: 0.1, cacheRead: 0.025, output: 0.4 },
-  'gpt-4o': { input: 2.5, cacheRead: 1.25, output: 10.0 },
-  'gpt-4o-mini': { input: 0.15, cacheRead: 0.075, output: 0.6 },
-  o3: { input: 2.0, cacheRead: 0.5, output: 8.0 },
-  'o3-pro': { input: 20.0, cacheRead: 5.0, output: 80.0 },
-  'o3-mini': { input: 1.1, cacheRead: 0.55, output: 4.4 },
-  'o4-mini': { input: 1.1, cacheRead: 0.275, output: 4.4 },
-  'codex-mini-latest': { input: 1.5, cacheRead: 0.375, output: 6.0 },
-  'codex-auto-review': { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
 
-  // Google / Antigravity
-  'gemini-4-neon': { input: 3.0, cacheRead: 0.15, output: 15.0 },
-  'gemini-4-hydrogen': { input: 1.5, cacheRead: 0.075, output: 7.5 },
-  'gemini-4-carbon': {
-    input: 2.0,
-    cacheRead: 0.1,
-    output: 10.0,
-    effectiveChanges: [{ fromMs: Date.UTC(2026, 11, 1), input: 4.0, cacheRead: 0.2, output: 20.0 }],
-  },
-  'gemini-4-argon': {
-    input: 2.0,
-    cacheRead: 0.1,
-    output: 10.0,
-    effectiveChanges: [{ fromMs: Date.UTC(2026, 11, 1), input: 4.0, cacheRead: 0.2, output: 20.0 }],
-  },
-  'gemini-4-argon-trial': {
-    input: 2.0,
-    cacheRead: 0.1,
-    output: 10.0,
-    effectiveChanges: [{ fromMs: Date.UTC(2026, 11, 1), input: 4.0, cacheRead: 0.2, output: 20.0 }],
-  },
-  // Gemini 3.6 / 3.8 Flash: aistudio.google.com/docs/pricing (checked 2026-11-27) lists $0.75 / $0.075 / $3.75
-  // through 2026-12-31 and $1.50 / $0.15 / $7.50 from 2027-01-01. Antigravity reports the 3.8 Flash
-  // variant as gemini-3.8-flash-n ("Gemini 3.8 Flash" in gen_metadata display names).
-  'gemini-3.8-flash': {
-    input: 0.75,
-    cacheRead: 0.075,
-    output: 3.75,
-    effectiveChanges: [{ fromMs: Date.UTC(2027, 0, 1), input: 1.5, cacheRead: 0.15, output: 7.5 }],
-  },
-  'gemini-3.8-flash-n': {
-    input: 0.75,
-    cacheRead: 0.075,
-    output: 3.75,
-    effectiveChanges: [{ fromMs: Date.UTC(2027, 0, 1), input: 1.5, cacheRead: 0.15, output: 7.5 }],
-  },
-  'gemini-3.6-flash': {
-    input: 0.75,
-    cacheRead: 0.075,
-    output: 3.75,
-    effectiveChanges: [{ fromMs: Date.UTC(2027, 0, 1), input: 1.5, cacheRead: 0.15, output: 7.5 }],
-  },
-  // Gemini 3 Flash (gemini-3-flash-preview): $0.50 / $0.05 / $3.00.
-  'gemini-3-flash-preview': { input: 0.5, cacheRead: 0.05, output: 3.0 },
-  // Gemini 3.5 Flash is retired from the pricing page; rate from models.dev / LiteLLM.
-  'gemini-3.5-flash': { input: 1.5, cacheRead: 0.15, output: 9.0 },
-  'gemini-3.1-pro': {
-    input: 2.0,
-    cacheRead: 0.2,
-    output: 12.0,
-    thresholdTokens: 200_000,
-    above: { input: 4.0, cacheRead: 0.4, output: 18.0 },
-  },
-  'gemini-3.1-pro-preview': {
-    input: 2.0,
-    cacheRead: 0.2,
-    output: 12.0,
-    thresholdTokens: 200_000,
-    above: { input: 4.0, cacheRead: 0.4, output: 18.0 },
-  },
-  'gemini-2.5-pro': {
-    input: 1.25,
-    cacheRead: 0.125,
-    output: 10.0,
-    thresholdTokens: 200_000,
-    above: { input: 2.5, cacheRead: 0.25, output: 15.0 },
-  },
-  'gemini-2.5-flash': { input: 0.3, cacheRead: 0.03, output: 2.5 },
+export { PRICING_DATA_SOURCE, PRICING_DATA_VERSION };
 
-  // Anthropic Claude
-  'claude-opus-5.5': {
-    input: 4.0,
-    cacheRead: 0.2,
-    cacheWrite: 5.0,
-    cacheWrite1h: 8.0,
-    output: 20.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-opus-5-5-high': {
-    input: 4.0,
-    cacheRead: 0.2,
-    cacheWrite: 5.0,
-    cacheWrite1h: 8.0,
-    output: 20.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-opus-5': {
-    input: 5.0,
-    cacheRead: 0.5,
-    cacheWrite: 6.25,
-    cacheWrite1h: 10.0,
-    output: 25.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-opus-4.8': {
-    input: 5.0,
-    cacheRead: 0.5,
-    cacheWrite: 6.25,
-    cacheWrite1h: 10.0,
-    output: 25.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-opus-4.7': {
-    input: 5.0,
-    cacheRead: 0.5,
-    cacheWrite: 6.25,
-    cacheWrite1h: 10.0,
-    output: 25.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-opus-4.6': {
-    input: 5.0,
-    cacheRead: 0.5,
-    cacheWrite: 6.25,
-    cacheWrite1h: 10.0,
-    output: 25.0,
-    fastMultiplier: 6,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-opus-4.5': { input: 5.0, cacheRead: 0.5, cacheWrite: 6.25, cacheWrite1h: 10.0, output: 25.0 },
-  'claude-opus-4.1': { input: 15.0, cacheRead: 1.5, cacheWrite: 18.75, cacheWrite1h: 30.0, output: 75.0 },
-  'claude-opus-4': { input: 15.0, cacheRead: 1.5, cacheWrite: 18.75, cacheWrite1h: 30.0, output: 75.0 },
-  'claude-sonnet-5.5': {
-    input: 2.0,
-    cacheRead: 0.1,
-    cacheWrite: 2.5,
-    cacheWrite1h: 4.0,
-    output: 10.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-sonnet-5': {
-    input: 2.0,
-    cacheRead: 0.2,
-    cacheWrite: 2.5,
-    cacheWrite1h: 4.0,
-    output: 10.0,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-sonnet-4.6': {
-    input: 3.0,
-    cacheRead: 0.3,
-    cacheWrite: 3.75,
-    cacheWrite1h: 6.0,
-    output: 15.0,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-sonnet-4.5': {
-    input: 3.0,
-    cacheRead: 0.3,
-    cacheWrite: 3.75,
-    cacheWrite1h: 6.0,
-    output: 15.0,
-    thresholdTokens: 200_000,
-    above: { input: 6.0, cacheRead: 0.6, cacheWrite: 7.5, cacheWrite1h: 12.0, output: 22.5 },
-  },
-  'claude-sonnet-4': {
-    input: 3.0,
-    cacheRead: 0.3,
-    cacheWrite: 3.75,
-    cacheWrite1h: 6.0,
-    output: 15.0,
-    thresholdTokens: 200_000,
-    above: { input: 6.0, cacheRead: 0.6, cacheWrite: 7.5, cacheWrite1h: 12.0, output: 22.5 },
-  },
-  'claude-3.7-sonnet': { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6.0, output: 15.0 },
-  'claude-3-7-sonnet': { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6.0, output: 15.0 },
-  'claude-3.5-sonnet': { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6.0, output: 15.0 },
-  'claude-3-5-sonnet': { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6.0, output: 15.0 },
-  'claude-haiku-5.5': {
-    input: 0.1,
-    cacheRead: 0.01,
-    cacheWrite: 0.125,
-    cacheWrite1h: 0.2,
-    output: 0.5,
-    thresholdTokens: 100_000,
-    above: { input: 0.5, cacheRead: 0.05, cacheWrite: 0.625, cacheWrite1h: 1.0, output: 2.5 },
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-haiku-4.5': { input: 1.0, cacheRead: 0.1, cacheWrite: 1.25, cacheWrite1h: 2.0, output: 5.0 },
-  'claude-3.5-haiku': { input: 0.8, cacheRead: 0.08, cacheWrite: 1.0, cacheWrite1h: 1.6, output: 4.0 },
-  'claude-3-5-haiku': { input: 0.8, cacheRead: 0.08, cacheWrite: 1.0, cacheWrite1h: 1.6, output: 4.0 },
-  'claude-fable-5': {
-    input: 10.0,
-    cacheRead: 1.0,
-    cacheWrite: 12.5,
-    cacheWrite1h: 20.0,
-    output: 50.0,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-fable-5.1': {
-    input: 10.0,
-    cacheRead: 0.25,
-    cacheWrite: 12.5,
-    cacheWrite1h: 20.0,
-    output: 50.0,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-fable-5.2': {
-    input: 8.0,
-    cacheRead: 0.2,
-    cacheWrite: 10.0,
-    cacheWrite1h: 16.0,
-    output: 40.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-mythos-5': {
-    input: 10.0,
-    cacheRead: 1.0,
-    cacheWrite: 12.5,
-    cacheWrite1h: 20.0,
-    output: 50.0,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-mythos-5.1': {
-    input: 10.0,
-    cacheRead: 0.25,
-    cacheWrite: 12.5,
-    cacheWrite1h: 20.0,
-    output: 50.0,
-    regionalUsMultiplier: 1.1,
-  },
-  'claude-mythos-5.2': {
-    input: 8.0,
-    cacheRead: 0.2,
-    cacheWrite: 10.0,
-    cacheWrite1h: 16.0,
-    output: 40.0,
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-
-  // Cursor Composer
-  'composer-2.5': { input: 0.5, cacheRead: 0.2, output: 2.5 },
-  'composer-2.5-fast': { input: 3.0, cacheRead: 0.5, output: 15.0 },
-
-  // Other coding models
-  'kimi-k3.1-pro': { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },
-  'kimi-k3': { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },
-  k3: { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },
-  'deepseek-v4': { input: 0.27, cacheRead: 0.07, output: 1.1 },
-  'deepseek-v4-pro': { input: 0.55, cacheRead: 0.14, output: 2.19 },
-  'deepseek-flash-cyber': { input: 0.27, cacheRead: 0.07, output: 1.1 },
-  'deepseek-flash': { input: 0.27, cacheRead: 0.07, output: 1.1 },
-  'deepseek-v3': { input: 0.27, cacheRead: 0.07, output: 1.1 },
-  'deepseek-r1': { input: 0.55, cacheRead: 0.14, output: 2.19 },
-  'grok-4.7': {
-    input: 2.0,
-    cacheRead: 0.5,
-    output: 6.0,
-    thresholdTokens: 200_000,
-    above: { input: 4.0, cacheRead: 1.0, output: 12.0 },
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'grok-4.6': {
-    input: 2.0,
-    cacheRead: 0.5,
-    output: 6.0,
-    thresholdTokens: 200_000,
-    above: { input: 4.0, cacheRead: 1.0, output: 12.0 },
-    fastMultiplier: 2,
-    regionalUsMultiplier: 1.1,
-  },
-  'grok-4.5': { input: 2.0, cacheRead: 0.5, output: 6.0, fastMultiplier: 2 },
-  'grok-4': { input: 3.0, cacheRead: 0.75, output: 15.0 },
-  hy4: { input: 1.0, cacheRead: 0.25, output: 4.0 },
-  hy4std: { input: 1.0, cacheRead: 0.25, output: 4.0 },
-  'hy4-preview': { input: 1.0, cacheRead: 0.25, output: 4.0 },
-  'hy4-dev': { input: 1.0, cacheRead: 0.25, output: 4.0 },
-  'hy4-flash': { input: 0.2, cacheRead: 0.05, output: 0.8 },
-  hy3: { input: 0.2, cacheRead: 0.05, output: 0.8 },
-  'glm-5.3-flash': { input: 0.15, cacheRead: 0.03, output: 0.6 },
-  'glm-5.3': { input: 0.6, cacheRead: 0.12, output: 2.2 },
-  'glm-5.2': { input: 0.6, cacheRead: 0.12, output: 2.2 },
-  'glm-5.0': { input: 0.6, cacheRead: 0.12, output: 2.2 },
-  'glm-5v-turbo': { input: 0.2, cacheRead: 0.04, output: 0.8 },
-};
+export function getPricingDataMeta(customRates = null) {
+  const customModelCount = customRates && typeof customRates === 'object' ? Object.keys(customRates).length : 0;
+  return {
+    version: PRICING_DATA_VERSION,
+    source: PRICING_DATA_SOURCE,
+    builtInModelCount: Object.keys(MODEL_PRICING_PER_M).length,
+    customModelCount,
+  };
+}
 
 const MODEL_ALIASES = {
   'gpt-5.6': 'gpt-5.6-sol',
@@ -547,6 +114,8 @@ export function accumulateUsageBucket(bucketMap, call) {
   const m = normalizeBucketModel(call.model);
   const st = normalizeServiceTier(call.serviceTier);
   const geo = normalizeInferenceGeo(call.inferenceGeo);
+  const ms = toNonNegIntVal(call.activeMs);
+  const so = toNonNegIntVal(call.timedOutput);
   const key = `${m || ''}\0${st || ''}\0${geo || ''}\0${b}`;
 
   let bkt = bucketMap.get(key);
@@ -573,6 +142,10 @@ export function accumulateUsageBucket(bucketMap, call) {
   bkt.cw5 += cw5;
   bkt.cw1h += cw1h;
   bkt.out += out;
+  if (ms > 0 && so > 0) {
+    bkt.ms = (bkt.ms || 0) + ms;
+    bkt.so = (bkt.so || 0) + so;
+  }
 }
 
 export function finalizeUsageBuckets(bucketMap) {
@@ -617,6 +190,8 @@ export function sanitizeUsageBuckets(raw) {
     const m = normalizeBucketModel(item.m);
     const st = normalizeServiceTier(item.st);
     const geo = normalizeInferenceGeo(item.geo);
+    const ms = toNonNegIntVal(item.ms);
+    const so = toNonNegIntVal(item.so);
     const c = Math.max(1, toNonNegIntVal(item.c) || 1);
 
     outList.push({
@@ -631,6 +206,7 @@ export function sanitizeUsageBuckets(raw) {
       cw5,
       cw1h,
       out,
+      ...(ms > 0 && so > 0 ? { ms, so } : {}),
     });
   }
   if (outList.length === 0) return null;
@@ -666,12 +242,21 @@ export function loadCustomPricing(filePath = defaultCustomPricingPath()) {
         'cacheWrite1h',
         'fastMultiplier',
         'ultrafastMultiplier',
-        'usGeoMultiplier',
+        'batchMultiplier',
+        'regionalUsMultiplier',
         'thresholdTokens',
       ]) {
         if (typeof v[optKey] === 'number' && Number.isFinite(v[optKey]) && v[optKey] >= 0) {
           entry[optKey] = v[optKey];
         }
+      }
+      if (
+        entry.regionalUsMultiplier === undefined &&
+        typeof v.usGeoMultiplier === 'number' &&
+        Number.isFinite(v.usGeoMultiplier) &&
+        v.usGeoMultiplier >= 0
+      ) {
+        entry.regionalUsMultiplier = v.usGeoMultiplier;
       }
       if (v.above && typeof v.above === 'object') entry.above = v.above;
       if (Array.isArray(v.effectiveChanges)) entry.effectiveChanges = v.effectiveChanges;
@@ -787,7 +372,7 @@ function resolveModelPricingMetaUncached(model, customRates = null) {
   for (const table of [customRates && typeof customRates === 'object' ? customRates : null, MODEL_PRICING_PER_M]) {
     if (!table) continue;
     for (const { candidate, inferredServiceTier } of entries) {
-      const rate = table[candidate];
+      const rate = Object.hasOwn(table, candidate) ? table[candidate] : null;
       if (rate && rateSupportsInferredTier(rate, inferredServiceTier)) {
         return { rate, inferredServiceTier };
       }
@@ -1089,4 +674,81 @@ export function estimateTurnCost(turn, customRates = null) {
     cacheWriteCostUsd: safeUsd(part.cacheWriteCostUsd),
     outputCostUsd: safeUsd(part.outputCostUsd),
   };
+}
+
+/**
+ * Group a turn's `usageBuckets` by model and compute per-model counts, tokens, cache hit rate,
+ * and cost when more than one distinct model participated in the turn.
+ * Returns `null` for single-model turns or turns without bucket breakdowns.
+ *
+ * @param {object} turn
+ * @param {Record<string, any> | null} [customRates]
+ */
+export function computeTurnModelBreakdown(turn, customRates = null) {
+  const buckets = sanitizeUsageBuckets(turn?.usageBuckets);
+  if (!buckets || buckets.length === 0) return null;
+
+  const fallbackModel =
+    typeof turn?.model === 'string' && turn.model.trim() && turn.model !== 'unknown'
+      ? turn.model.trim()
+      : null;
+
+  const groups = new Map();
+  for (const bkt of buckets) {
+    const modelName = bkt.m || fallbackModel || 'unknown';
+    let g = groups.get(modelName);
+    if (!g) {
+      g = {
+        callCount: 0,
+        totalInputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        activeMs: 0,
+        timedOutput: 0,
+        buckets: [],
+      };
+      groups.set(modelName, g);
+    }
+    g.callCount += Math.max(1, Number(bkt.c) || 1);
+    g.totalInputTokens += Number(bkt.in) || 0;
+    g.cacheReadTokens += Number(bkt.cr) || 0;
+    g.outputTokens += Number(bkt.out) || 0;
+    if ((Number(bkt.ms) || 0) > 0 && (Number(bkt.so) || 0) > 0) {
+      g.activeMs += Number(bkt.ms);
+      g.timedOutput += Number(bkt.so);
+    }
+    g.buckets.push(bkt);
+  }
+
+  if (groups.size <= 1) return null;
+
+  const out = [];
+  for (const [modelName, g] of groups.entries()) {
+    const subCost = estimateTurnCost(
+      {
+        ...turn,
+        model: modelName,
+        explicitCostUsd: null,
+        usageBuckets: g.buckets,
+      },
+      customRates
+    );
+    const tps =
+      g.activeMs >= 150 && g.timedOutput > 0
+        ? Number((g.timedOutput / (g.activeMs / 1000)).toFixed(1))
+        : null;
+    out.push({
+      model: modelName,
+      callCount: g.callCount,
+      totalInputTokens: g.totalInputTokens,
+      outputTokens: g.outputTokens,
+      cacheRatePct:
+        g.totalInputTokens > 0
+          ? Number(Math.min(100, Math.max(0, (g.cacheReadTokens / g.totalInputTokens) * 100)).toFixed(1))
+          : null,
+      tps,
+      estimatedCostUsd: subCost.priced ? subCost.costUsd : null,
+    });
+  }
+  return out;
 }

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 
 import { TurnStore } from '../packages/daemon/src/store.mjs';
-import { estimateTurnCost, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
+import { estimateTurnCost, loadCustomPricing, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
 import { CodexAdapter, parseCodexSessionDetailed } from '../packages/daemon/src/adapters/codex.mjs';
 
 const zstdCompressSync = typeof zlib.zstdCompressSync === 'function' ? zlib.zstdCompressSync : null;
@@ -268,4 +268,65 @@ test('Gemini Flash rates follow the published schedule and Antigravity codenames
   });
   assert.equal(estimateTurnCost(turn(Date.UTC(2026, 11, 15))).costUsd, 4.5);
   assert.equal(estimateTurnCost(turn(Date.UTC(2027, 0, 2))).costUsd, 9.0);
+});
+
+test('pricing ignores Object.prototype keys and loads custom regionalUsMultiplier & batchMultiplier (with usGeoMultiplier alias)', () => {
+  for (const protoName of ['constructor', 'toString', 'valueOf']) {
+    const res = estimateTurnCost({
+      model: protoName,
+      totalInputTokens: 1_000_000,
+      uncachedInputTokens: 1_000_000,
+      outputTokens: 100_000,
+    });
+    assert.equal(res.priced, false);
+    assert.equal(res.costUsd, null);
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-custom-pricing-'));
+  try {
+    const cfgPath = join(tmpDir, 'custom-pricing.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        'custom-geo-model': {
+          input: 10,
+          output: 20,
+          regionalUsMultiplier: 1.1,
+          batchMultiplier: 0.5,
+        },
+        'custom-alias-model': {
+          input: 10,
+          output: 20,
+          usGeoMultiplier: 1.25,
+        },
+      })
+    );
+    const customRates = loadCustomPricing(cfgPath);
+    const customUs = estimateTurnCost(
+      {
+        model: 'custom-geo-model',
+        usageBuckets: [
+          { m: 'custom-geo-model', b: 'le_200k', geo: 'us', st: 'batch', c: 1, in: 1_000_000, u: 1_000_000, cr: 0, cw5: 0, cw1h: 0, out: 1_000_000 },
+        ],
+      },
+      customRates
+    );
+    // (10 + 20) * 0.5 (batch) * 1.1 (us) = 16.5
+    assert.equal(customUs.priced, true);
+    assert.equal(customUs.costUsd, 16.5);
+
+    const aliasUs = estimateTurnCost(
+      {
+        model: 'custom-alias-model',
+        usageBuckets: [
+          { m: 'custom-alias-model', b: 'le_200k', geo: 'us', c: 1, in: 1_000_000, u: 1_000_000, cr: 0, cw5: 0, cw1h: 0, out: 0 },
+        ],
+      },
+      customRates
+    );
+    assert.equal(aliasUs.priced, true);
+    assert.equal(aliasUs.costUsd, 12.5);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
