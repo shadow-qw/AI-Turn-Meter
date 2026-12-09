@@ -1,0 +1,538 @@
+import { existsSync, statSync, watch } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { normalizePreviewText } from '../format.mjs';
+import { accumulateUsageBucket, finalizeUsageBuckets } from '../pricing.mjs';
+
+function parseIsoMs(ts) {
+  if (typeof ts !== 'string' || !ts.trim()) return null;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function unixToMs(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+}
+
+function nonNeg(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function parseJsonObject(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function messageMeta(msg) {
+  return msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+}
+
+function inferenceFromNode(row, msg) {
+  const md = messageMeta(msg);
+  const metrics = md.metrics && typeof md.metrics === 'object' ? md.metrics : null;
+  if (!metrics) return null;
+  const output = nonNeg(metrics.output_tokens);
+  const uncachedInput = nonNeg(metrics.input_tokens);
+  if (output === null && uncachedInput === null) return null;
+  const startedAtMs = parseIsoMs(md.started_generation_at) ?? unixToMs(row.created_at);
+  const completedAtMs = parseIsoMs(md.created_at) ?? startedAtMs;
+  const totalMs = nonNeg(metrics.total_time_ms);
+  return {
+    nodeId: Number(row.node_id),
+    requestId: typeof md.request_id === 'string' && md.request_id.trim() ? md.request_id.trim() : null,
+    model:
+      (typeof md.generation_model === 'string' && md.generation_model.trim()) ||
+      null,
+    startedAtMs,
+    completedAtMs,
+    uncachedInput: uncachedInput ?? 0,
+    cacheRead: nonNeg(metrics.cache_read_tokens) ?? 0,
+    cacheWrite: nonNeg(metrics.cache_creation_tokens) ?? 0,
+    output: output ?? 0,
+    totalMs,
+    ttftMs: nonNeg(metrics.ttft_ms),
+    finishReason: typeof md.finish_reason === 'string' ? md.finish_reason : null,
+    content: typeof msg.content === 'string' ? msg.content : '',
+  };
+}
+
+function buildMainChain(nodeRows, mainChainId) {
+  const byId = new Map();
+  for (const row of nodeRows) byId.set(Number(row.node_id), row);
+  const chain = [];
+  const seen = new Set();
+  let cur = Number(mainChainId);
+  while (Number.isFinite(cur) && cur >= 0 && byId.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    const row = byId.get(cur);
+    chain.push(row);
+    const parent = row.parent_node_id;
+    cur = parent === null || parent === undefined ? NaN : Number(parent);
+  }
+  chain.reverse();
+  return chain;
+}
+
+function finalizeDevinTurn(session, userNode, turnNodes, ordinal, idPrefix = 'u') {
+  const calls = [];
+  const seenRequests = new Set();
+  for (const row of turnNodes) {
+    const msg = parseJsonObject(row.chat_message);
+    if (!msg || msg.role !== 'assistant') continue;
+    const call = inferenceFromNode(row, msg);
+    if (!call) continue;
+    const dedupeKey = call.requestId ? `req:${call.requestId}` : `node:${call.nodeId}`;
+    if (seenRequests.has(dedupeKey)) continue;
+    seenRequests.add(dedupeKey);
+    calls.push(call);
+  }
+  if (calls.length === 0) return null;
+
+  const userMsg = parseJsonObject(userNode.chat_message) || {};
+  const userStartedAtMs = unixToMs(userNode.created_at);
+  const first = calls[0];
+  const last = calls[calls.length - 1];
+  const startedAtMs = userStartedAtMs ?? first.startedAtMs;
+  const completedAtMs = last.completedAtMs ?? first.completedAtMs ?? startedAtMs;
+
+  let uncachedInputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let outputTokens = 0;
+  let totalRequestMs = 0;
+  let hasRequestMs = false;
+  let streamingMs = 0;
+  let streamingOutputTokens = 0;
+  const minStreamingMs = 150;
+  const bucketMap = new Map();
+  const models = [];
+  let replyPreview = null;
+
+  for (const call of calls) {
+    uncachedInputTokens += call.uncachedInput;
+    cacheReadTokens += call.cacheRead;
+    cacheWriteTokens += call.cacheWrite;
+    outputTokens += call.output;
+    if (call.totalMs !== null) {
+      totalRequestMs += call.totalMs;
+      hasRequestMs = true;
+    }
+
+    // Devin's ttft is near total_time for most tool-call-only responses, so treating
+    // total-ttft as decode time there produces absurd thousands-of-tokens/sec values.
+    // Only spans long enough to represent real streaming are used for streaming_decode.
+    const decodeMs =
+      call.totalMs !== null ? Math.max(0, call.totalMs - (call.ttftMs ?? 0)) : null;
+    const usableStreaming =
+      decodeMs !== null && decodeMs >= minStreamingMs && call.output > 0;
+    if (usableStreaming) {
+      streamingMs += decodeMs;
+      streamingOutputTokens += call.output;
+    }
+
+    if (call.model && !models.includes(call.model)) models.push(call.model);
+    const visible = normalizePreviewText(call.content);
+    if (visible) replyPreview = visible;
+    accumulateUsageBucket(bucketMap, {
+      model: call.model,
+      uncachedInput: call.uncachedInput,
+      cacheRead: call.cacheRead,
+      cacheWrite5m: 0,
+      cacheWrite1h: call.cacheWrite,
+      output: call.output,
+      activeMs: usableStreaming ? decodeMs : 0,
+      timedOutput: usableStreaming ? call.output : 0,
+    });
+  }
+
+  const durationMs =
+    startedAtMs !== null && completedAtMs !== null && completedAtMs >= startedAtMs
+      ? completedAtMs - startedAtMs
+      : null;
+  const useStreaming = streamingMs >= minStreamingMs && streamingOutputTokens > 0;
+  const fallbackActiveMs = hasRequestMs ? totalRequestMs : null;
+  const activeMs = useStreaming ? streamingMs : fallbackActiveMs;
+  const tpsOutput = useStreaming ? streamingOutputTokens : outputTokens;
+  const tps =
+    activeMs !== null && activeMs >= minStreamingMs && tpsOutput > 0
+      ? Number((tpsOutput / (activeMs / 1000)).toFixed(1))
+      : null;
+  const tpsMethod =
+    tps !== null ? (useStreaming ? 'streaming_decode' : 'active_model') : 'unavailable';
+
+  let ttftMs = null;
+  if (first.ttftMs !== null && first.startedAtMs !== null) {
+    const queueMs = startedAtMs !== null ? Math.max(0, first.startedAtMs - startedAtMs) : 0;
+    ttftMs = Math.round(queueMs + first.ttftMs);
+  }
+
+  const turnId = `${idPrefix}${userNode.node_id}`;
+  return {
+    turnUid: `devin:${session.id}:${turnId}`,
+    tool: 'devin',
+    host: 'devin-cli',
+    sessionId: session.id,
+    turnId,
+    model: models.length === 1 ? models[0] : session.model || models[0] || 'unknown',
+    workspacePath: session.working_directory || null,
+    startedAtMs,
+    completedAtMs,
+    callCount: calls.length,
+    totalInputTokens: uncachedInputTokens + cacheReadTokens + cacheWriteTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    thinkingTokens: null,
+    durationMs,
+    modelActiveMs: activeMs,
+    ttftMs,
+    tps,
+    tpsMethod,
+    usageBuckets: finalizeUsageBuckets(bucketMap),
+    replyPreview,
+  };
+}
+
+/**
+ * Parse one Devin CLI session forest into user-turn usage records. `main_chain_id` selects the
+ * currently active branch; older reload branches are ignored because they repeat the same history.
+ *
+ * Context compaction re-roots the chain but never deletes old nodes, so grouping is done over the
+ * whole forest rather than only the visible chain: each inference node is attributed to its nearest
+ * user-input ancestor via parent links. Inference nodes written after a compaction can no longer
+ * reach their input ancestor (the chain is cut at the compaction root); they fall back to the
+ * latest preceding user input in node order, which is exactly the turn that was in progress when
+ * the compaction hit. This keeps such a turn whole instead of freezing it at the compaction point
+ * and sharding the remainder into a synthetic fragment. Branch inference nodes still resolve to
+ * their own branch input, and branches never pass the on-chain emission filter, so reload history
+ * is not double counted.
+ */
+export function parseDevinSessionRows(session, nodeRows) {
+  if (!session?.id || !Array.isArray(nodeRows) || nodeRows.length === 0) return [];
+  const chain = buildMainChain(nodeRows, session.main_chain_id);
+  if (chain.length === 0) return [];
+  const chainIds = new Set(chain.map((row) => Number(row.node_id)));
+
+  const sorted = [...nodeRows].sort((a, b) => Number(a.node_id) - Number(b.node_id));
+  const byId = new Map();
+  const inputIds = [];
+  const inputInfoById = new Map();
+  for (const row of sorted) {
+    const id = Number(row.node_id);
+    byId.set(id, row);
+    const msg = parseJsonObject(row.chat_message);
+    if (!msg) continue;
+    const md = messageMeta(msg);
+    if (msg.role === 'user' && (md.is_user_input === true || md.is_user_input === 1)) {
+      inputIds.push(id);
+      inputInfoById.set(id, {
+        // Devin CLI re-writes the same pending user input as a fresh node whenever the
+        // session re-anchors (reload/resume). Same message_id means same logical turn.
+        mid: typeof msg.message_id === 'string' && msg.message_id ? msg.message_id : null,
+      });
+    }
+  }
+
+  const segmentByKey = new Map();
+  const segmentKeyForInput = (inputId) => {
+    const mid = inputInfoById.get(inputId)?.mid;
+    return mid ? `mid:${mid}` : `node:${inputId}`;
+  };
+  // Pre-create segments in ascending input order so the anchor is the first (stable) node id.
+  for (const inputId of inputIds) {
+    const key = segmentKeyForInput(inputId);
+    if (!segmentByKey.has(key)) {
+      segmentByKey.set(key, {
+        anchorRow: byId.get(inputId),
+        rows: [],
+        onChainInput: false,
+        onChainInference: false,
+      });
+    }
+  }
+
+  // Resolve each node to its nearest user-input ancestor, memoized over shared ancestry.
+  const resolutionCache = new Map();
+  const resolveInputAncestor = (startId) => {
+    if (resolutionCache.has(startId)) return resolutionCache.get(startId);
+    const path = [];
+    let cur = startId;
+    let found = null;
+    const seen = new Set();
+    while (Number.isFinite(cur) && byId.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      if (resolutionCache.has(cur)) {
+        found = resolutionCache.get(cur);
+        break;
+      }
+      path.push(cur);
+      if (inputInfoById.has(cur)) {
+        found = cur;
+        break;
+      }
+      const parent = byId.get(cur).parent_node_id;
+      cur = parent === null || parent === undefined ? NaN : Number(parent);
+    }
+    for (const id of path) resolutionCache.set(id, found);
+    resolutionCache.set(startId, found);
+    return found;
+  };
+
+  const orphanRows = [];
+  let latestInputId = null;
+  for (const row of sorted) {
+    const id = Number(row.node_id);
+    if (inputInfoById.has(id)) {
+      latestInputId = id;
+      const seg = segmentByKey.get(segmentKeyForInput(id));
+      if (seg && chainIds.has(id)) seg.onChainInput = true;
+      continue;
+    }
+    const msg = parseJsonObject(row.chat_message);
+    if (!msg) continue;
+    let inputId = resolveInputAncestor(id);
+    if (inputId === null || inputId === undefined) {
+      // Post-compaction chain nodes cannot reach their input ancestor; they continue
+      // whichever turn was most recently opened before them.
+      inputId = latestInputId;
+    }
+    if (inputId === null || inputId === undefined) {
+      orphanRows.push(row);
+      continue;
+    }
+    const seg = segmentByKey.get(segmentKeyForInput(inputId));
+    if (!seg) continue;
+    seg.rows.push(row);
+    if (!seg.onChainInference && chainIds.has(id) && inferenceFromNode(row, msg)) {
+      seg.onChainInference = true;
+    }
+  }
+
+  const turns = [];
+  let ordinal = 0;
+  // Nodes before the first user input (session bootstrap) keep the synthetic orphan bucket
+  // so their usage is not lost. Only visible (on-chain) rows qualify.
+  const visibleOrphans = orphanRows.filter((row) => chainIds.has(Number(row.node_id)));
+  if (visibleOrphans.length > 0) {
+    ordinal += 1;
+    const rec = finalizeDevinTurn(session, visibleOrphans[0], visibleOrphans, ordinal, 'x');
+    if (rec) turns.push(rec);
+  }
+  for (const seg of segmentByKey.values()) {
+    if (!seg.onChainInput && !seg.onChainInference) continue;
+    ordinal += 1;
+    const rec = finalizeDevinTurn(session, seg.anchorRow, seg.rows, ordinal);
+    if (rec) turns.push(rec);
+  }
+  return turns;
+}
+
+export function parseDevinSessionsDatabase(db, { maxRecentSessions = Infinity } = {}) {
+  let sessionRows = db
+    .prepare(
+      `SELECT id, working_directory, model, main_chain_id, created_at, last_activity_at
+       FROM sessions ORDER BY last_activity_at DESC`
+    )
+    .all();
+  if (Number.isFinite(maxRecentSessions)) sessionRows = sessionRows.slice(0, maxRecentSessions);
+  const nodeStmt = db.prepare(
+    `SELECT node_id, parent_node_id, created_at, chat_message
+     FROM message_nodes WHERE session_id = ? ORDER BY node_id ASC`
+  );
+  const turns = [];
+  for (const session of sessionRows) {
+    try {
+      turns.push(...parseDevinSessionRows(session, nodeStmt.all(session.id)));
+    } catch {
+      // Ignore malformed sessions; a single corrupt JSON blob must not block ingestion.
+    }
+  }
+  return turns;
+}
+
+export function defaultDevinCliRoot() {
+  return join(homedir(), '.local', 'share', 'devin', 'cli');
+}
+
+export function loadDevinSessionTitles(devinRoot = defaultDevinCliRoot()) {
+  const out = new Map();
+  const dbPath = join(devinRoot, 'sessions.db');
+  if (!existsSync(dbPath)) return out;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    for (const row of db
+      .prepare('SELECT id, title, working_directory, last_activity_at FROM sessions')
+      .all()) {
+      out.set(row.id, {
+        title: typeof row.title === 'string' ? row.title : null,
+        workspacePath: typeof row.working_directory === 'string' ? row.working_directory : null,
+        updatedAtMs: unixToMs(row.last_activity_at),
+      });
+    }
+  } catch {
+    // best-effort metadata only
+  } finally {
+    try { db?.close(); } catch {}
+  }
+  return out;
+}
+
+export class DevinAdapter {
+  constructor({
+    store,
+    onTurns,
+    devinRoot = defaultDevinCliRoot(),
+    isEnabled = () => true,
+  }) {
+    this.store = store;
+    this.onTurns = onTurns;
+    this.devinRoot = devinRoot;
+    this.dbPath = join(devinRoot, 'sessions.db');
+    this.isEnabled = isEnabled;
+    this.watchers = [];
+    this.timer = null;
+    this.backfillTimer = null;
+    this.pending = null;
+    this.lastScanKey = '';
+    this._scanning = false;
+    this._scanPromise = null;
+    this._stopped = false;
+  }
+
+  waitIdle() {
+    return this._scanPromise ? this._scanPromise.catch(() => {}) : Promise.resolve();
+  }
+
+  async scan({ maxRecentSessions = 20 } = {}) {
+    if (this.isEnabled && !this.isEnabled()) return [];
+    if (this._scanning) return [];
+    if (!existsSync(this.dbPath)) return [];
+    this._scanning = true;
+    const runPromise = (async () => {
+      try {
+        const scanStats = {
+          filesDiscovered: 1,
+          filesConsidered: 1,
+          filesSkipped: 0,
+          filesParsed: 0,
+          filesFailed: 0,
+          turnsParsed: 0,
+          errorFiles: [],
+        };
+        const st = statSync(this.dbPath);
+        const walPath = `${this.dbPath}-wal`;
+        let walSig = '0:0';
+        try {
+          const ws = statSync(walPath);
+          walSig = `${ws.mtimeMs}:${ws.size}`;
+        } catch {}
+        const scanKey = `${st.mtimeMs}:${st.size}:${walSig}:${maxRecentSessions}`;
+        if (scanKey === this.lastScanKey) {
+          scanStats.filesSkipped = 1;
+          this.lastScanStats = { ...scanStats, changedCount: 0 };
+          return [];
+        }
+
+        let db = null;
+        let turns = [];
+        try {
+          db = new DatabaseSync(this.dbPath, { readOnly: true });
+          turns = parseDevinSessionsDatabase(db, { maxRecentSessions });
+        } catch (err) {
+          this.lastScanError = err?.message || String(err);
+          scanStats.filesFailed = 1;
+          scanStats.errorFiles = [this.dbPath];
+          this.lastScanStats = { ...scanStats, changedCount: 0 };
+          return [];
+        } finally {
+          try { db?.close(); } catch {}
+        }
+
+        const changed = [];
+        if (turns.length > 0) {
+          if (typeof this.store.upsertTurnsBatch === 'function') {
+            const batch = this.store.upsertTurnsBatch(turns, { enrichChanged: true });
+            if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+          } else {
+            for (const t of turns) {
+              const res = this.store.upsertTurn(t);
+              if (res.changed) changed.push(res.record);
+            }
+          }
+        }
+        scanStats.filesParsed = 1;
+        scanStats.turnsParsed = turns.length;
+        this.lastScanKey = scanKey;
+        this.lastScanStats = { ...scanStats, changedCount: changed.length };
+        if (changed.length > 0 && this.onTurns) this.onTurns(changed);
+        return changed;
+      } finally {
+        this._scanning = false;
+      }
+    })();
+    this._scanPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (this._scanPromise === runPromise) this._scanPromise = null;
+    }
+  }
+
+  async start() {
+    this._stopped = false;
+    await this.scan({ maxRecentSessions: 20 });
+    this.backfillTimer = setTimeout(() => {
+      this.backfillTimer = null;
+      if (!this._stopped) this.scan({ maxRecentSessions: Infinity }).catch(() => {});
+    }, 300);
+    this.backfillTimer.unref?.();
+    try {
+      const w = watch(this.devinRoot, { recursive: false }, (_, fn) => {
+        if (typeof fn === 'string' && fn.startsWith('sessions.db')) this.scheduleScan();
+      });
+      w.on('error', () => {});
+      this.watchers.push(w);
+    } catch {}
+    this.timer = setInterval(() => {
+      this.scan({ maxRecentSessions: 20 }).catch(() => {});
+    }, 2500);
+    this.timer.unref?.();
+  }
+
+  scheduleScan() {
+    if (this._stopped || this.pending) return;
+    this.pending = setTimeout(() => {
+      this.pending = null;
+      if (this._stopped) return;
+      if (this._scanning) {
+        this.scheduleScan();
+        return;
+      }
+      this.scan({ maxRecentSessions: 20 }).catch(() => {});
+    }, 150);
+    this.pending.unref?.();
+  }
+
+  stop() {
+    this._stopped = true;
+    for (const w of this.watchers) w.close();
+    this.watchers = [];
+    if (this.timer) clearInterval(this.timer);
+    if (this.backfillTimer) clearTimeout(this.backfillTimer);
+    if (this.pending) clearTimeout(this.pending);
+    this.timer = null;
+    this.backfillTimer = null;
+    this.pending = null;
+  }
+}

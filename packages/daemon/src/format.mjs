@@ -17,6 +17,7 @@ export const TOOL_LABELS = {
   antigravity: 'Antigravity',
   cursor: 'Cursor',
   codebuddy: 'CodeBuddy',
+  devin: 'Devin',
 };
 
 /**

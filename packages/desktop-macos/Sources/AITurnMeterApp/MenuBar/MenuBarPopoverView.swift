@@ -1142,6 +1142,9 @@ private struct CodexBarStyleCardView: View {
     if let subCount = session.subagentCount, subCount > 0 {
       parts.append("\(subCount) 个子代理")
     }
+    if let avgTps = session.avgTps, avgTps > 0 {
+      parts.append(MeterFormat.tps(avgTps))
+    }
     if let rel = relativeSessionTime(ms: session.lastActiveAtMs, isActive: session.isActive == true) {
       parts.append(rel)
     }

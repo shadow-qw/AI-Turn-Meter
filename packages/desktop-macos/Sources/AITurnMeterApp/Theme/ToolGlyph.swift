@@ -41,6 +41,7 @@ enum ToolGlyph {
     case "claude": return "sparkles"
     case "cursor": return "cursorarrow.rays"
     case "codebuddy": return "chevron.left.forwardslash.chevron.right"
+    case "devin": return "infinity"
     default:
       if key.hasPrefix("ext:") { return "puzzlepiece.extension" }
       return "app"

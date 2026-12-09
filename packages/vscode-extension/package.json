@@ -33,12 +33,13 @@
       "properties": {
         "aiTurnMeter.daemonUrl": {
           "type": "string",
+          "scope": "application",
           "default": "http://127.0.0.1:47831",
           "description": "Local AI Turn Meter daemon base URL."
         },
         "aiTurnMeter.toolFilter": {
           "type": "string",
-          "enum": ["auto", "cursor", "claude", "codebuddy", "antigravity", "codex"],
+          "enum": ["auto", "cursor", "claude", "codebuddy", "antigravity", "codex", "devin"],
           "default": "auto",
           "description": "Auto-detect host IDE or pin a specific tool."
         }

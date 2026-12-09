@@ -383,6 +383,7 @@ public struct CardSessionSummary: Decodable, Identifiable, Equatable {
   public let subagentCount: Int?
   public let totalTokens: Int
   public let thinkingTokens: Int?
+  public let avgTps: Double?
   public let estimatedCostUsd: Double?
   public let turnCount: Int?
   public let lastActiveAtMs: Double?
@@ -398,6 +399,7 @@ public struct CardSessionSummary: Decodable, Identifiable, Equatable {
     subagentCount: Int? = nil,
     totalTokens: Int,
     thinkingTokens: Int? = nil,
+    avgTps: Double? = nil,
     estimatedCostUsd: Double? = nil,
     turnCount: Int? = nil,
     lastActiveAtMs: Double? = nil,
@@ -412,6 +414,7 @@ public struct CardSessionSummary: Decodable, Identifiable, Equatable {
     self.subagentCount = subagentCount
     self.totalTokens = totalTokens
     self.thinkingTokens = thinkingTokens
+    self.avgTps = avgTps
     self.estimatedCostUsd = estimatedCostUsd
     self.turnCount = turnCount
     self.lastActiveAtMs = lastActiveAtMs
@@ -420,7 +423,7 @@ public struct CardSessionSummary: Decodable, Identifiable, Equatable {
 }
 
 public enum ProviderOrder {
-  public static let defaultBuiltIn: [String] = ["codex", "claude", "cursor", "antigravity", "codebuddy"]
+  public static let defaultBuiltIn: [String] = ["codex", "claude", "cursor", "antigravity", "codebuddy", "devin"]
 
   public static func resolve(saved: [String], available: [String]) -> [String] {
     let availSet = Set(available)

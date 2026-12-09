@@ -21,7 +21,15 @@ function readDaemonToken() {
   }
 }
 
-function authHeaders() {
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function authHeaders(parsedUrl) {
+  if (!parsedUrl || !isLoopbackHostname(parsedUrl.hostname)) {
+    return {};
+  }
   const tok = readDaemonToken();
   return tok ? { 'x-atm-token': tok } : {};
 }
@@ -30,6 +38,7 @@ function detectHostTool(appName) {
   const low = String(appName || '').toLowerCase();
   if (low.includes('cursor')) return 'cursor';
   if (low.includes('codebuddy')) return 'codebuddy';
+  if (low.includes('devin')) return 'devin';
   if (low.includes('antigravity')) return 'antigravity';
   return null;
 }
@@ -37,8 +46,9 @@ function detectHostTool(appName) {
 function fmtTokens(n) {
   if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return 'N/A';
   if (n < 1000) return String(Math.round(n));
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
-  return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  if (n < 999_950) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  if (n < 999_995_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  return `${(n / 1_000_000_000).toFixed(2).replace(/\.?0+$/, '')}B`;
 }
 
 function fmtTps(tps) {
@@ -65,7 +75,7 @@ function httpGetJson(urlStr) {
         hostname: parsed.hostname,
         port: parsed.port,
         path: `${parsed.pathname}${parsed.search}`,
-        headers: authHeaders(),
+        headers: authHeaders(parsed),
         timeout: 1500,
       },
       (res) => {
@@ -274,7 +284,7 @@ function activate(context) {
           hostname: parsed.hostname,
           port: parsed.port,
           path: `${parsed.pathname}${parsed.search}`,
-          headers: authHeaders(),
+          headers: authHeaders(parsed),
         },
         (res) => {
           responseReceived = true;
@@ -423,4 +433,4 @@ function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, isLoopbackHostname, authHeaders, fmtTokens };

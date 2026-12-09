@@ -270,15 +270,16 @@ struct RecentTurnsTabView: View {
               .buttonStyle(.bordered)
               .controlSize(.mini)
             }
-            if let appPath = appPath {
+            if appPath != nil {
               Button {
-                NSWorkspace.shared.open(URL(fileURLWithPath: appPath))
+                vm.openClientApp(toolKey)
               } label: {
                 Label("打开 \(toolName)", systemImage: "arrow.up.forward.app")
                   .font(.system(size: 10.5))
               }
               .buttonStyle(.bordered)
               .controlSize(.mini)
+              .disabled(vm.busy)
             }
           }
         }

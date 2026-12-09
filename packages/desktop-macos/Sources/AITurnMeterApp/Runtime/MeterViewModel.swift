@@ -221,7 +221,7 @@ final class MeterViewModel: ObservableObject {
   }()
   @Published var menuBarProvider: String = {
     let raw = UserDefaults.standard.string(forKey: PrefKey.menuBarProvider) ?? "auto"
-    let allowed: Set<String> = ["auto", "codex", "claude", "cursor", "antigravity", "codebuddy"]
+    let allowed: Set<String> = ["auto", "codex", "claude", "cursor", "antigravity", "codebuddy", "devin"]
     if allowed.contains(raw) || raw.hasPrefix("ext:") {
       return raw
     }
@@ -291,6 +291,8 @@ final class MeterViewModel: ObservableObject {
   @Published var fingerprintOverview: FingerprintOverviewResponse? = nil
   @Published var fingerprintLoading: Bool = false
   @Published var fingerprintRunningAction: String? = nil
+  @Published var fingerprintRunningTarget: String? = nil
+  @Published var fingerprintLastCompletedRunId: String? = nil
 
   @Published var recentTurns: [TurnSummary] = []
   @Published var recentTurnsFilterTool: String = "all"
@@ -357,7 +359,14 @@ final class MeterViewModel: ObservableObject {
   private var stateLightSeq: UInt64 = 0
   private var usageFetchSeq: UInt64 = 0
   private var sheetPresentSeq: UInt64 = 0
-  private var configPostSeq: UInt64 = 0
+  private struct PendingConfigPost {
+    let jsonData: Data
+    let quietBanner: Bool
+    let bannerText: String
+    let onSuccess: (() -> Void)?
+  }
+  private var configPostQueue: [PendingConfigPost] = []
+  private var configPostInFlight: Bool = false
   private var usageInFlightIsForce: Bool = false
   private var usageLastStartedAt: Date = .distantPast
   private var usageLastFilter: String = "all"
@@ -542,41 +551,37 @@ export default {
       return
     }
     pluginImportBusy = true
-    var remaining = mjsUrls
-    var successCount = 0
-    var lastError: String? = nil
+    importNextPluginURL(remaining: mjsUrls, successCount: 0, lastError: nil)
+  }
 
-    weak var weakSelf = self
-
-    func next() {
-      guard let self = weakSelf else { return }
-      guard !remaining.isEmpty else {
-        self.pluginImportBusy = false
-        if let err = lastError, successCount == 0 {
-          self.bannerIsError = true
-          self.statusBanner = err
-        } else if let err = lastError {
-          self.bannerIsError = true
-          self.statusBanner = "已导入 \(successCount) 个插件，部分失败：\(err)"
-        } else {
-          self.bannerIsError = false
-          self.statusBanner = "已成功导入 \(successCount) 个外部插件"
-        }
-        return
+  private func importNextPluginURL(remaining: [URL], successCount: Int, lastError: String?) {
+    guard !remaining.isEmpty else {
+      pluginImportBusy = false
+      if let err = lastError, successCount == 0 {
+        bannerIsError = true
+        statusBanner = err
+      } else if let err = lastError {
+        bannerIsError = true
+        statusBanner = "已导入 \(successCount) 个插件，部分失败：\(err)"
+      } else {
+        bannerIsError = false
+        statusBanner = "已成功导入 \(successCount) 个外部插件"
       }
-      let url = remaining.removeFirst()
-      self.importPluginFileURL(
-        url,
-        overrideFileName: nil,
-        navigateToImported: remaining.isEmpty && successCount == 0,
-        clearBusyOnFinish: false
-      ) { ok, err in
-        if ok { successCount += 1 }
-        else if let err = err { lastError = err }
-        next()
-      }
+      return
     }
-    next()
+    var rest = remaining
+    let url = rest.removeFirst()
+    importPluginFileURL(
+      url,
+      overrideFileName: nil,
+      navigateToImported: rest.isEmpty && successCount == 0,
+      clearBusyOnFinish: false
+    ) { [weak self] ok, err in
+      guard let self = self else { return }
+      let nextSuccess = ok ? successCount + 1 : successCount
+      let nextErr = (!ok ? err : nil) ?? lastError
+      self.importNextPluginURL(remaining: rest, successCount: nextSuccess, lastError: nextErr)
+    }
   }
 
   private func importPluginFileURL(
@@ -989,7 +994,7 @@ export default {
   }
 
   func shouldLaunchWithInlineTPS(_ key: String) -> Bool {
-    ["antigravity", "codex", "cursor", "codebuddy"].contains(key) &&
+    ["antigravity", "codex", "cursor", "codebuddy", "devin"].contains(key) &&
       isActiveOverall && isToolEnabled(key) && inlineMasterEnabled && isInlineToolEnabled(key)
   }
 
@@ -1491,6 +1496,7 @@ export default {
     case "claude": return "Claude"
     case "cursor": return "Cursor"
     case "codebuddy": return "CodeBuddy"
+    case "devin": return "Devin"
     default: return key.hasPrefix("ext:") ? String(key.dropFirst(4)) : key
     }
   }
@@ -1512,6 +1518,7 @@ export default {
     case "claude": return "Claude Desktop"
     case "cursor": return "Cursor"
     case "codebuddy": return "CodeBuddy CN"
+    case "devin": return "Devin"
     default: return key.hasPrefix("ext:") ? String(key.dropFirst(4)) : key
     }
   }
@@ -1957,19 +1964,24 @@ export default {
     )
   }
 
-  private final class CursorSyncBox: @unchecked Sendable {
+  private final class LocalAppSyncBox: @unchecked Sendable {
     private let lock = NSLock()
+    private let label: String
     var syncOk = false
     var email: String? = nil
     var errorMsg: String? = nil
     var timedOut = false
+
+    init(label: String) {
+      self.label = label
+    }
 
     func finishWithResponse(_ data: Data?, error: Error?) {
       lock.lock()
       defer { lock.unlock() }
       guard !timedOut else { return }
       if let error = error {
-        errorMsg = "同步本机 Cursor 登录态失败：\(error.localizedDescription)"
+        errorMsg = "同步本机 \(label) 登录态失败：\(error.localizedDescription)"
         return
       }
       if let data = data,
@@ -1984,7 +1996,7 @@ export default {
       lock.lock()
       defer { lock.unlock() }
       timedOut = true
-      errorMsg = "同步本机 Cursor 登录态超时，请重试或使用「网页登录同步…」"
+      errorMsg = "同步本机 \(label) 登录态超时，请重试或使用「网页登录同步…」"
     }
 
     func snapshot() -> (syncOk: Bool, email: String?, errorMsg: String?) {
@@ -2068,7 +2080,7 @@ export default {
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let passwords = HeadlessCliHelper.readCursorSafeStoragePasswords(allowPrompt: true)
-      let box = CursorSyncBox()
+      let box = LocalAppSyncBox(label: "Cursor")
 
       if let url = URL(string: "http://127.0.0.1:\(port)/v1/cursor/sync-local"),
          let jsonData = try? JSONSerialization.data(withJSONObject: ["passwords": passwords]) {
@@ -2209,7 +2221,7 @@ export default {
 
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let creds = HeadlessCliHelper.readClaudeCredentials(allowPrompt: true)
-      let box = CursorSyncBox()
+      let box = LocalAppSyncBox(label: "Claude")
 
       if let url = URL(string: "http://127.0.0.1:\(port)/v1/claude/sync-local"),
          let jsonData = try? JSONSerialization.data(withJSONObject: [
@@ -2532,7 +2544,7 @@ export default {
   // MARK: - Model Fingerprint & Degradation Detection Actions
 
   func fetchFingerprintOverview(silent: Bool = false) {
-    guard let url = daemonUrl("/v1/fingerprint/overview", query: [("days", "7")]) else { return }
+    guard let url = daemonUrl("/v1/fingerprint/overview") else { return }
     fingerprintSeq &+= 1
     let seq = fingerprintSeq
     if !silent { fingerprintLoading = true }
@@ -2554,13 +2566,19 @@ export default {
     }.resume()
   }
 
-  func runFingerprintCheck(actionId: String, payload: [String: Any], timeout: TimeInterval = 120) {
+  func runFingerprintCheck(target: String, actionId: String, model: String? = nil, timeout: TimeInterval = 240) {
     guard fingerprintRunningAction == nil,
-          let url = daemonUrl("/v1/fingerprint/run"),
-          let jsonData = try? JSONSerialization.data(withJSONObject: payload) else {
+          let url = daemonUrl("/v1/fingerprint/run") else {
       return
     }
+    var payload: [String: Any] = ["target": target]
+    if let m = model?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+      payload["model"] = m
+    }
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: payload) else { return }
+
     fingerprintRunningAction = actionId
+    fingerprintRunningTarget = target
     var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: timeout)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = jsonData
@@ -2569,6 +2587,7 @@ export default {
       DispatchQueue.main.async { [weak self] in
         guard let self = self else { return }
         self.fingerprintRunningAction = nil
+        self.fingerprintRunningTarget = nil
         if let err = err {
           self.bannerIsError = true
           self.statusBanner = "检测请求失败：\(err.localizedDescription)"
@@ -2591,6 +2610,7 @@ export default {
           return
         }
         if let run = parsed.run {
+          self.fingerprintLastCompletedRunId = run.id
           self.bannerIsError = !parsed.ok
           self.statusBanner = run.summary
         } else if let errMsg = parsed.error {
@@ -2668,78 +2688,74 @@ export default {
     }.resume()
   }
 
-  func deleteFingerprintBaseline(id: String) {
-    guard let url = daemonUrl("/v1/fingerprint/baselines", query: [("id", id)]) else { return }
-    let req = DaemonAuth.authorizedRequest(url: url, method: "DELETE", timeout: 6)
-    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
-      DispatchQueue.main.async { [weak self] in
-        guard let self = self else { return }
-        if let err = err {
-          self.bannerIsError = true
-          self.statusBanner = "删除基线失败：\(err.localizedDescription)"
-          return
-        }
-        struct DelRes: Decodable { let ok: Bool?; let error: String? }
-        let http = resp as? HTTPURLResponse
-        let parsed = data.flatMap { try? JSONDecoder().decode(DelRes.self, from: $0) }
-        guard http?.statusCode == 200, parsed?.ok != false else {
-          self.bannerIsError = true
-          self.statusBanner = parsed?.error ?? "删除基线失败（HTTP \(http?.statusCode ?? 0)）"
-          return
-        }
-        self.bannerIsError = false
-        self.statusBanner = "已删除参考基线"
-        self.fetchFingerprintOverview(silent: true)
-      }
-    }.resume()
-  }
-
   private func postConfig(
     _ bodyObj: [String: Any],
     quietBanner: Bool,
     bannerText: String = "",
     onSuccess: (() -> Void)? = nil
   ) {
-    guard let url = daemonUrl("/v1/config"),
-          let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
       return
     }
-    configPostSeq &+= 1
-    let seq = configPostSeq
+    configPostQueue.append(PendingConfigPost(
+      jsonData: jsonData,
+      quietBanner: quietBanner,
+      bannerText: bannerText,
+      onSuccess: onSuccess
+    ))
+    drainConfigPostQueue()
+  }
+
+  private func drainConfigPostQueue() {
+    guard !configPostInFlight, !configPostQueue.isEmpty, let url = daemonUrl("/v1/config") else {
+      return
+    }
+    let item = configPostQueue.removeFirst()
+    configPostInFlight = true
     var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 4)
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = jsonData
+    req.httpBody = item.jsonData
 
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
       DispatchQueue.main.async { [weak self] in
-        guard let self = self, self.configPostSeq == seq else { return }
+        guard let self = self else { return }
+        self.configPostInFlight = false
+        let hasMore = !self.configPostQueue.isEmpty
         if let err = err {
-          if !quietBanner {
+          if !item.quietBanner {
             self.bannerIsError = true
             self.statusBanner = "设置同步失败：\(err.localizedDescription)"
           }
-          self.fetchDaemonStateLight()
+          if !hasMore {
+            self.fetchDaemonStateLight()
+          }
+          self.drainConfigPostQueue()
           return
         }
         struct CfgErrRes: Decodable { let ok: Bool?; let error: String? }
         let parsed = data.flatMap { try? JSONDecoder().decode(CfgErrRes.self, from: $0) }
         if let http = resp as? HTTPURLResponse, http.statusCode == 200, parsed?.ok != false {
-          if !quietBanner && !bannerText.isEmpty {
+          if !item.quietBanner && !item.bannerText.isEmpty {
             self.bannerIsError = false
-            self.statusBanner = bannerText
+            self.statusBanner = item.bannerText
           }
-          self.fetchAppsStatusHttp()
-          self.fetchUsageSummary(silent: true)
-          self.onStateUpdated?()
-          onSuccess?()
+          if !hasMore {
+            self.fetchAppsStatusHttp()
+            self.fetchUsageSummary(silent: true)
+            self.onStateUpdated?()
+          }
+          item.onSuccess?()
         } else {
           let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-          if !quietBanner {
+          if !item.quietBanner {
             self.bannerIsError = true
             self.statusBanner = parsed?.error ?? "设置同步失败（HTTP \(code)）"
           }
-          self.fetchDaemonStateLight()
+          if !hasMore {
+            self.fetchDaemonStateLight()
+          }
         }
+        self.drainConfigPostQueue()
       }
     }.resume()
   }

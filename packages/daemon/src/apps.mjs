@@ -52,6 +52,14 @@ export const APP_SPECS = {
     cliRelPath: 'Contents/Resources/app/bin/code',
     port: parsePortEnv(process.env.AI_TURN_METER_CODEBUDDY_CDP_PORT, 47923),
   },
+  devin: {
+    key: 'devin',
+    name: 'Devin',
+    bundleName: 'Devin.app',
+    exeRelPath: 'Contents/MacOS/Devin',
+    cliRelPath: 'Contents/Resources/app/bin/devin-desktop',
+    port: parsePortEnv(process.env.AI_TURN_METER_DEVIN_CDP_PORT, 47925),
+  },
 };
 
 /**

@@ -28,11 +28,15 @@ export function getDefaultCdpSpecs() {
       tool: 'codebuddy',
       port: Number(process.env.AI_TURN_METER_CODEBUDDY_CDP_PORT || 47923),
     },
+    {
+      tool: 'devin',
+      port: Number(process.env.AI_TURN_METER_DEVIN_CDP_PORT || 47925),
+    },
   ];
 }
 
 /** Bump whenever the injected runtime changes so already-injected pages swap to the new copy. */
-export const CDP_RUNTIME_VERSION = 21;
+export const CDP_RUNTIME_VERSION = 33;
 
 /**
  * Self-contained browser runtime injected via loopback CDP into Electron/Chromium apps
@@ -59,6 +63,7 @@ export function buildInjectedRuntimeSource() {
   const turnsByUid = new Map();
   let hideTimer = null;
   let pinnedUid = null;
+  let activePill = null;
   let remountTimer = null;
   let followUpTimer = null;
   let cachedScrollRoot = null;
@@ -66,6 +71,7 @@ export function buildInjectedRuntimeSource() {
 
   function removeAllExisting() {
     pinnedUid = null;
+    activePill = null;
     document
       .querySelectorAll('#ai-turn-meter-inline-pill, .' + PILL_CLASS + ', #' + POPOVER_ID)
       .forEach((el) => el.remove());
@@ -82,64 +88,106 @@ export function buildInjectedRuntimeSource() {
     style.dataset.atmVersion = String(RUNTIME_VERSION);
     style.textContent = [
       '.' + PILL_CLASS + ' {',
-      '  display: inline-flex; align-items: center; gap: 0;',
+      '  --atm-fg: var(--foreground, var(--vscode-editor-foreground, currentColor));',
+      '  display: inline-flex; align-items: center; vertical-align: middle; gap: 0;',
       '  height: 22px; box-sizing: border-box;',
-      '  padding: 0 10px; border-radius: 999px; font-size: 11px; line-height: 1;',
-      '  letter-spacing: -0.005em;',
+      '  padding: 0 8px; border-radius: 6px; font-size: 11px; line-height: 1;',
+      '  letter-spacing: -0.01em;',
       '  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;',
       '  font-variant-numeric: tabular-nums;',
-      '  color: var(--muted-foreground, var(--vscode-descriptionForeground, rgba(120, 126, 138, 0.92)));',
-      '  background: color-mix(in srgb, var(--foreground, var(--vscode-editor-foreground, #888)) 3.5%, transparent);',
-      '  border: none;',
+      '  color: color-mix(in srgb, var(--atm-fg) 80%, transparent);',
+      '  background: color-mix(in srgb, var(--atm-fg) 3.5%, transparent);',
+      '  border: 1px solid color-mix(in srgb, var(--atm-fg) 10%, transparent);',
+      '  box-shadow: 0 0.5px 1px color-mix(in srgb, var(--atm-fg) 4%, transparent);',
       '  cursor: pointer; user-select: none; white-space: nowrap; flex-shrink: 0;',
       '  margin-right: 8px; max-width: 100%; overflow: hidden;',
-      '  transition: background-color 160ms ease, color 160ms ease;',
+      '  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;',
       '}',
       '.' + PILL_CLASS + '[data-wide-row="1"]:not([data-align="right"]) { margin-right: auto; }',
-      '.' + PILL_CLASS + '[data-align="right"] { margin-left: 10px; margin-right: 0; }',
-      '.' + PILL_CLASS + '[data-compact="1"] { height: 20px; font-size: 10.5px; padding: 0 8px; margin-right: 6px; }',
+      '[data-testid="cascade-system-message-toolbar"] > div:has(> .' + PILL_CLASS + '[data-wide-row="1"]) { width: 100%; }',
+      '[data-testid="cascade-system-message-toolbar"] > div > .' + PILL_CLASS + '[data-wide-row="1"][data-align="right"] { margin-left: auto; margin-right: 0; }',
+      '.' + PILL_CLASS + '[data-align="right"] { margin-left: 8px; margin-right: 0; }',
+      '[data-testid="transcript-agent-message"] > .' + PILL_CLASS + ' { align-self: flex-start; margin-left: 0; margin-right: 0; }',
+      '.' + PILL_CLASS + '[data-compact="1"] { height: 20px; font-size: 10.5px; padding: 0 6.5px; border-radius: 5px; margin-right: 6px; }',
+      '.' + PILL_CLASS + '[data-compact="1"][data-align="right"] { margin-left: 6px; margin-right: 0; }',
+      '[data-testid="cascade-system-message-toolbar"] > div > .' + PILL_CLASS + '[data-after-actions="1"][data-align][data-wide-row] { margin-left: 0; margin-right: 0; }',
+      // Inside Devin's feedback row the flex gap of the parent group already spaces items,
+      // so the pill must not add its own margins.
+      '.' + PILL_CLASS + '[data-in-row="1"] { margin-left: 0; margin-right: 0; height: 20px; font-size: 10.5px; padding: 0 6.5px; border-radius: 5px; }',
       '.' + PILL_CLASS + ':hover {',
-      '  color: var(--foreground, var(--vscode-editor-foreground, inherit));',
-      '  background: color-mix(in srgb, var(--foreground, var(--vscode-editor-foreground, #888)) 7%, transparent);',
+      '  background: color-mix(in srgb, var(--atm-fg) 7%, transparent);',
+      '  border-color: color-mix(in srgb, var(--atm-fg) 18%, transparent);',
       '}',
+      '.' + PILL_CLASS + '[data-pinned="1"] {',
+      '  background: color-mix(in srgb, var(--atm-fg) 9%, transparent);',
+      '  border-color: color-mix(in srgb, var(--atm-fg) 26%, transparent);',
+      '}',
+      '.' + PILL_CLASS + ':active { transform: scale(0.985); }',
+      '.' + PILL_CLASS + ':focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }',
       '.' + PILL_CLASS + ' .atm-seg { display: inline-flex; align-items: baseline; gap: 2.5px; }',
-      '.' + PILL_CLASS + ' .atm-lbl { opacity: 0.52; font-size: 10.5px; }',
-      '.' + PILL_CLASS + ' .atm-val { font-weight: 500; opacity: 0.84; }',
-      '.' + PILL_CLASS + ' .atm-sep-dot { opacity: 0.28; margin: 0 6px; }',
-      '.' + PILL_CLASS + '[data-compact="1"] .atm-sep-dot { margin: 0 4.5px; }',
+      '.' + PILL_CLASS + ' .atm-val { font-weight: 560; color: color-mix(in srgb, var(--atm-fg) 84%, transparent); }',
+      '.' + PILL_CLASS + ' .atm-val.atm-cost { font-weight: 600; color: color-mix(in srgb, var(--atm-fg) 88%, transparent); }',
+      '.' + PILL_CLASS + ' .atm-lbl { font-size: 10.5px; font-weight: 450; color: color-mix(in srgb, var(--atm-fg) 56%, transparent); }',
+      '.' + PILL_CLASS + ' .atm-sep-dot { color: color-mix(in srgb, var(--atm-fg) 36%, transparent); margin: 0 5.5px; font-weight: 600; }',
+      '.' + PILL_CLASS + '[data-compact="1"] .atm-sep-dot { margin: 0 4px; }',
+      '.' + PILL_CLASS + ':is(:hover, [data-pinned="1"]) .atm-val { color: color-mix(in srgb, var(--atm-fg) 95%, transparent); }',
+      '.' + PILL_CLASS + ':is(:hover, [data-pinned="1"]) .atm-lbl { color: color-mix(in srgb, var(--atm-fg) 68%, transparent); }',
 
       '#' + POPOVER_ID + ' {',
-      '  position: fixed; z-index: 2147483647; display: none; min-width: 284px; max-width: 360px;',
-      '  padding: 11px 14px; border-radius: 12px; font-size: 12px; line-height: 1.45;',
-      '  background: color-mix(in srgb, var(--popover, var(--card, var(--vscode-editorHoverWidget-background, #ffffff))) 86%, transparent);',
-      '  backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%);',
-      '  color: var(--popover-foreground, var(--foreground, var(--vscode-editorHoverWidget-foreground, #1f2328)));',
-      '  border: 1px solid color-mix(in srgb, var(--foreground, var(--vscode-editor-foreground, #888)) 12%, transparent);',
-      '  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.06);',
+      '  --atm-pop-bg: var(--popover, var(--card, var(--vscode-editorHoverWidget-background, #ffffff)));',
+      '  --atm-pop-fg: var(--popover-foreground, var(--foreground, var(--vscode-editorHoverWidget-foreground, #1f2328)));',
+      '  position: fixed; z-index: 2147483647; display: none; min-width: 284px; max-width: 420px;',
+      '  padding: 12px 14px; border-radius: 10px; font-size: 12px; line-height: 1.45;',
+      '  background: color-mix(in srgb, var(--atm-pop-bg) 92%, transparent);',
+      '  backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%);',
+      '  color: var(--atm-pop-fg);',
+      '  border: 1px solid color-mix(in srgb, var(--atm-pop-fg) 13%, transparent);',
+      '  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.05);',
       '  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;',
       '  font-variant-numeric: tabular-nums;',
       '}',
       '#' + POPOVER_ID + ' .atm-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }',
-      '#' + POPOVER_ID + ' .atm-title { font-weight: 600; font-size: 12px; letter-spacing: -0.01em; }',
+      '#' + POPOVER_ID + ' .atm-title { font-weight: 600; font-size: 12px; letter-spacing: -0.01em; color: color-mix(in srgb, var(--atm-pop-fg) 92%, transparent); }',
       '#' + POPOVER_ID + ' .atm-badge {',
-      '  font-size: 10.5px; padding: 1px 7px; border-radius: 999px; opacity: 0.72;',
-      '  background: color-mix(in srgb, var(--foreground, #888) 7%, transparent);',
+      '  font-size: 10.5px; padding: 1px 7px; border-radius: 999px;',
+      '  color: color-mix(in srgb, var(--atm-pop-fg) 72%, transparent);',
+      '  background: color-mix(in srgb, var(--atm-pop-fg) 5%, transparent);',
+      '  border: 1px solid color-mix(in srgb, var(--atm-pop-fg) 10%, transparent);',
       '}',
       '#' + POPOVER_ID + ' .atm-grid { display: grid; grid-template-columns: repeat(4, minmax(0, auto)); justify-content: space-between; column-gap: 18px; padding: 2px 0; }',
       '#' + POPOVER_ID + ' .atm-col { display: flex; flex-direction: column; gap: 2px; }',
-      '#' + POPOVER_ID + ' .atm-divider { height: 1px; margin: 9px 0 7px; background: color-mix(in srgb, var(--foreground, #888) 10%, transparent); }',
+      '#' + POPOVER_ID + ' .atm-divider { height: 1px; margin: 9px 0 7px; background: color-mix(in srgb, var(--atm-pop-fg) 9%, transparent); }',
       '#' + POPOVER_ID + ' .atm-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 1px 0; }',
-      '#' + POPOVER_ID + ' .atm-k { opacity: 0.56; font-size: 11px; white-space: nowrap; flex-shrink: 0; }',
-      '#' + POPOVER_ID + ' .atm-main { font-weight: 600; font-size: 13px; line-height: 1.3; white-space: nowrap; }',
-      '#' + POPOVER_ID + ' .atm-foot-v { opacity: 0.72; font-size: 11.5px; white-space: nowrap; text-align: right; }'
+      '#' + POPOVER_ID + ' .atm-k { color: color-mix(in srgb, var(--atm-pop-fg) 58%, transparent); font-size: 11px; white-space: nowrap; flex-shrink: 0; }',
+      '#' + POPOVER_ID + ' .atm-main { font-weight: 600; font-size: 13px; line-height: 1.3; white-space: nowrap; color: color-mix(in srgb, var(--atm-pop-fg) 94%, transparent); }',
+      '#' + POPOVER_ID + ' .atm-models { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; }',
+      '#' + POPOVER_ID + ' .atm-model-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 1.5px 0; }',
+      '#' + POPOVER_ID + ' .atm-model-name { font-weight: 550; font-size: 11.5px; color: color-mix(in srgb, var(--atm-pop-fg) 88%, transparent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }',
+      '#' + POPOVER_ID + ' .atm-model-meta { font-size: 11px; white-space: nowrap; flex-shrink: 0; color: color-mix(in srgb, var(--atm-pop-fg) 68%, transparent); }',
+      '#' + POPOVER_ID + ' .atm-foot-v { color: color-mix(in srgb, var(--atm-pop-fg) 82%, transparent); font-weight: 500; font-size: 11.5px; white-space: nowrap; text-align: right; }',
+      '@media (prefers-reduced-motion: no-preference) {',
+      '  #' + POPOVER_ID + '[data-placement="top"] { animation: atm-pop-in-top 130ms ease-out both; transform-origin: bottom left; }',
+      '  #' + POPOVER_ID + '[data-placement="bottom"] { animation: atm-pop-in-bottom 130ms ease-out both; transform-origin: top left; }',
+      '}',
+      '@keyframes atm-pop-in-top { from { opacity: 0; transform: translateY(3px) scale(0.985); } }',
+      '@keyframes atm-pop-in-bottom { from { opacity: 0; transform: translateY(-3px) scale(0.985); } }',
+      '@media (prefers-reduced-motion: reduce) {',
+      '  .' + PILL_CLASS + ' { transition: none; }',
+      '  .' + PILL_CLASS + ':active { transform: none; }',
+      '}',
+      '@media (forced-colors: active) {',
+      '  .' + PILL_CLASS + ' { background: ButtonFace; color: ButtonText; border-color: ButtonBorder; forced-color-adjust: none; }',
+      '  #' + POPOVER_ID + ' { background: Canvas; color: CanvasText; border: 1px solid CanvasText; }',
+      '}'
     ].join('\\n');
   }
 
   function fmtTok(n) {
     if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return 'N/A';
     if (n < 1000) return String(Math.round(n));
-    if (n < 1000000) return (n / 1000).toFixed(1).replace(/\\.0$/, '') + 'k';
-    return (n / 1000000).toFixed(2).replace(/\\.?0+$/, '') + 'M';
+    if (n < 999950) return (n / 1000).toFixed(1).replace(/\\.0$/, '') + 'k';
+    if (n < 999995000) return (n / 1000000).toFixed(2).replace(/\\.?0+$/, '') + 'M';
+    return (n / 1000000000).toFixed(2).replace(/\\.?0+$/, '') + 'B';
   }
 
   function fmtTpsVal(tps) {
@@ -187,14 +235,22 @@ export function buildInjectedRuntimeSource() {
 
   function renderPillContents(pill, t) {
     while (pill.firstChild) pill.removeChild(pill.firstChild);
-    pill.appendChild(seg('', span('atm-lbl', '总'), span('atm-val', fmtTok(resolveTotalTokens(t))), span('atm-lbl', 'tok')));
-    pill.appendChild(span('atm-sep-dot', '·'));
-    pill.appendChild(seg('', span('atm-val', fmtTpsVal(t.tps)), span('atm-lbl', 'tok/s')));
+    const totalTokStr = fmtTok(resolveTotalTokens(t));
+    const tpsVal = fmtTpsVal(t.tps);
     const costStr = fmtCost(resolveTurnCostUsd(t));
+    pill.appendChild(seg('', span('atm-val', totalTokStr), span('atm-lbl', 'tok')));
+    if (tpsVal !== 'N/A') {
+      pill.appendChild(span('atm-sep-dot', '·'));
+      pill.appendChild(seg('', span('atm-val', tpsVal), span('atm-lbl', 'tok/s')));
+    }
     if (costStr) {
       pill.appendChild(span('atm-sep-dot', '·'));
       pill.appendChild(seg('', span('atm-val atm-cost', costStr)));
     }
+    const labelParts = [totalTokStr + ' tok'];
+    if (tpsVal !== 'N/A') labelParts.push(tpsVal + ' tok/s');
+    if (costStr) labelParts.push(costStr);
+    pill.setAttribute('aria-label', '本轮用量：' + labelParts.join('，'));
   }
 
   function ensurePopover() {
@@ -219,14 +275,61 @@ export function buildInjectedRuntimeSource() {
     parent.appendChild(col);
   }
 
+  function resolveModelBreakdown(t) {
+    if (Array.isArray(t?.modelBreakdown) && t.modelBreakdown.length > 1) {
+      return t.modelBreakdown;
+    }
+    const buckets = Array.isArray(t?.usageBuckets) ? t.usageBuckets : null;
+    if (!buckets || buckets.length <= 1) return null;
+    const fallbackModel = t.model && t.model !== 'unknown' ? t.model : 'unknown';
+    const groups = new Map();
+    for (const bkt of buckets) {
+      if (!bkt || typeof bkt !== 'object') continue;
+      const modelName = typeof bkt.m === 'string' && bkt.m.trim() ? bkt.m.trim() : fallbackModel;
+      let g = groups.get(modelName);
+      if (!g) {
+        g = {
+          model: modelName,
+          callCount: 0,
+          totalInputTokens: 0,
+          outputTokens: 0,
+          activeMs: 0,
+          timedOutput: 0,
+          estimatedCostUsd: null,
+        };
+        groups.set(modelName, g);
+      }
+      g.callCount += Math.max(1, Number(bkt.c) || 1);
+      g.totalInputTokens += Number(bkt.in) || 0;
+      g.outputTokens += Number(bkt.out) || 0;
+      if ((Number(bkt.ms) || 0) > 0 && (Number(bkt.so) || 0) > 0) {
+        g.activeMs += Number(bkt.ms);
+        g.timedOutput += Number(bkt.so);
+      }
+    }
+    if (groups.size <= 1) return null;
+    return Array.from(groups.values()).map((g) => ({
+      model: g.model,
+      callCount: g.callCount,
+      totalInputTokens: g.totalInputTokens,
+      outputTokens: g.outputTokens,
+      tps:
+        g.activeMs >= 150 && g.timedOutput > 0
+          ? Number((g.timedOutput / (g.activeMs / 1000)).toFixed(1))
+          : null,
+      estimatedCostUsd: g.estimatedCostUsd,
+    }));
+  }
+
   function renderPopover(pop, t) {
     while (pop.firstChild) pop.removeChild(pop.firstChild);
 
+    const models = resolveModelBreakdown(t);
     const head = document.createElement('div');
     head.className = 'atm-head';
     const toolName = t.toolLabel || t.tool || 'AI';
     const modelName = t.model && t.model !== 'unknown' ? t.model : toolName;
-    head.appendChild(span('atm-title', modelName));
+    head.appendChild(span('atm-title', models ? '多模型 (' + models.length + ')' : modelName));
     head.appendChild(span('atm-badge', (t.callCount || 1) + ' 次调用'));
     pop.appendChild(head);
 
@@ -238,6 +341,28 @@ export function buildInjectedRuntimeSource() {
     addCol(grid, '缓存率', cachePct);
     addCol(grid, '速度', fmtTpsVal(t.tps) + ' tok/s');
     pop.appendChild(grid);
+
+    if (models) {
+      const mDiv = document.createElement('div');
+      mDiv.className = 'atm-divider';
+      pop.appendChild(mDiv);
+      const list = document.createElement('div');
+      list.className = 'atm-models';
+      for (const m of models) {
+        const mRow = document.createElement('div');
+        mRow.className = 'atm-model-row';
+        mRow.appendChild(span('atm-model-name', m.model || 'unknown'));
+        const mToks = (Number(m.totalInputTokens) || 0) + (Number(m.outputTokens) || 0);
+        const parts = [fmtTok(mToks) + ' tok'];
+        const mTpsStr = fmtTpsVal(m.tps);
+        if (mTpsStr !== 'N/A') parts.push(mTpsStr + ' tok/s');
+        const mCostStr = fmtCost(m.estimatedCostUsd);
+        if (mCostStr) parts.push(mCostStr);
+        mRow.appendChild(span('atm-model-meta', parts.join(' · ')));
+        list.appendChild(mRow);
+      }
+      pop.appendChild(list);
+    }
 
     const costStr = fmtCost(resolveTurnCostUsd(t));
     if (costStr || t.sessionTotal) {
@@ -266,11 +391,44 @@ export function buildInjectedRuntimeSource() {
     pop.style.display = 'block';
     const pw = pop.offsetWidth || 280;
     const ph = pop.offsetHeight || 135;
-    let left = Math.min(window.innerWidth - pw - 12, Math.max(12, rect.left));
-    let top = rect.top - ph - 8;
-    if (top < 12) top = rect.bottom + 8;
+    const alignRightEdge =
+      pill.getAttribute('data-align') === 'right' && pill.getAttribute('data-wide-row') === '1';
+    const rawLeft = alignRightEdge ? rect.right - pw : rect.left;
+    let left = Math.min(window.innerWidth - pw - 12, Math.max(12, rawLeft));
+    const flipDown = rect.top - ph - 8 < 12;
+    let top = flipDown ? rect.bottom + 8 : rect.top - ph - 8;
+    pop.setAttribute('data-placement', flipDown ? 'bottom' : 'top');
     pop.style.left = Math.round(left) + 'px';
     pop.style.top = Math.round(top) + 'px';
+  }
+
+  function syncPillUiState(pill, { open, pinned }) {
+    if (!pill) return;
+    pill.setAttribute('aria-expanded', open ? 'true' : 'false');
+    pill.setAttribute('data-pinned', pinned ? '1' : '0');
+  }
+
+  function closePopover() {
+    pinnedUid = null;
+    if (activePill) {
+      syncPillUiState(activePill, { open: false, pinned: false });
+      activePill = null;
+    }
+    const pop = document.getElementById(POPOVER_ID);
+    if (pop) pop.style.display = 'none';
+  }
+
+  function openPopoverForPill(pill, t, { pin = false } = {}) {
+    if (hideTimer) clearTimeout(hideTimer);
+    if (activePill && activePill !== pill) {
+      syncPillUiState(activePill, { open: false, pinned: false });
+    }
+    activePill = pill;
+    syncPillUiState(pill, { open: true, pinned: pin });
+    const pop = ensurePopover();
+    pop.dataset.atmUid = t.turnUid;
+    renderPopover(pop, t);
+    positionPopover(pill, pop);
   }
 
   function scheduleHide() {
@@ -278,8 +436,7 @@ export function buildInjectedRuntimeSource() {
     if (hideTimer) clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
       if (pinnedUid) return;
-      const pop = document.getElementById(POPOVER_ID);
-      if (pop) pop.style.display = 'none';
+      closePopover();
     }, 200);
   }
 
@@ -443,13 +600,120 @@ export function buildInjectedRuntimeSource() {
             contextText,
             msgSig: normalizeMatchText(sigSource).slice(0, 64) || sigSource.slice(0, 64),
             strictPreview: true,
-            alignRight: false,
-            isWideRow: false,
-            isCompact: false,
+            alignRight: true,
+            insertAfterActionGroup: true,
+            isWideRow: rect.width >= 340,
+            isCompact: rect.width > 0 && rect.width < 340,
           });
         }
         return { footers };
       }
+    }
+
+    if (activeTool === 'devin') {
+      // Devin renders each assistant reply as [data-testid="transcript-agent-message"].
+      // The last reply of a completed turn is followed by a sibling feedback row
+      // (thumbs up/down on the left, action icons on the right). The pill belongs inside
+      // that row, right after the thumbs buttons. While the turn is still in progress
+      // no row exists yet, so the pill falls back to the end of the message container.
+      const findDevinFeedbackGroup = (msg) => {
+        const sib = msg.nextElementSibling;
+        if (!sib || sib.tagName !== 'DIV' || sib.hasAttribute('data-testid')) return null;
+        let row = null;
+        for (const child of sib.children) {
+          const cls = String(child.className || '');
+          if (cls.includes('justify-between') && cls.includes('flex-row')) {
+            row = child;
+            break;
+          }
+        }
+        if (!row) return null;
+        const left = Array.from(row.children).find((c) => c.tagName === 'DIV');
+        if (!left) return null;
+        const iconBtns = Array.from(left.querySelectorAll('button')).filter(
+          (b) => b.querySelector('svg') && !(b.innerText || '').trim()
+        );
+        if (iconBtns.length < 2) return null;
+        return left;
+      };
+      // While a turn is in progress, Devin shows a persistent activity indicator at the
+      // bottom of the transcript ("✦ Thinking …"): a flex row ending in an sr-only
+      // "In progress" label. It survives phase changes and never virtualizes, so it is
+      // the natural inline home for the pill; without it the pill falls back to the end
+      // of the message container. Sidebar session rows carry the same sr-only label, so
+      // candidates must sit inside the transcript column.
+      const findDevinLiveStatusMount = () => {
+        let best = null;
+        for (const s of document.querySelectorAll('span.sr-only')) {
+          if ((s.innerText || '').trim() !== 'In progress') continue;
+          const row = s.closest('div.flex.items-start') || s.parentElement;
+          if (!row) continue;
+          if (row.closest('div.worklog-group')) continue;
+          const r = row.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.left < 300) continue;
+          if (!best || r.top > best.top) best = { row, top: r.top };
+        }
+        return best ? best.row : null;
+      };
+      // While a worklog segment is active, the status instead shows inside the segment's
+      // own header row ("Navigating · 43s +6 −26"). The pill rides after its stats.
+      const findDevinEventHeaderMount = () => {
+        const groups = Array.from(document.querySelectorAll('div.worklog-group'));
+        for (let i = groups.length - 1; i >= 0; i--) {
+          const h = Array.from(groups[i].children).find(
+            (c) => c.classList && c.classList.contains('group/event-header')
+          );
+          if (!h) continue;
+          const r = h.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const txt = (h.innerText || '').trim();
+          if (/^worked for/i.test(txt)) continue;
+          if (!/in progress/i.test(txt)) continue;
+          const inner = Array.from(h.querySelectorAll('span')).find((s) => {
+            const cls = String(s.className || '');
+            return cls.includes('items-center') && cls.includes('gap-2') && cls.includes('whitespace-nowrap');
+          });
+          return inner || h;
+        }
+        return null;
+      };
+      const msgs = Array.from(document.querySelectorAll('[data-testid="transcript-agent-message"]'));
+      let lastVisibleMsg = null;
+      for (const msg of msgs) {
+        if (msg.closest('[data-pending="true"]') || msg.querySelector('[data-pending-reply]')) continue;
+        const r = msg.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) lastVisibleMsg = msg;
+      }
+      const footers = [];
+      for (const msg of msgs) {
+        if (msg.closest('[data-pending="true"]') || msg.querySelector('[data-pending-reply]')) continue;
+        const rect = msg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const contextText = cleanTextWithoutPill(msg);
+        if (!contextText) continue;
+        const feedbackGroup = findDevinFeedbackGroup(msg);
+        let mountEl = feedbackGroup || null;
+        let inRow = Boolean(feedbackGroup);
+        if (!mountEl && msg === lastVisibleMsg) {
+          const statusMount = findDevinLiveStatusMount() || findDevinEventHeaderMount();
+          if (statusMount) {
+            mountEl = statusMount;
+            inRow = true;
+          }
+        }
+        if (!mountEl) mountEl = msg;
+        footers.push({
+          el: mountEl,
+          contextText,
+          msgSig: normalizeMatchText(contextText).slice(0, 64),
+          strictPreview: true,
+          alignRight: true,
+          isWideRow: false,
+          isCompact: inRow || (rect.width > 0 && rect.width < 340),
+          inActionRow: inRow,
+        });
+      }
+      return { scrollRoot: null, footers };
     }
 
     const composerInfo = findChatComposerRect();
@@ -470,7 +734,7 @@ export function buildInjectedRuntimeSource() {
         continue;
       }
 
-      const isIdeChat = activeTool === 'cursor' || activeTool === 'codebuddy';
+      const isIdeChat = activeTool === 'cursor' || activeTool === 'codebuddy' || activeTool === 'devin';
       const isExplicitCursorFooter =
         activeTool === 'cursor' &&
         (el.classList?.contains('agent-transcript-turn-actions') ||
@@ -819,21 +1083,55 @@ export function buildInjectedRuntimeSource() {
     return assignedByFooter;
   }
 
+  function findAntigravityActionGroup(row) {
+    let fallback = null;
+    let best = null;
+    let bestButtonCount = 0;
+    for (const child of Array.from(row.children || [])) {
+      if (child.classList?.contains(PILL_CLASS)) continue;
+      if (!fallback && child.tagName === 'DIV') fallback = child;
+      const buttonCount = child.querySelectorAll ? child.querySelectorAll('button').length : 0;
+      if (buttonCount > bestButtonCount) {
+        best = child;
+        bestButtonCount = buttonCount;
+      }
+    }
+    return best || fallback;
+  }
+
+  function placePill(f, pill) {
+    if (f.insertAfterActionGroup) {
+      const anchor = findAntigravityActionGroup(f.el);
+      if (anchor && anchor !== pill) {
+        if (anchor.nextElementSibling !== pill) f.el.insertBefore(pill, anchor.nextElementSibling);
+      } else if (f.el.lastElementChild !== pill) {
+        f.el.appendChild(pill);
+      }
+      return;
+    }
+    if (f.alignRight) {
+      if (f.el.lastElementChild !== pill) f.el.appendChild(pill);
+    } else if (f.el.firstElementChild !== pill) {
+      f.el.insertBefore(pill, f.el.firstChild);
+    }
+  }
+
   function createPillElement() {
     const pill = document.createElement('span');
     pill.className = PILL_CLASS;
-    pill.addEventListener('mouseenter', () => {
+    pill.setAttribute('role', 'button');
+    pill.setAttribute('tabindex', '0');
+    pill.setAttribute('aria-expanded', 'false');
+    pill.setAttribute('data-pinned', '0');
+    const previewOpen = () => {
       if (pinnedUid) return;
       if (hideTimer) clearTimeout(hideTimer);
       const uid = pill.dataset.atmTurnUid;
       const t = uid ? turnsByUid.get(uid) : null;
       if (!t) return;
-      const pop = ensurePopover();
-      renderPopover(pop, t);
-      positionPopover(pill, pop);
-    });
-    pill.addEventListener('mouseleave', () => scheduleHide());
-    pill.addEventListener('click', (e) => {
+      openPopoverForPill(pill, t, { pin: false });
+    };
+    const togglePin = (e) => {
       e?.stopPropagation?.();
       if (hideTimer) clearTimeout(hideTimer);
       const uid = pill.dataset.atmTurnUid;
@@ -841,13 +1139,21 @@ export function buildInjectedRuntimeSource() {
       if (!t) return;
       const pop = ensurePopover();
       if (pinnedUid === uid && pop.style.display === 'block') {
-        pinnedUid = null;
-        pop.style.display = 'none';
+        closePopover();
       } else {
         pinnedUid = uid;
-        pop.dataset.atmUid = uid;
-        renderPopover(pop, t);
-        positionPopover(pill, pop);
+        openPopoverForPill(pill, t, { pin: true });
+      }
+    };
+    pill.addEventListener('mouseenter', previewOpen);
+    pill.addEventListener('mouseleave', () => scheduleHide());
+    pill.addEventListener('focus', previewOpen);
+    pill.addEventListener('blur', () => scheduleHide());
+    pill.addEventListener('click', togglePin);
+    pill.addEventListener('keydown', (e) => {
+      if (e?.key === 'Enter' || e?.key === ' ') {
+        e.preventDefault?.();
+        togglePin(e);
       }
     });
     return pill;
@@ -867,30 +1173,33 @@ export function buildInjectedRuntimeSource() {
     const assigned = matchingTurns(footers);
     const currentFooters = new Set(footers.map((footer) => footer.el));
     for (const pill of document.querySelectorAll('.' + PILL_CLASS)) {
-      if (!currentFooters.has(pill.parentElement)) pill.remove();
+      if (!currentFooters.has(pill.parentElement)) {
+        if (pill === activePill) closePopover();
+        pill.remove();
+      }
     }
     for (const f of footers) {
       const t = assigned.get(f);
       let pill = f.el.querySelector(':scope > .' + PILL_CLASS);
       if (!t) {
-        if (pill) pill.remove();
+        if (pill) {
+          if (pill === activePill) closePopover();
+          pill.remove();
+        }
         continue;
       }
-      if (!pill) {
-        pill = createPillElement();
-        if (f.alignRight) f.el.appendChild(pill);
-        else f.el.insertBefore(pill, f.el.firstChild);
-      } else if (f.alignRight && f.el.lastElementChild !== pill) {
-        f.el.appendChild(pill);
-      } else if (!f.alignRight && f.el.firstElementChild !== pill) {
-        f.el.insertBefore(pill, f.el.firstChild);
-      }
+      if (!pill) pill = createPillElement();
+      placePill(f, pill);
       const alignVal = f.alignRight ? 'right' : 'left';
       if (pill.getAttribute('data-align') !== alignVal) pill.setAttribute('data-align', alignVal);
       const wideVal = f.isWideRow ? '1' : '0';
       if (pill.getAttribute('data-wide-row') !== wideVal) pill.setAttribute('data-wide-row', wideVal);
       const compactVal = f.isCompact ? '1' : '0';
       if (pill.getAttribute('data-compact') !== compactVal) pill.setAttribute('data-compact', compactVal);
+      const inRowVal = f.inActionRow ? '1' : '0';
+      if (pill.getAttribute('data-in-row') !== inRowVal) pill.setAttribute('data-in-row', inRowVal);
+      const afterActionsVal = f.insertAfterActionGroup ? '1' : '0';
+      if (pill.getAttribute('data-after-actions') !== afterActionsVal) pill.setAttribute('data-after-actions', afterActionsVal);
       if (f.el.dataset.atmMsgSig !== f.msgSig) f.el.dataset.atmMsgSig = f.msgSig;
 
       const sig = [
@@ -1002,20 +1311,17 @@ export function buildInjectedRuntimeSource() {
     if (!pinnedUid) return;
     const target = e?.target;
     if (target?.closest?.('.' + PILL_CLASS + ', #' + POPOVER_ID)) return;
-    pinnedUid = null;
-    const pop = document.getElementById(POPOVER_ID);
-    if (pop) pop.style.display = 'none';
+    closePopover();
   };
   const handleDocKeydown = (e) => {
     if (e?.key !== 'Escape') return;
     const pop = document.getElementById(POPOVER_ID);
     if (pop && pop.style.display === 'block') {
-      pinnedUid = null;
-      pop.style.display = 'none';
+      closePopover();
     }
   };
   if (!startObserving()) document.addEventListener('DOMContentLoaded', startObserving, { once: true });
-  document.addEventListener('scroll', scheduleRemount, true);
+  document.addEventListener('scroll', scheduleRemount, { capture: true, passive: true });
   document.addEventListener('click', handleDocClick);
   document.addEventListener('keydown', handleDocKeydown);
 
@@ -1031,7 +1337,7 @@ export function buildInjectedRuntimeSource() {
     }
     obs.disconnect();
     document.removeEventListener('DOMContentLoaded', startObserving);
-    document.removeEventListener('scroll', scheduleRemount, true);
+    document.removeEventListener('scroll', scheduleRemount, { capture: true });
     document.removeEventListener('click', handleDocClick);
     document.removeEventListener('keydown', handleDocKeydown);
     document.getElementById(STYLE_ID)?.remove();
@@ -1113,7 +1419,61 @@ export class CdpInlineInjector {
     this.pushChains = new Map();
     /** tool -> debounce timer for event-driven pushes. */
     this.pendingPushTimers = new Map();
+    /** tool -> cumulative injection/discovery health counters. */
+    this.statsByTool = new Map();
     this.runtimeSource = buildInjectedRuntimeSource();
+  }
+
+  getToolStats(tool) {
+    let stats = this.statsByTool.get(tool);
+    if (!stats) {
+      stats = {
+        tool,
+        pushAttempts: 0,
+        pushSuccesses: 0,
+        pushFailures: 0,
+        emptyPushes: 0,
+        noopPushes: 0,
+        targetAttempts: 0,
+        targetSuccesses: 0,
+        targetFailures: 0,
+        probeAttempts: 0,
+        probeFailures: 0,
+        lastTargetCount: 0,
+        lastPushAtMs: null,
+        lastSuccessAtMs: null,
+        lastFailureAtMs: null,
+        lastError: null,
+      };
+      this.statsByTool.set(tool, stats);
+    }
+    return stats;
+  }
+
+  getStats() {
+    const tools = new Set(this.specs.map((spec) => spec.tool));
+    for (const tool of this.statsByTool.keys()) tools.add(tool);
+    return Object.fromEntries(Array.from(tools).sort().map((tool) => {
+      const base = { ...this.getToolStats(tool) };
+      const prefix = `${tool}:`;
+      let watchersTotal = 0;
+      let watchersOpen = 0;
+      for (const w of this.watchers.values()) {
+        if (w.tool !== tool) continue;
+        watchersTotal += 1;
+        if (w.open) watchersOpen += 1;
+      }
+      let injectedTargets = 0;
+      for (const key of this.lastPushedByTarget.keys()) {
+        if (key.startsWith(prefix)) injectedTargets += 1;
+      }
+      return [tool, {
+        ...base,
+        watchersTotal,
+        watchersOpen,
+        injectedTargets,
+      }];
+    }));
   }
 
   resolvePort(spec, { listeningPorts = null, isListening = null } = {}) {
@@ -1230,7 +1590,33 @@ export class CdpInlineInjector {
 
   /** Push the current turns to every target of `spec`. Calls for one tool run one after another. */
   pushTool(spec, opts = {}) {
-    return this.queueToolAction(spec.tool, () => this.pushToolOnce(spec, opts));
+    return this.queueToolAction(spec.tool, async () => {
+      const stats = this.getToolStats(spec.tool);
+      stats.pushAttempts += 1;
+      stats.lastPushAtMs = this.nowFn();
+      const targetFailuresBefore = stats.targetFailures;
+      try {
+        const ok = await this.pushToolOnce(spec, opts);
+        if (ok) {
+          stats.pushSuccesses += 1;
+          stats.lastSuccessAtMs = this.nowFn();
+          stats.lastError = null;
+        } else if (stats.targetFailures > targetFailuresBefore) {
+          stats.pushFailures += 1;
+          stats.lastFailureAtMs = this.nowFn();
+        } else if (stats.lastTargetCount === 0) {
+          stats.emptyPushes += 1;
+        } else {
+          stats.noopPushes += 1;
+        }
+        return ok;
+      } catch (err) {
+        stats.pushFailures += 1;
+        stats.lastFailureAtMs = this.nowFn();
+        stats.lastError = String(err?.message || err || 'push failed').slice(0, 240);
+        throw err;
+      }
+    });
   }
 
   queueToolAction(tool, action) {
@@ -1245,6 +1631,8 @@ export class CdpInlineInjector {
   }
 
   async pushToolOnce(spec, { force = false } = {}) {
+    const stats = this.getToolStats(spec.tool);
+    stats.lastTargetCount = 0;
     if (typeof this.shouldPushTool === 'function' && !this.shouldPushTool(spec.tool)) {
       this.closeWatchersForTool(spec.tool);
       return false;
@@ -1266,6 +1654,7 @@ export class CdpInlineInjector {
     for (const [k, w] of Array.from(this.watchers.entries())) {
       if (w.tool === spec.tool && !live.has(k)) this.closeWatcher(k);
     }
+    stats.lastTargetCount = live.size;
     if (live.size === 0) return false;
 
     for (const [k, target] of live) this.ensureWatcher(spec.tool, k, target);
@@ -1302,14 +1691,17 @@ export class CdpInlineInjector {
         if (this.nowFn() - prev.verifiedAtMs < this.revalidateMs) continue;
         // Cached as injected, but a reload we never heard about would have wiped it: verify cheaply.
         const epoch = this.targetEpochs.get(targetKey) || 0;
+        stats.probeAttempts += 1;
         const alive = await this.evaluateOnTarget(target.webSocketDebuggerUrl, buildRuntimeProbeExpression(sigHash));
         if (alive && (this.targetEpochs.get(targetKey) || 0) === epoch) {
           prev.verifiedAtMs = this.nowFn();
           continue;
         }
+        stats.probeFailures += 1;
         this.lastPushedByTarget.delete(targetKey);
       }
       const epoch = this.targetEpochs.get(targetKey) || 0;
+      stats.targetAttempts += 1;
       let ok = false;
       if (!force && prev && prev.url === targetUrl) {
         const fastExpr =
@@ -1327,10 +1719,13 @@ export class CdpInlineInjector {
       }
       if (ok) {
         anyOk = true;
+        stats.targetSuccesses += 1;
         // A navigation that raced this push has already destroyed the document we wrote into.
         if ((this.targetEpochs.get(targetKey) || 0) === epoch) {
           this.lastPushedByTarget.set(targetKey, { sig: sigHash, url: targetUrl, verifiedAtMs: this.nowFn() });
         }
+      } else {
+        stats.targetFailures += 1;
       }
     }
     return anyOk;
