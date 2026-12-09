@@ -906,10 +906,22 @@ export class ClaudeCodeAdapter {
     }
 
     const effectiveMaxFiles = resetPending ? Infinity : maxRecentFiles;
-    let files = this.listSessionFiles();
+    const scanStats = {
+      filesDiscovered: 0,
+      filesConsidered: 0,
+      filesSkipped: 0,
+      filesParsed: 0,
+      filesFailed: 0,
+      turnsParsed: 0,
+      errorFiles: [],
+    };
+    const discoveredFiles = this.listSessionFiles();
+    scanStats.filesDiscovered = discoveredFiles.length;
+    let files = discoveredFiles;
     if (Number.isFinite(effectiveMaxFiles)) {
       files = files.slice(0, effectiveMaxFiles);
     }
+    scanStats.filesConsidered = files.length;
 
     // Oldest-created first: the original session file owns the API calls that resumed or forked
     // copies of it repeat, and each call is counted exactly once.
@@ -919,11 +931,15 @@ export class ClaudeCodeAdapter {
     let hadReadError = false;
     for (const { fp, ownSessionId, mtimeMs, sizeBytes, ino } of files) {
       const mem = this.fileMtimes.get(fp);
-      if (mem && mem.mtimeMs === mtimeMs && mem.sizeBytes === sizeBytes) continue;
+      if (mem && mem.mtimeMs === mtimeMs && mem.sizeBytes === sizeBytes) {
+        scanStats.filesSkipped += 1;
+        continue;
+      }
 
       const cachedIngest = this.store.getIngestedFile?.(fp);
       if (cachedIngest && cachedIngest.mtimeMs === mtimeMs && cachedIngest.sizeBytes === sizeBytes) {
         this.fileMtimes.set(fp, { mtimeMs, sizeBytes });
+        scanStats.filesSkipped += 1;
         continue;
       }
 
@@ -938,6 +954,7 @@ export class ClaudeCodeAdapter {
       if (canIncremental && sizeBytes === cachedParser.byteOffset) {
         this.fileMtimes.set(fp, { mtimeMs, sizeBytes });
         this.store.setIngestedFile?.(fp, mtimeMs, sizeBytes);
+        scanStats.filesSkipped += 1;
         continue;
       }
 
@@ -957,7 +974,13 @@ export class ClaudeCodeAdapter {
           this.readFileCallsForTests += 1;
           delta = readFileDelta(fp, cachedParser.byteOffset, sizeBytes);
         } catch (err) {
-          if (err?.code !== 'ENOENT') hadReadError = true;
+          if (err?.code !== 'ENOENT') {
+            hadReadError = true;
+            scanStats.filesFailed += 1;
+            if (scanStats.errorFiles.length < 3 && !scanStats.errorFiles.includes(fp)) scanStats.errorFiles.push(fp);
+          } else {
+            scanStats.filesSkipped += 1;
+          }
           continue;
         }
         nextOffset = delta.nextOffset;
@@ -986,7 +1009,13 @@ export class ClaudeCodeAdapter {
           this.readFileCallsForTests += 1;
           fullDelta = readFileDelta(fp, 0, sizeBytes);
         } catch (err) {
-          if (err?.code !== 'ENOENT') hadReadError = true;
+          if (err?.code !== 'ENOENT') {
+            hadReadError = true;
+            scanStats.filesFailed += 1;
+            if (scanStats.errorFiles.length < 3 && !scanStats.errorFiles.includes(fp)) scanStats.errorFiles.push(fp);
+          } else {
+            scanStats.filesSkipped += 1;
+          }
           continue;
         }
         nextOffset = fullDelta.nextOffset;
@@ -1003,6 +1032,8 @@ export class ClaudeCodeAdapter {
         setBoundedParserCache(this.fileParsers, fp, parserEntry);
       }
 
+      scanStats.filesParsed += 1;
+      scanStats.turnsParsed += feedResult.turns.length;
       this.store.claimCallKeys?.(fp, seenCallKeys);
       if (typeof this.store.upsertTurnsBatch === 'function') {
         const batch = this.store.upsertTurnsBatch(feedResult.turns, {
@@ -1045,6 +1076,7 @@ export class ClaudeCodeAdapter {
       this._inPendingResetPass = false;
     }
 
+    this.lastScanStats = { ...scanStats, changedCount: changed.length };
     if (changed.length > 0 && this.onTurns) {
       this.onTurns(changed);
     }

@@ -471,3 +471,50 @@ test('cdp: injected runtime installs before <body> exists and attaches its obser
   assert.doesNotThrow(run);
   assert.equal(observed.length, 1);
 });
+
+test('cdp: injection health stats distinguish success, no-op cache hits, target failure, and no targets', async () => {
+  let now = 1_000_000;
+  const injector = new CdpInlineInjector({
+    specs: [{ tool: 'codex', port: 47921 }],
+    getTurnsForTool: () => [makeTurn(1)],
+    watchTargets: false,
+    nowFn: () => now,
+  });
+  const target = { id: 'win-1', type: 'page', url: 'app://-/index.html', webSocketDebuggerUrl: 'ws://127.0.0.1:47921/1' };
+  let targets = [target];
+  let evalOk = true;
+  injector.findTargets = async () => targets;
+  injector.evaluateOnTarget = async () => evalOk;
+  const spec = injector.specs[0];
+
+  assert.equal(await injector.pushTool(spec), true);
+  let stats = injector.getStats().codex;
+  assert.equal(stats.pushAttempts, 1);
+  assert.equal(stats.pushSuccesses, 1);
+  assert.equal(stats.targetAttempts, 1);
+  assert.equal(stats.targetSuccesses, 1);
+  assert.equal(stats.targetFailures, 0);
+  assert.equal(stats.lastTargetCount, 1);
+  assert.equal(stats.injectedTargets, 1);
+
+  assert.equal(await injector.pushTool(spec), false, 'fresh cache entry is a no-op');
+  stats = injector.getStats().codex;
+  assert.equal(stats.noopPushes, 1);
+  assert.equal(stats.pushFailures, 0);
+  assert.equal(stats.targetAttempts, 1);
+
+  evalOk = false;
+  assert.equal(await injector.pushTool(spec, { force: true }), false);
+  stats = injector.getStats().codex;
+  assert.equal(stats.targetAttempts, 2);
+  assert.equal(stats.targetFailures, 1);
+  assert.equal(stats.pushFailures, 1);
+  assert.equal(stats.lastFailureAtMs, now);
+
+  targets = [];
+  assert.equal(await injector.pushTool(spec, { force: true }), false);
+  stats = injector.getStats().codex;
+  assert.equal(stats.emptyPushes, 1);
+  assert.equal(stats.lastTargetCount, 0);
+  assert.equal(stats.injectedTargets, 0);
+});

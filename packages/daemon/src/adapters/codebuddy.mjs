@@ -547,19 +547,43 @@ export class CodeBuddyAdapter {
   scan({ maxRecent = 25, nowMs = Date.now() } = {}) {
     if (this.isEnabled && !this.isEnabled()) return [];
     const changed = [];
+    const scanStats = {
+      filesDiscovered: 0,
+      filesConsidered: 0,
+      filesSkipped: 0,
+      filesParsed: 0,
+      filesFailed: 0,
+      turnsParsed: 0,
+      errorFiles: [],
+    };
 
-    let ideSessions = this.findIdeSessions();
+    const ideDiscovered = this.findIdeSessions();
+    scanStats.filesDiscovered += ideDiscovered.length;
+    let ideSessions = ideDiscovered;
     if (Number.isFinite(maxRecent)) ideSessions = ideSessions.slice(0, maxRecent);
     for (const { sessionDir, idxFile, workspaceHash, mtimeMs, sizeBytes } of ideSessions.reverse()) {
       const mtimeSig = `${mtimeMs}:${sizeBytes}`;
-      if (this.indexMtimes.get(idxFile) === mtimeSig) continue;
+      if (this.indexMtimes.get(idxFile) === mtimeSig) {
+        scanStats.filesSkipped += 1;
+        continue;
+      }
       const cached = this.store.getIngestedFile?.(idxFile);
       if (cached && cached.mtimeMs === mtimeMs && cached.sizeBytes === sizeBytes) {
         this.indexMtimes.set(idxFile, mtimeSig);
+        scanStats.filesSkipped += 1;
+        continue;
+      }
+      let ideTurns;
+      try {
+        ideTurns = parseCodeBuddyIdeSessionDir(sessionDir, workspaceHash, { fallbackTimestampMs: mtimeMs });
+      } catch {
+        scanStats.filesFailed += 1;
+        if (scanStats.errorFiles.length < 3 && !scanStats.errorFiles.includes(idxFile)) scanStats.errorFiles.push(idxFile);
         continue;
       }
       this.indexMtimes.set(idxFile, mtimeSig);
-      const ideTurns = parseCodeBuddyIdeSessionDir(sessionDir, workspaceHash, { fallbackTimestampMs: mtimeMs });
+      scanStats.filesParsed += 1;
+      scanStats.turnsParsed += ideTurns.length;
       if (typeof this.store.upsertTurnsBatch === 'function') {
         const batch = this.store.upsertTurnsBatch(ideTurns, { enrichChanged: Boolean(this.onTurns) || ideTurns.length <= 200 });
         if (batch.changedCount > 0) changed.push(...batch.changedRecords);
@@ -572,7 +596,9 @@ export class CodeBuddyAdapter {
       this.store.setIngestedFile?.(idxFile, mtimeMs, sizeBytes);
     }
 
-    let cliFiles = this.findCliFiles();
+    const cliDiscovered = this.findCliFiles();
+    scanStats.filesDiscovered += cliDiscovered.length;
+    let cliFiles = cliDiscovered;
     if (this.pendingOpenCliFiles.size > 0) {
       const liveSet = new Set(cliFiles.map((f) => f.fp));
       for (const fp of Array.from(this.pendingOpenCliFiles.keys())) {
@@ -592,18 +618,26 @@ export class CodeBuddyAdapter {
       }
       cliFiles = top;
     }
+    scanStats.filesConsidered = ideSessions.length + cliFiles.length;
     for (const { fp, mtimeMs, sizeBytes } of cliFiles.reverse()) {
       const mtimeSig = `${mtimeMs}:${sizeBytes}`;
       const flushOpenTurns = nowMs - mtimeMs > OPEN_TURN_FLUSH_MS;
       const pending = this.pendingOpenCliFiles.get(fp);
       if (pending) {
         const modified = pending.mtimeMs !== mtimeMs || pending.sizeBytes !== sizeBytes;
-        if (!modified && !flushOpenTurns) continue;
+        if (!modified && !flushOpenTurns) {
+          scanStats.filesSkipped += 1;
+          continue;
+        }
       } else {
-        if (this.cliMtimes.get(fp) === mtimeSig) continue;
+        if (this.cliMtimes.get(fp) === mtimeSig) {
+          scanStats.filesSkipped += 1;
+          continue;
+        }
         const cached = this.store.getIngestedFile?.(fp);
         if (cached && cached.mtimeMs === mtimeMs && cached.sizeBytes === sizeBytes) {
           this.cliMtimes.set(fp, mtimeSig);
+          scanStats.filesSkipped += 1;
           continue;
         }
       }
@@ -613,6 +647,8 @@ export class CodeBuddyAdapter {
           fallbackTimestampMs: mtimeMs,
           flushOpenTurns,
         });
+        scanStats.filesParsed += 1;
+        scanStats.turnsParsed += turns.length;
         if (typeof this.store.upsertTurnsBatch === 'function') {
           const batch = this.store.upsertTurnsBatch(turns, { enrichChanged: Boolean(this.onTurns) || turns.length <= 200 });
           if (batch.changedCount > 0) changed.push(...batch.changedRecords);
@@ -631,10 +667,12 @@ export class CodeBuddyAdapter {
           this.store.setIngestedFile?.(fp, mtimeMs, sizeBytes);
         }
       } catch {
-        // ignore
+        scanStats.filesFailed += 1;
+        if (scanStats.errorFiles.length < 3 && !scanStats.errorFiles.includes(fp)) scanStats.errorFiles.push(fp);
       }
     }
 
+    this.lastScanStats = { ...scanStats, changedCount: changed.length };
     if (changed.length > 0 && this.onTurns) {
       this.onTurns(changed);
     }

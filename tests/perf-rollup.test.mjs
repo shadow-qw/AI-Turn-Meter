@@ -94,6 +94,18 @@ test('daily_rollup stays in exact parity across batch insert, update, delete, sy
     const receipt = store.getReceiptData({ date: '2026-11-19', nowMs: day2 });
     assert.equal(receipt.totals.turnCount, 1);
     assert.equal(receipt.streakDays, 1);
+
+    const sqlitePerf = store.getSqlitePerformanceStats();
+    assert.equal(sqlitePerf.operations.upsertTurnsBatch.calls, 1);
+    assert.equal(sqlitePerf.operations.upsertTurnsBatch.totalRows, 3);
+    assert.ok(sqlitePerf.operations.upsertTurn.calls >= 4);
+    assert.ok(sqlitePerf.operations.ensureRollupsReady.calls >= 2);
+    assert.ok(sqlitePerf.operations.ensureRollupsReady.workRuns >= 1);
+    assert.ok(sqlitePerf.operations.getUsageSummary.calls >= 3);
+    assert.equal(sqlitePerf.operations.syncFileTurns.calls, 3);
+    assert.equal(sqlitePerf.operations.deleteTurns.calls, 1);
+    assert.equal(sqlitePerf.operations.deleteTurnByUid.calls, 1);
+    assert.equal(sqlitePerf.lastOperation.name, 'getReceiptData');
   } finally {
     store.close();
   }

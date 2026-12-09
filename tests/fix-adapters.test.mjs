@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,8 +10,8 @@ const zstdCompressSync = typeof zlib.zstdCompressSync === 'function' ? zlib.zstd
 
 import { TurnStore } from '../packages/daemon/src/store.mjs';
 import { normalizeTurn } from '../packages/daemon/src/format.mjs';
-import { estimateTurnCost } from '../packages/daemon/src/pricing.mjs';
-import { forEachZstdLine } from '../packages/daemon/src/zstd.mjs';
+import { computeTurnModelBreakdown, estimateTurnCost } from '../packages/daemon/src/pricing.mjs';
+import { forEachFileLine, forEachZstdLine } from '../packages/daemon/src/zstd.mjs';
 import { parseClaudeCodeSessionContent } from '../packages/daemon/src/adapters/claude-code.mjs';
 import {
   AntigravityAdapter,
@@ -1516,6 +1516,345 @@ test('forEachZstdLine streams compressed files via native or CLI fallback and wa
     if (okCli) {
       assert.deepEqual(cliOut, lines);
     }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('forEachFileLine enforces maxLineChars on plain JSONL and cursor-hook-state preserves concurrent inflight state', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-line-lock-'));
+  try {
+    const bigLinePath = join(tmpDir, 'huge.jsonl');
+    writeFileSync(bigLinePath, `${'x'.repeat(256)}\n`, 'utf8');
+    const warnings = [];
+    const okTooLong = await forEachFileLine(bigLinePath, () => {}, {
+      maxLineChars: 64,
+      warn: (msg) => warnings.push(msg),
+    });
+    assert.equal(okTooLong, false);
+    assert.ok(warnings.some((w) => w.includes('exceeds 64 chars')));
+
+    const stateDir = join(tmpDir, 'state');
+    // Concurrent simulation across separate processes via cursor-hook-state module
+    const hookStateUrl = new URL('../packages/daemon/src/adapters/cursor-hook-state.mjs', import.meta.url).href;
+    const runChild = (convId, genId) =>
+      new Promise((resolve, reject) => {
+        const script = `
+          import { processCursorHookPayload } from ${JSON.stringify(hookStateUrl)};
+          processCursorHookPayload({ hook_event_name: 'beforeSubmitPrompt', conversation_id: ${JSON.stringify(convId)}, generation_id: ${JSON.stringify(genId)} }, { stateDir: ${JSON.stringify(stateDir)}, nowMs: 1000 });
+        `;
+        import('node:child_process').then(({ execFile }) => {
+          execFile(process.execPath, ['--input-type=module', '-e', script], (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      });
+
+    await Promise.all([
+      runChild('c-lock-1', 'g-1'),
+      runChild('c-lock-2', 'g-2'),
+      runChild('c-lock-3', 'g-3'),
+    ]);
+    const stop1 = processCursorHookPayload(
+      { hook_event_name: 'stop', conversation_id: 'c-lock-1', generation_id: 'g-1', input_tokens: 100, output_tokens: 20 },
+      { stateDir, nowMs: 2000 }
+    );
+    const stop2 = processCursorHookPayload(
+      { hook_event_name: 'stop', conversation_id: 'c-lock-2', generation_id: 'g-2', input_tokens: 100, output_tokens: 20 },
+      { stateDir, nowMs: 2000 }
+    );
+    const stop3 = processCursorHookPayload(
+      { hook_event_name: 'stop', conversation_id: 'c-lock-3', generation_id: 'g-3', input_tokens: 100, output_tokens: 20 },
+      { stateDir, nowMs: 2000 }
+    );
+    assert.equal(stop1?.durationMs, 1000);
+    assert.equal(stop2?.durationMs, 1000);
+    assert.equal(stop3?.durationMs, 1000);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cursor-hook-state fails closed on lock contention and avoids ambiguous generationless fallback', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-cursor-lock-'));
+  try {
+    const stateDir = join(tmpDir, 'state');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'cursor-inflight.json.lock'), 'held by test', 'utf8');
+    assert.throws(
+      () => processCursorHookPayload(
+        { hook_event_name: 'beforeSubmitPrompt', conversation_id: 'c-held', generation_id: 'g-held' },
+        { stateDir, nowMs: 1000, lockTimeoutMs: 25, staleLockMs: 60_000 }
+      ),
+      /lock unavailable/
+    );
+
+    const cleanDir = join(tmpDir, 'clean-state');
+    processCursorHookPayload(
+      { hook_event_name: 'beforeSubmitPrompt', conversation_id: 'c-par', generation_id: 'g-a' },
+      { stateDir: cleanDir, nowMs: 1000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'beforeSubmitPrompt', conversation_id: 'c-par', generation_id: 'g-b' },
+      { stateDir: cleanDir, nowMs: 1100 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'beforeShellExecution', conversation_id: 'c-par' },
+      { stateDir: cleanDir, nowMs: 1200 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'afterShellExecution', conversation_id: 'c-par' },
+      { stateDir: cleanDir, nowMs: 1400 }
+    );
+    const first = processCursorHookPayload(
+      { hook_event_name: 'stop', conversation_id: 'c-par', generation_id: 'g-a', input_tokens: 10, output_tokens: 2 },
+      { stateDir: cleanDir, nowMs: 2000 }
+    );
+    assert.equal(first.durationMs, 1000);
+    assert.equal(first.modelActiveMs, 1000);
+
+    // Once only g-b remains, generationless tool hooks may use the conversation fallback again.
+    processCursorHookPayload(
+      { hook_event_name: 'beforeShellExecution', conversation_id: 'c-par' },
+      { stateDir: cleanDir, nowMs: 2100 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'afterShellExecution', conversation_id: 'c-par' },
+      { stateDir: cleanDir, nowMs: 2300 }
+    );
+    const second = processCursorHookPayload(
+      { hook_event_name: 'stop', conversation_id: 'c-par', generation_id: 'g-b', input_tokens: 10, output_tokens: 2 },
+      { stateDir: cleanDir, nowMs: 2500 }
+    );
+    assert.equal(second.durationMs, 1400);
+    assert.equal(second.modelActiveMs, 1200);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('TurnStore drops legacy fingerprint_baselines, persists service_tier across reopen & rollup, and ignores fp-cwd hooks', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-store-tier-'));
+  try {
+    const dbPath = join(tmpDir, 'meter.db');
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE turns (
+        turn_uid TEXT PRIMARY KEY, tool TEXT NOT NULL, host TEXT NOT NULL,
+        session_id TEXT NOT NULL, turn_id TEXT NOT NULL, model TEXT NOT NULL,
+        workspace_path TEXT, workspace_hash TEXT, started_at_ms INTEGER,
+        completed_at_ms INTEGER NOT NULL, call_count INTEGER NOT NULL,
+        total_input_tokens INTEGER NOT NULL, uncached_input_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL, thinking_tokens INTEGER,
+        cache_rate_pct REAL, duration_ms INTEGER, model_active_ms INTEGER,
+        ttft_ms INTEGER, tps REAL, tps_method TEXT NOT NULL,
+        reply_preview TEXT, explicit_cost_usd REAL, usage_buckets_json TEXT
+      );
+      CREATE TABLE fingerprint_baselines (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, model TEXT NOT NULL,
+        target_name TEXT NOT NULL, sample_count INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL, distribution_json TEXT NOT NULL
+      );
+      PRAGMA user_version = 4;
+    `);
+    rawDb.close();
+
+    const completedAtMs = Date.now() - 30_000;
+    let store = new TurnStore(dbPath);
+    try {
+      const legacyTbl = store.db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fingerprint_baselines'`)
+        .get();
+      assert.equal(legacyTbl, undefined);
+      assert.equal(typeof store.saveFingerprintBaseline, 'undefined');
+
+      const turnCols = store.db.prepare('PRAGMA table_info(turns)').all().map((c) => c.name);
+      assert.ok(turnCols.includes('service_tier'));
+
+      const up = store.upsertTurn({
+        turnUid: 'codex:sess-tier:t1',
+        tool: 'codex',
+        host: 'codex-desktop',
+        sessionId: 'sess-tier',
+        turnId: 't1',
+        model: 'gpt-5.4',
+        startedAtMs: completedAtMs - 4000,
+        completedAtMs,
+        callCount: 1,
+        totalInputTokens: 100_000,
+        uncachedInputTokens: 100_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        serviceTier: 'priority',
+      });
+      assert.equal(up.changed, true);
+      assert.equal(up.record.serviceTier, 'priority');
+      // gpt-5.4 uncached input is $2.50/M -> 100k base $0.25 -> priority 2x = $0.50
+      assert.equal(up.record.estimatedCostUsd, 0.5);
+    } finally {
+      store.close();
+    }
+
+    store = new TurnStore(dbPath);
+    try {
+      const row = store.db.prepare(`SELECT * FROM turns WHERE turn_uid = ?`).get('codex:sess-tier:t1');
+      const roundTripped = store.rowToTurn(row);
+      assert.equal(roundTripped.serviceTier, 'priority');
+      assert.equal(roundTripped.estimatedCostUsd, 0.5);
+
+      store.db.exec(`UPDATE turns SET local_day = '', cached_cost_usd = 0, cached_cost_priced = 0; DELETE FROM daily_rollup;`);
+      store.ensureRollupsReady();
+      const summary = store.getUsageSummary({ nowMs: completedAtMs + 60_000 });
+      assert.equal(summary.today.estimatedCostUsd, 0.5);
+    } finally {
+      store.close();
+    }
+
+    const hookStateDir = join(tmpDir, 'fp-hook-state');
+    const fpCwd = join(tmpdir(), 'ai-turn-meter-fp-cwd');
+    const startIgnored = processCursorHookPayload(
+      { hook_event_name: 'beforeSubmitPrompt', conversation_id: 'c-fp', generation_id: 'g-fp', cwd: fpCwd },
+      { stateDir: hookStateDir, nowMs: 1000 }
+    );
+    const stopIgnored = processCursorHookPayload(
+      {
+        hook_event_name: 'stop',
+        conversation_id: 'c-fp',
+        generation_id: 'g-fp',
+        workspace_roots: [fpCwd],
+        input_tokens: 100,
+        output_tokens: 50,
+      },
+      { stateDir: hookStateDir, nowMs: 2000 }
+    );
+    assert.equal(startIgnored, null);
+    assert.equal(stopIgnored, null);
+    assert.equal(existsSync(join(hookStateDir, 'cursor-inflight.json')), false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('computeTurnModelBreakdown and TurnStore attach per-model breakdown only on multi-model turns', () => {
+  const singleTurn = {
+    model: 'gpt-5.4',
+    completedAtMs: Date.now(),
+    usageBuckets: [
+      { m: 'gpt-5.4', b: 'le_100k', c: 2, in: 10_000, u: 10_000, cr: 0, cw5: 0, cw1h: 0, out: 500 },
+      { m: 'gpt-5.4', b: 'gt_272k', c: 1, in: 300_000, u: 300_000, cr: 0, cw5: 0, cw1h: 0, out: 1_000 },
+    ],
+  };
+  assert.equal(computeTurnModelBreakdown(singleTurn), null);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-multi-model-'));
+  try {
+    const store = new TurnStore(join(tmpDir, 'meter.db'));
+    try {
+      const completedAtMs = Date.now() - 10_000;
+      const multi = store.upsertTurn({
+        turnUid: 'antigravity:sess-multi:t1',
+        tool: 'antigravity',
+        host: 'antigravity-desktop',
+        sessionId: 'sess-multi',
+        turnId: 't1',
+        model: 'claude-sonnet-4-6',
+        startedAtMs: completedAtMs - 5000,
+        completedAtMs,
+        callCount: 5,
+        totalInputTokens: 200_000,
+        uncachedInputTokens: 100_000,
+        cacheReadTokens: 100_000,
+        cacheWriteTokens: 0,
+        outputTokens: 3_000,
+        usageBuckets: [
+          { m: 'claude-haiku-4-5', b: 'le_100k', c: 2, in: 50_000, u: 50_000, cr: 0, cw5: 0, cw1h: 0, out: 1_000, ms: 5_000, so: 1_000 },
+          { m: 'claude-sonnet-4-6', b: 'le_100k', c: 3, in: 150_000, u: 50_000, cr: 100_000, cw5: 0, cw1h: 0, out: 2_000, ms: 20_000, so: 2_000 },
+        ],
+      });
+      const bd = multi.record.modelBreakdown;
+      assert.equal(Array.isArray(bd), true);
+      assert.equal(bd.length, 2);
+      assert.equal(bd[0].model, 'claude-haiku-4-5');
+      assert.equal(bd[0].callCount, 2);
+      assert.equal(bd[0].totalInputTokens, 50_000);
+      assert.equal(bd[0].outputTokens, 1_000);
+      assert.equal(bd[0].cacheRatePct, 0);
+      assert.equal(bd[0].tps, 200);
+      assert.equal(typeof bd[0].estimatedCostUsd, 'number');
+
+      assert.equal(bd[1].model, 'claude-sonnet-4-6');
+      assert.equal(bd[1].callCount, 3);
+      assert.equal(bd[1].totalInputTokens, 150_000);
+      assert.equal(bd[1].outputTokens, 2_000);
+      assert.equal(bd[1].cacheRatePct, 66.7);
+      assert.equal(bd[1].tps, 100);
+      assert.equal(typeof bd[1].estimatedCostUsd, 'number');
+
+      const sumSubCosts = Number((bd[0].estimatedCostUsd + bd[1].estimatedCostUsd).toFixed(6));
+      assert.equal(multi.record.estimatedCostUsd, sumSubCosts);
+
+      const single = store.upsertTurn({
+        turnUid: 'codex:sess-single:t1',
+        tool: 'codex',
+        host: 'codex-desktop',
+        sessionId: 'sess-single',
+        turnId: 't1',
+        model: 'gpt-5.4',
+        completedAtMs,
+        callCount: 1,
+        totalInputTokens: 10_000,
+        uncachedInputTokens: 10_000,
+        cacheReadTokens: 0,
+        outputTokens: 500,
+        usageBuckets: singleTurn.usageBuckets,
+      });
+      assert.equal('modelBreakdown' in single.record, false);
+    } finally {
+      store.close();
+    }
+
+    // parseAntigravityTranscriptDetailed with multi-model speedIndex emits per-model ms/so & tps
+    const transcript = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T03:00:00Z' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T03:00:05Z',
+        model: 'gemini-4-neon',
+        input_tokens: 10_000,
+        cache_read_tokens: 40_000,
+        output_tokens: 1_000,
+        tool_calls: [{ id: 'tc1' }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T03:00:15Z',
+        model: 'gemini-4-hydrogen',
+        input_tokens: 20_000,
+        cache_read_tokens: 80_000,
+        output_tokens: 3_000,
+        tool_calls: [],
+      }),
+    ].join('\n');
+    const speedIndex = new Map([
+      [1, { model: 'gemini-4-neon', streamingMs: 5_000, outputTokens: 1_000, thinkingTokens: null, ttftMs: 200 }],
+      [2, { model: 'gemini-4-hydrogen', streamingMs: 10_000, outputTokens: 3_000, thinkingTokens: null, ttftMs: 300 }],
+    ]);
+    const parsed = parseAntigravityTranscriptDetailed(transcript, { sessionId: 'ag-mm-tps', speedIndex });
+    assert.equal(parsed.turns.length, 1);
+    assert.equal(parsed.turns[0].tpsMethod, 'streaming_decode');
+    const parsedBd = computeTurnModelBreakdown(parsed.turns[0]);
+    assert.equal(parsedBd.length, 2);
+    assert.equal(parsedBd[0].model, 'gemini-4-neon');
+    assert.equal(parsedBd[0].tps, 200);
+    assert.equal(parsedBd[1].model, 'gemini-4-hydrogen');
+    assert.equal(parsedBd[1].tps, 300);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

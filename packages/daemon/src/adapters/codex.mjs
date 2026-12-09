@@ -814,6 +814,15 @@ export class CodexAdapter {
           this.fileMtimes.clear();
         }
 
+        const scanStats = {
+          filesDiscovered: 0,
+          filesConsidered: 0,
+          filesSkipped: 0,
+          filesParsed: 0,
+          filesFailed: 0,
+          turnsParsed: 0,
+          errorFiles: [],
+        };
         const collectLimit = Number.isFinite(effectiveMaxFiles) ? Math.max(effectiveMaxFiles * 3, 90) : Infinity;
         const rawPaths = [];
         collectJsonlFiles(this.sessionsDir, rawPaths, collectLimit);
@@ -869,6 +878,8 @@ export class CodexAdapter {
         }
         files = top;
       }
+      scanStats.filesDiscovered = rawPaths.length;
+      scanStats.filesConsidered = files.length;
 
       // Oldest-created first so parent rollouts claim replayed calls before forked children scan.
       files.sort((a, b) => a.orderMs - b.orderMs || a.mtimeMs - b.mtimeMs || (a.fp < b.fp ? -1 : a.fp > b.fp ? 1 : 0));
@@ -876,17 +887,25 @@ export class CodexAdapter {
       const changed = [];
       const newReadFailures = [];
       for (const { fp, mtimeMs, sizeBytes } of files) {
+        if (this._stopped) break;
         const flushOpenTurns = fp.endsWith('.jsonl.zst') || nowMs - mtimeMs > OPEN_TURN_FLUSH_MS;
         const pending = this.pendingOpenFiles.get(fp);
         if (pending) {
           const modified = pending.mtimeMs !== mtimeMs || pending.sizeBytes !== sizeBytes;
-          if (!modified && !flushOpenTurns) continue;
+          if (!modified && !flushOpenTurns) {
+            scanStats.filesSkipped += 1;
+            continue;
+          }
         } else {
           const mem = this.fileMtimes.get(fp);
-          if (mem && mem.mtimeMs === mtimeMs && mem.sizeBytes === sizeBytes) continue;
+          if (mem && mem.mtimeMs === mtimeMs && mem.sizeBytes === sizeBytes) {
+            scanStats.filesSkipped += 1;
+            continue;
+          }
           const cached = this.store.getIngestedFile?.(fp);
           if (cached && cached.mtimeMs === mtimeMs && cached.sizeBytes === sizeBytes) {
             this.fileMtimes.set(fp, { mtimeMs, sizeBytes });
+            scanStats.filesSkipped += 1;
             continue;
           }
         }
@@ -896,6 +915,7 @@ export class CodexAdapter {
           if (failure.mtimeMs !== mtimeMs || failure.sizeBytes !== sizeBytes) {
             this.readFailures.delete(fp);
           } else if (nowMs < failure.retryAtMs) {
+            scanStats.filesSkipped += 1;
             continue;
           }
         }
@@ -926,17 +946,22 @@ export class CodexAdapter {
             readError = msg;
           },
         });
+        if (this._stopped) break;
         if (!ok) {
           const prev = this.readFailures.get(fp);
           const attempts = prev && prev.mtimeMs === mtimeMs && prev.sizeBytes === sizeBytes ? prev.attempts + 1 : 1;
           const delayMs = Math.min(READ_RETRY_BASE_MS * 2 ** (attempts - 1), READ_RETRY_MAX_MS);
           this.readFailures.set(fp, { mtimeMs, sizeBytes, attempts, retryAtMs: Date.now() + delayMs });
           if (attempts === 1) newReadFailures.push(readError || fp);
+          scanStats.filesFailed += 1;
+          if (scanStats.errorFiles.length < 3 && !scanStats.errorFiles.includes(fp)) scanStats.errorFiles.push(fp);
           continue;
         }
         this.readFailures.delete(fp);
 
         const { turns, hasOpenTurns, sessionId, forkedFromId, allTurnUids } = parser.finish();
+        scanStats.filesParsed += 1;
+        scanStats.turnsParsed += turns.length;
         if (forkedFromId) {
           this.store.setCodexParent?.(sessionId, forkedFromId);
         }
@@ -973,6 +998,8 @@ export class CodexAdapter {
         );
       }
 
+      if (this._stopped) return changed;
+
       // Unreadable files are retried on their own backoff, so they do not hold the reset open (which
       // would force a full rescan every poll). They are re-parsed under the new rules once readable.
       if (resetPending && !Number.isFinite(effectiveMaxFiles)) {
@@ -980,6 +1007,7 @@ export class CodexAdapter {
         this.store.completeCodexIngestReset?.();
       }
 
+      this.lastScanStats = { ...scanStats, changedCount: changed.length };
       if (changed.length > 0 && this.onTurns) {
         this.onTurns(changed);
       }

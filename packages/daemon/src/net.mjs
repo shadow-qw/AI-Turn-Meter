@@ -247,7 +247,11 @@ export function resolveAppHelperBin() {
     candidates.push(join(srcDir, '..', '..', '..', '..', 'MacOS', 'AITurnMeter'));
   } catch {}
   candidates.push('/Applications/AI Turn Meter.app/Contents/MacOS/AITurnMeter');
-  candidates.push(join(homedir(), 'Applications', 'AI Turn Meter.app', 'Contents', 'MacOS', 'AITurnMeter'));
+  candidates.push(join(homedir(), 'Applications', 'AI Turn Meter.app', 'Contents/MacOS', 'AITurnMeter'));
+  try {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    candidates.push(join(srcDir, '..', '..', 'desktop-macos', '.build', 'release', 'AITurnMeterApp'));
+  } catch {}
   let resolved = null;
   for (const p of candidates) {
     try {
@@ -318,12 +322,18 @@ export async function getProxyState(nowMs = Date.now(), { runScutil = null, env 
   return p;
 }
 
-export function runProcessWithStdin(bin, args, inputStr, timeoutMs, { env = process.env } = {}) {
+export function runProcessWithStdin(
+  bin,
+  args,
+  inputStr,
+  timeoutMs,
+  { env = process.env, maxBuffer = 4 * 1024 * 1024 } = {}
+) {
   return new Promise((resolve) => {
     const child = execFile(
       bin,
       args,
-      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env },
+      { timeout: timeoutMs, maxBuffer, env },
       (err, stdout) => {
         if (err) {
           resolve({ ok: false, stdout: stdout || '', error: err.message });
@@ -410,7 +420,7 @@ function classifyHttpResult(status, text, headers, latencyMs) {
   };
 }
 
-async function nativeUrlSessionFetchRaw(
+export async function nativeUrlSessionFetchRaw(
   helperBin,
   url,
   {
@@ -421,7 +431,9 @@ async function nativeUrlSessionFetchRaw(
     redirect = 'follow',
     proxyUrl = null,
     strictProxy = false,
-  }
+    encoding = 'utf8',
+    maxBytes = 8 * 1024 * 1024,
+  } = {}
 ) {
   const startedAt = Date.now();
   const payload = JSON.stringify({
@@ -433,8 +445,12 @@ async function nativeUrlSessionFetchRaw(
     redirect,
     proxyUrl: proxyUrl || null,
     strictProxy: Boolean(strictProxy),
+    encoding,
+    maxBytes,
   });
-  const res = await runProcessWithStdin(helperBin, ['--net-fetch-json'], payload, timeoutMs + 3000);
+  const res = await runProcessWithStdin(helperBin, ['--net-fetch-json'], payload, timeoutMs + 3000, {
+    maxBuffer: 16 * 1024 * 1024,
+  });
   const latencyMs = Date.now() - startedAt;
   if (!res.ok || !res.stdout.trim()) {
     return {
@@ -452,13 +468,15 @@ async function nativeUrlSessionFetchRaw(
     const out = JSON.parse(res.stdout);
     const status = typeof out.status === 'number' ? out.status : null;
     const respHeaders = normalizeResponseHeaders(out.headers);
+    const bodyBase64 = typeof out.bodyBase64 === 'string' ? out.bodyBase64 : null;
     const text = typeof out.body === 'string' ? out.body : '';
     const finalUrl = typeof out.url === 'string' ? out.url : null;
-    if (!status) {
+    if (!status || out.error) {
       return {
         ok: false,
         status: null,
         text,
+        ...(bodyBase64 !== null ? { bodyBase64 } : {}),
         headers: respHeaders,
         finalUrl,
         latencyMs,
@@ -466,7 +484,11 @@ async function nativeUrlSessionFetchRaw(
         errorMessage: out.error || 'network error',
       };
     }
-    return { ...classifyHttpResult(status, text, respHeaders, latencyMs), finalUrl };
+    return {
+      ...classifyHttpResult(status, text, respHeaders, latencyMs),
+      ...(bodyBase64 !== null ? { bodyBase64 } : {}),
+      finalUrl,
+    };
   } catch (e) {
     return {
       ok: false,
@@ -652,6 +674,25 @@ export async function httpRequestRaw(
   } = {}
 ) {
   const startedAt = Date.now();
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(url || ''));
+  } catch {
+    parsedUrl = null;
+  }
+  if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) {
+    return {
+      ok: false,
+      status: null,
+      text: '',
+      headers: {},
+      finalUrl: null,
+      latencyMs: 0,
+      errorKind: 'network',
+      errorMessage: 'unsupported url scheme',
+    };
+  }
+
   const bodyStr =
     body !== null && body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined;
 
@@ -711,7 +752,10 @@ export async function httpRequestRaw(
   }
 
   const directFetch = typeof _directFetch === 'function' ? _directFetch : fetch;
-  const enforceNoDirect = Boolean(!targetIsLoopback && (strictProxy || explicitProxy || proxyState.hasSystemProxy));
+  const canRouteViaProxy = Boolean(routeProxyUrl || (helperBin && proxyState.hasSystemProxy));
+  const enforceNoDirect = Boolean(
+    !targetIsLoopback && (strictProxy || explicitProxy || (proxyState.hasSystemProxy && canRouteViaProxy))
+  );
   let attemptedNative = false;
   let attemptedCurl = false;
 
@@ -766,6 +810,8 @@ export async function httpRequestRaw(
   }
 
   if (enforceNoDirect) {
+    const pacMissingHelper =
+      !attemptedNative && !attemptedCurl && proxyState.hasSystemProxy && !canRouteViaProxy;
     return {
       ok: false,
       status: null,
@@ -774,7 +820,9 @@ export async function httpRequestRaw(
       finalUrl: null,
       latencyMs: Date.now() - startedAt,
       errorKind: 'network',
-      errorMessage: '代理连接失败，已阻止直连',
+      errorMessage: pacMissingHelper
+        ? '检测到系统 PAC 代理但缺少原生 Helper，请安装 AI Turn Meter.app 或显式配置代理地址'
+        : '代理连接失败，已阻止直连',
     };
   }
 

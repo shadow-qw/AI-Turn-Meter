@@ -10,7 +10,7 @@ import { CodeBuddyAdapter } from '../packages/daemon/src/adapters/codebuddy.mjs'
 import { CodexAdapter } from '../packages/daemon/src/adapters/codex.mjs';
 import { validateLocalRequest, verifyDaemonToken } from '../packages/daemon/src/auth.mjs';
 import { CdpInlineInjector } from '../packages/daemon/src/cdp-injector.mjs';
-import { probeCodexProtocol } from '../packages/daemon/src/fingerprint.mjs';
+import { runLmfpdCheck } from '../packages/daemon/src/fingerprint.mjs';
 import { httpRequestRaw } from '../packages/daemon/src/net.mjs';
 import { getAllQuotas, resetQuotaCacheForTests } from '../packages/daemon/src/quota.mjs';
 import { createMeterServer } from '../packages/daemon/src/server.mjs';
@@ -145,7 +145,6 @@ test('Daemon enforces local Host, blocks browser Origins, requires X-ATM-Token, 
       ['GET', '/v1/fingerprint/overview'],
       ['POST', '/v1/fingerprint/endpoints'],
       ['DELETE', '/v1/fingerprint/endpoints?id=x'],
-      ['DELETE', '/v1/fingerprint/baselines?id=x'],
       ['POST', '/v1/fingerprint/run'],
     ]) {
       const unauth = await fetch(`${base}${path}`, {
@@ -248,12 +247,17 @@ test('Shared net.mjs httpRequestRaw preserves headers/body and fingerprint uses 
 
   const tmpCodex = mkdtempSync(join(tmpdir(), 'atm-fp-net-'));
   try {
-    // Minimal codex home with API key so probeCodexProtocol invokes callModelOnce
+    // Minimal codex home with API key so runLmfpdCheck invokes httpRequestRaw
     const { writeFileSync } = await import('node:fs');
     writeFileSync(join(tmpCodex, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test-net-123' }));
-    const res = await probeCodexProtocol({
+    const res = await runLmfpdCheck({
+      targetType: 'codex',
       codexHome: tmpCodex,
-      modelOverride: 'gpt-6.1-sol',
+      endpointConfig: { model: 'gpt-6.1-sol' },
+      detectorOverride: {
+        builtAt: '2026-12-05T11:16:10.742Z',
+        analyze: () => ({ decision: 'unscorable', results: [], used_outputs: 0 }),
+      },
       fetchImpl: async () => ({
         ok: false,
         status: 429,
@@ -265,8 +269,8 @@ test('Shared net.mjs httpRequestRaw preserves headers/body and fingerprint uses 
       }),
     });
     assert.equal(res.ok, false);
-    assert.equal(res.details.headerEval.turnStateLength, 9);
-    assert.equal(res.responseModel, 'gpt-6.1-sol');
+    assert.equal(res.verdict, 'error');
+    assert.match(res.summary, /429/);
   } finally {
     rmSync(tmpCodex, { recursive: true, force: true });
   }
@@ -287,7 +291,7 @@ test('Disabled tools skip adapter scans and quota cache isolates enabledTools', 
     resetQuotaCacheForTests();
     const qOff = await getAllQuotas(Date.now(), {
       allowNetwork: false,
-      enabledTools: { codex: false, antigravity: false, cursor: false, codebuddy: false },
+      enabledTools: { codex: false, antigravity: false, cursor: false, codebuddy: false, devin: false },
     });
     assert.equal(qOff.codex.quotaWindows.length, 0);
     assert.equal(qOff.all.accountEmail, null);

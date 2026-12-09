@@ -1,5 +1,6 @@
+import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ import {
   buildRemoteSshOneLiner,
   patchCursorHooks,
 } from '../packages/daemon/src/installer.mjs';
-import { curlFetchRaw, redactProxyUrl } from '../packages/daemon/src/net.mjs';
+import { curlFetchRaw, httpRequestRaw, nativeUrlSessionFetchRaw, redactProxyUrl } from '../packages/daemon/src/net.mjs';
 import { createMeterServer } from '../packages/daemon/src/server.mjs';
 import { decompressZstdSync } from '../packages/daemon/src/zstd.mjs';
 
@@ -175,6 +176,86 @@ test('p0: installer hardens hooks version, SSH host/port validation, and zstd co
 
     const badZst = Buffer.from('not-a-valid-zstd-frame');
     assert.equal(decompressZstdSync(badZst, { warn: () => {} }), null);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('p0: httpRequestRaw blocks non-http schemes, handles PAC without helper gracefully, and VSCode extension restricts daemonUrl scope and token', async () => {
+  const fileRes = await httpRequestRaw('file:///etc/passwd', { timeoutMs: 2000 });
+  assert.equal(fileRes.ok, false);
+  assert.equal(fileRes.errorMessage, 'unsupported url scheme');
+
+  // PAC enabled without helperBin: non-strict allows direct fallback; strict fails closed
+  const pacState = { hasSystemProxy: true, fallbackProxyUrl: null };
+  let directCalls = 0;
+  const okDirect = await httpRequestRaw('https://api.example.com/v1/models', {
+    _proxyState: pacState,
+    _nativeHelperBin: null,
+    _directFetch: async () => {
+      directCalls += 1;
+      return { ok: true, status: 200, headers: new Map(), url: 'https://api.example.com/v1/models', text: async () => '{"ok":true}' };
+    },
+  });
+  assert.equal(okDirect.ok, true);
+  assert.equal(directCalls, 1);
+
+  const strictPac = await httpRequestRaw('https://api.example.com/v1/models', {
+    strictProxy: true,
+    _proxyState: pacState,
+    _nativeHelperBin: null,
+    _directFetch: async () => {
+      directCalls += 1;
+      throw new Error('must not bypass strictProxy');
+    },
+  });
+  assert.equal(strictPac.ok, false);
+  assert.match(strictPac.errorMessage, /PAC/);
+  assert.equal(directCalls, 1);
+
+  // VSCode extension scope & loopback-only token gating
+  const extPkg = JSON.parse(readFileSync(join(process.cwd(), 'packages/vscode-extension/package.json'), 'utf8'));
+  assert.equal(extPkg.contributes.configuration.properties['aiTurnMeter.daemonUrl'].scope, 'application');
+
+  const require = createRequire(import.meta.url);
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  const prevTok = process.env.AI_TURN_METER_TOKEN;
+  process.env.AI_TURN_METER_TOKEN = 'secret-daemon-tok';
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === 'vscode') return {};
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    const extPath = join(process.cwd(), 'packages/vscode-extension/extension.js');
+    delete require.cache[extPath];
+    const ext = require(extPath);
+    assert.deepEqual(ext.authHeaders(new URL('http://127.0.0.1:47831/v1/match')), {
+      'x-atm-token': 'secret-daemon-tok',
+    });
+    assert.deepEqual(ext.authHeaders(new URL('https://evil.example.com/v1/match')), {});
+    assert.equal(ext.fmtTokens(999_990), '1M');
+  } finally {
+    Module._load = origLoad;
+    if (prevTok === undefined) delete process.env.AI_TURN_METER_TOKEN;
+    else process.env.AI_TURN_METER_TOKEN = prevTok;
+  }
+});
+
+test('p0: nativeUrlSessionFetchRaw fails closed when helper reports error alongside status', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-native-net-'));
+  try {
+    const mockHelper = join(tmpDir, 'mock-helper.mjs');
+    writeFileSync(
+      mockHelper,
+      `#!${process.execPath}\nconsole.log(JSON.stringify({ ok: false, status: 200, body: "partial", error: "The network connection was lost." }));\n`,
+      'utf8'
+    );
+    chmodSync(mockHelper, 0o755);
+    const res = await nativeUrlSessionFetchRaw(mockHelper, 'https://example.com/api');
+    assert.equal(res.ok, false);
+    assert.equal(res.errorKind, 'network');
+    assert.match(res.errorMessage, /connection was lost/);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

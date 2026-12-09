@@ -25,6 +25,8 @@ import {
   openPendingApps,
   openSingleApp,
   parseAppAutostartAction,
+  parseDaemonPortFlag,
+  readFlagValue,
 } from '../packages/daemon/bin/cli.mjs';
 import {
   assertMinimumSystemVersionCompatible,
@@ -201,7 +203,67 @@ test('runDoctor reports version parity metadata and formatDoctorReport displays 
         vsixVersionMismatch: true,
         packageRoot: '/repo/current',
         node: { ok: true, version: '24.12.0', sqlite: true },
-        daemon: { ok: true, port: 47831, pid: 1234, version: '0.2.28' },
+        daemon: {
+          ok: true,
+          port: 47831,
+          pid: 1234,
+          version: '0.2.28',
+          adapters: {
+            codex: { scanCount: 3, errorCount: 0, running: false, lastSuccessAtMs: 1, lastChangedCount: 2, lastFilesParsed: 4, lastFilesSkipped: 7, lastFilesFailed: 1, lastTurnsParsed: 9, lastErrorFiles: ['/tmp/rollout-bad.jsonl'], lastError: null },
+            claude: { scanCount: 2, errorCount: 1, running: false, lastSuccessAtMs: null, lastChangedCount: null, lastError: 'parse failed' },
+          },
+          sqlite: {
+            slowOperationCount: 1,
+            maxDurationMs: 125.4,
+            lastOperation: { name: 'upsertTurnsBatch', durationMs: 125.4, rows: 200, atMs: 20, error: null },
+            operations: {
+              upsertTurnsBatch: {
+                calls: 2,
+                errors: 0,
+                workRuns: 2,
+                slowCalls: 1,
+                totalRows: 200,
+                totalDurationMs: 150.2,
+                maxDurationMs: 125.4,
+                lastDurationMs: 125.4,
+                lastRows: 200,
+                lastAtMs: 20,
+                lastError: null,
+                avgDurationMs: 75.1,
+              },
+              ensureRollupsReady: {
+                calls: 4,
+                errors: 0,
+                workRuns: 1,
+                slowCalls: 0,
+                totalRows: 200,
+                totalDurationMs: 20,
+                maxDurationMs: 10,
+                lastDurationMs: 1,
+                lastRows: 0,
+                lastAtMs: 21,
+                lastError: null,
+                avgDurationMs: 5,
+              },
+            },
+          },
+          cdp: {
+            cursor: {
+              pushAttempts: 5,
+              pushSuccesses: 4,
+              pushFailures: 1,
+              targetAttempts: 6,
+              targetFailures: 1,
+              lastTargetCount: 2,
+              injectedTargets: 1,
+              watchersOpen: 1,
+              watchersTotal: 2,
+              lastSuccessAtMs: 10,
+              lastFailureAtMs: 8,
+              lastError: null,
+            },
+          },
+        },
         launchAgent: {
           plistPath: '/tmp/test.plist',
           plistExists: true,
@@ -240,6 +302,35 @@ test('runDoctor reports version parity metadata and formatDoctorReport displays 
     assert.ok(laLine?.includes('[WARN]'), `Expected [WARN] on LaunchAgent line: ${laLine}`);
     assert.ok(cursorLine?.includes('[WARN]'), `Expected [WARN] on cursor VSIX drift: ${cursorLine}`);
     assert.ok(codebuddyLine?.includes('[INFO]'), `Expected [INFO] on matching VSIX: ${codebuddyLine}`);
+    const scanHeader = lines.find((l) => l.includes('数据源扫描'));
+    const codexScanLine = lines.find((l) => l.includes('codex') && l.includes('scans=3'));
+    const claudeScanLine = lines.find((l) => l.includes('claude') && l.includes('errors=1'));
+    assert.ok(scanHeader, 'Expected adapter scan section');
+    assert.ok(codexScanLine?.includes('[OK'), `Expected healthy codex scan line: ${codexScanLine}`);
+    assert.ok(
+      codexScanLine?.includes('parsed=4') && codexScanLine.includes('skipped=7') && codexScanLine.includes('failed=1') && codexScanLine.includes('turns=9') && codexScanLine.includes('错误文件=1:rollout-bad.jsonl'),
+      `Expected file scan counters in codex line: ${codexScanLine}`
+    );
+    assert.ok(claudeScanLine?.includes('[WARN]') && claudeScanLine.includes('parse failed'), `Expected claude scan warning: ${claudeScanLine}`);
+    const cdpHeader = lines.find((l) => l.includes('CDP 内嵌注入'));
+    const cursorCdpLine = lines.find((l) => l.includes('cursor') && l.includes('pushes=5'));
+    assert.ok(cdpHeader, 'Expected CDP injection section');
+    assert.ok(
+      cursorCdpLine?.includes('targets=1/2') && cursorCdpLine.includes('targetFail=1') && cursorCdpLine.includes('watchers=1/2'),
+      `Expected CDP target and watcher counters: ${cursorCdpLine}`
+    );
+    const sqliteHeader = lines.find((l) => l.includes('SQLite 同步操作'));
+    const batchSqliteLine = lines.find((l) => l.includes('upsertTurnsBatch'));
+    const rollupSqliteLine = lines.find((l) => l.includes('ensureRollupsReady'));
+    assert.ok(sqliteHeader, 'Expected SQLite operation section');
+    assert.ok(
+      batchSqliteLine?.includes('[WARN]') && batchSqliteLine.includes('rows=200') && batchSqliteLine.includes('slow=1'),
+      `Expected slow batch warning: ${batchSqliteLine}`
+    );
+    assert.ok(
+      rollupSqliteLine?.includes('calls=4 work=1 rows=200'),
+      `Expected rollup work/call counters: ${rollupSqliteLine}`
+    );
 
     // When managedByApp is true, LaunchAgent pointsToCurrentRoot=false should stay [OK  ]
     const appManagedLines = formatDoctorReport(
@@ -300,13 +391,23 @@ test('cmdAppAutostart strictly validates action and never deletes plist on unkno
   }
 });
 
-test('cmdOpen strips AI_TURN_METER_STABLE_ROOT and AI_TURN_METER_NODE_BIN from child env', async () => {
+test('cmdOpen strips AI_TURN_METER_*, ANTIGRAVITY_*, proxy vars, and temp proxy_cert CA vars from child env', async () => {
   const dirtyEnv = {
     PATH: '/usr/bin:/bin',
     HOME: '/Users/tester',
     AI_TURN_METER_STABLE_ROOT: '/Applications/AI Turn Meter.app/Contents/Resources/runtime',
     AI_TURN_METER_NODE_BIN: '/Applications/AI Turn Meter.app/Contents/Resources/runtime/node',
     AI_TURN_METER_MANAGED_BY: 'homebrew',
+    ANTIGRAVITY_SOURCE_METADATA: '{"foo":"bar"}',
+    ELECTRON_RUN_AS_NODE: '1',
+    HTTP_PROXY: 'http://127.0.0.1:50104',
+    HTTPS_PROXY: 'http://127.0.0.1:50104',
+    ALL_PROXY: 'http://127.0.0.1:50104',
+    http_proxy: 'http://127.0.0.1:50104',
+    https_proxy: 'http://127.0.0.1:50104',
+    SSL_CERT_FILE: '/var/folders/1n/abc/T/proxy_cert_12345.pem',
+    NODE_EXTRA_CA_CERTS: '/var/folders/1n/abc/T/proxy_cert_12345.pem',
+    CURL_CA_BUNDLE: '/etc/ssl/custom-corp-ca.pem',
     KEEP_ME: 'yes',
   };
 
@@ -314,6 +415,16 @@ test('cmdOpen strips AI_TURN_METER_STABLE_ROOT and AI_TURN_METER_NODE_BIN from c
   assert.equal(clean.AI_TURN_METER_STABLE_ROOT, undefined);
   assert.equal(clean.AI_TURN_METER_NODE_BIN, undefined);
   assert.equal(clean.AI_TURN_METER_MANAGED_BY, undefined);
+  assert.equal(clean.ANTIGRAVITY_SOURCE_METADATA, undefined);
+  assert.equal(clean.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(clean.HTTP_PROXY, undefined);
+  assert.equal(clean.HTTPS_PROXY, undefined);
+  assert.equal(clean.ALL_PROXY, undefined);
+  assert.equal(clean.http_proxy, undefined);
+  assert.equal(clean.https_proxy, undefined);
+  assert.equal(clean.SSL_CERT_FILE, undefined);
+  assert.equal(clean.NODE_EXTRA_CA_CERTS, undefined);
+  assert.equal(clean.CURL_CA_BUNDLE, '/etc/ssl/custom-corp-ca.pem');
   assert.equal(clean.KEEP_ME, 'yes');
   assert.equal(clean.PATH, '/usr/bin:/bin');
 
@@ -347,6 +458,7 @@ test('cmdOpen strips AI_TURN_METER_STABLE_ROOT and AI_TURN_METER_NODE_BIN from c
   assert.equal(openCalls[0].opts.env.AI_TURN_METER_STABLE_ROOT, undefined);
   assert.equal(openCalls[0].opts.env.AI_TURN_METER_NODE_BIN, undefined);
   assert.equal(openCalls[0].opts.env.AI_TURN_METER_MANAGED_BY, undefined);
+  assert.equal(openCalls[0].opts.env.ELECTRON_RUN_AS_NODE, undefined);
   assert.equal(openCalls[0].opts.env.KEEP_ME, 'yes');
 });
 
@@ -441,38 +553,34 @@ test('CDP readiness rejects empty and unrelated targets and skips a stale active
   }
 });
 
-test('cmdFingerprint prints one_click completely and surfaces daemon HTTP errors without offline fallback', async () => {
+test('cmdFingerprint formats lmfpd 3-round results and surfaces daemon HTTP errors without offline fallback', async () => {
   const lines = formatFingerprintOutput({
     ok: true,
-    mode: 'one_click',
-    passive: {
-      days: 7,
-      totalTurnsScanned: 42,
-      overallStatus: 'healthy',
-      byTool: {
-        codex: { toolLabel: 'Codex', status: 'healthy', turnCount: 42, anomalyCount: 0, latestModel: 'gpt-5.4' },
-      },
-      anomalies: [],
-    },
-    codexProto: {
-      ok: true,
-      verdict: 'healthy',
-      responseModel: 'gpt-5.4',
-      summary: '官方路由正常',
-    },
+    mode: 'lmfpd',
     run: {
-      mode: 'one_click',
-      targetName: '一键全面体检',
+      mode: 'lmfpd',
+      targetName: 'My Relay',
       verdict: 'healthy',
-      score: 100,
-      summary: '全部正常（扫描 42 轮 · Codex 路由正常（gpt-5.4））',
+      score: 94,
+      summary: '识别为 claude-opus-4.6（置信度 94%），与声明模型一致',
+      details: {
+        candidates: [
+          { model: 'claude-opus-4.6', displayName: 'claude-opus-4.6', probability: 0.94 },
+          { model: 'claude-sonnet-4.6', displayName: 'claude-sonnet-4.6', probability: 0.06 },
+        ],
+        rounds: [
+          { index: 1, ok: true, parsedCount: 305, expectedCount: 310, latencyMs: 1200 },
+          { index: 2, ok: true, parsedCount: 312, expectedCount: 315, latencyMs: 1100 },
+          { index: 3, ok: true, parsedCount: 298, expectedCount: 300, latencyMs: 1300 },
+        ],
+      },
     },
   });
   const text = lines.join('\n');
-  assert.match(text, /模型降智被动诊断/);
-  assert.match(text, /Codex 路由核验: healthy \(模型: gpt-5\.4\)/);
-  assert.match(text, /\[one_click\] 一键全面体检 \| 结论: healthy \(100\/100\)/);
-  assert.match(text, /全部正常/);
+  assert.match(text, /\[lmfpd\] My Relay \| 结论: healthy \(置信度 94%\)/);
+  assert.match(text, /claude-opus-4\.6 \(94%\)/);
+  assert.match(text, /第 1 次: 305\/310 数字 · 1200ms/);
+  assert.match(text, /第 3 次: 298\/300 数字 · 1300ms/);
 
   // Stub daemon returning HTTP 401 on /v1/fingerprint/run and /v1/providers DELETE
   const server = http.createServer((req, res) => {
@@ -483,7 +591,7 @@ test('cmdFingerprint prints one_click completely and surfaces daemon HTTP errors
     const port = await listenServer(server);
     const fpRes = await runSubprocessAsync(
       process.execPath,
-      [CLI_BIN, 'fingerprint', '--mode=quick', '--target=ep-custom'],
+      [CLI_BIN, 'fingerprint', '--target=ep-custom'],
       {
         env: {
           ...process.env,
@@ -595,6 +703,43 @@ test('CLI lightweight commands and cursor-hook.mjs emit zero SQLite Experimental
       await closeServer(stubServer);
     } catch {}
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon --once --json keeps stdout machine-readable for CLI and daemon bin', async () => {
+  const tmpState = mkdtempSync(join(tmpdir(), 'atm-daemon-once-json-'));
+  const probe = http.createServer((_req, res) => res.end('ok'));
+  try {
+    const freePort = await listenServer(probe);
+    await closeServer(probe);
+    const cases = [
+      ['cli', (port) => [CLI_BIN, 'daemon', '--once', '--json', `--port=${port}`]],
+      ['bin', (port) => [DAEMON_BIN, '--once', '--json', `--port=${port}`]],
+    ];
+    for (const [name, makeArgs] of cases) {
+      const res = await runSubprocessAsync(process.execPath, makeArgs(freePort), {
+        env: {
+          ...process.env,
+          HOME: tmpState,
+          AI_TURN_METER_DB: join(tmpState, `meter-${name}.db`),
+          AI_TURN_METER_DISABLE_CDP: '1',
+        },
+        timeoutMs: 12000,
+      });
+      assert.equal(res.code, 0, res.stderr);
+      assert.doesNotMatch(res.stdout, /\[ai-turn-meter\]/);
+      const parsed = JSON.parse(res.stdout);
+      assert.ok(parsed && typeof parsed === 'object');
+      assert.ok(Object.prototype.hasOwnProperty.call(parsed, 'updatedAtMs'));
+      assert.ok(Object.prototype.hasOwnProperty.call(parsed, 'recent'));
+      assert.match(res.stderr, /daemon listening on/);
+      assert.match(res.stderr, /daemon --once complete/);
+    }
+  } finally {
+    try {
+      await closeServer(probe);
+    } catch {}
+    rmSync(tmpState, { recursive: true, force: true });
   }
 });
 
@@ -1017,4 +1162,15 @@ test('assertReleaseNodeVersion requires the .nvmrc Node so local and CI gzip byt
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('cli readFlagValue preserves "=" inside values and parseDaemonPortFlag rejects invalid ports', async () => {
+  assert.equal(readFlagValue(['--app=/tmp/A=B/App.app'], '--app='), '/tmp/A=B/App.app');
+  assert.equal(parseDaemonPortFlag(['--port=47832'], 47831), 47832);
+  assert.equal(parseDaemonPortFlag(['--port=abc'], 47831), null);
+  assert.equal(parseDaemonPortFlag(['--port=0'], 47831), null);
+
+  const badDaemon = await runSubprocessAsync(process.execPath, [CLI_BIN, 'daemon', '--port=notanumber']);
+  assert.notEqual(badDaemon.code, 0);
+  assert.match(badDaemon.stderr, /invalid --port/);
 });

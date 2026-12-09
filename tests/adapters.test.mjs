@@ -873,6 +873,7 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
       this._style = { display: 'block', flexDirection: 'row', justifyContent: 'normal', visibility: 'visible', opacity: '1', overflowY: 'visible', ...style };
       this.children = [];
       this.childNodes = [];
+      this.listeners = new Map();
       this.parentElement = null;
       this._text = text;
       if (text) this.childNodes.push({ nodeType: 3, nodeValue: text });
@@ -1100,15 +1101,19 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
 
   assert.equal(bar1.lastElementChild.classList.contains('ai-turn-meter-inline-pill'), true);
   assert.equal(bar1.lastElementChild.getAttribute('data-align'), 'right');
+  assert.equal(bar1.lastElementChild.getAttribute('role'), 'button');
   assert.equal(bar1.lastElementChild.dataset.atmTurnUid, 'cursor:ssh-1:t1');
   assert.equal(bar1.lastElementChild.querySelector('.atm-cost')?.text, '$0.0042');
-  assert.match(bar1.lastElementChild.text, /总17\.3ktok/);
+  assert.match(bar1.lastElementChild.text, /17\.3ktok/);
+  assert.doesNotMatch(bar1.lastElementChild.text, /总/);
   assert.match(bar1.lastElementChild.text, /59\.6tok\/s/);
   assert.doesNotMatch(bar1.lastElementChild.text, /输入|输出/);
 
   bar1.lastElementChild.dispatch('mouseenter');
   const pop = doc.getElementById('ai-turn-meter-inline-popover');
   assert.ok(pop, 'hovering pill creates popover');
+  assert.equal(pop.querySelector('.atm-models'), null);
+  assert.doesNotMatch(pop.text, /多模型/);
   assert.match(pop.text, /输入/);
   assert.match(pop.text, /输出/);
   assert.match(pop.text, /缓存率/);
@@ -1118,6 +1123,8 @@ test('Injected runtime mounts right-aligned pills onto Cursor virtualized turn-a
 
   bar1.lastElementChild.dispatch('click', { stopPropagation() {} });
   assert.equal(pop.style.display, 'block');
+  assert.equal(bar1.lastElementChild.getAttribute('data-pinned'), '1');
+  assert.equal(bar1.lastElementChild.getAttribute('aria-expanded'), 'true');
   bar1.lastElementChild.dispatch('click', { stopPropagation() {} });
   assert.equal(pop.style.display, 'none');
 
@@ -1290,6 +1297,7 @@ test('Injected runtime matches Markdown-cleaned replyPreview and bounds Pass 3 w
       this._style = { display: 'flex', flexDirection: 'row', justifyContent: 'flex-end', visibility: 'visible', opacity: '1', overflowY: 'visible', ...style };
       this.children = [];
       this.childNodes = [];
+      this.listeners = new Map();
       this.parentElement = null;
       if (text) this.childNodes.push({ nodeType: 3, nodeValue: text });
       const self = this;
@@ -1537,6 +1545,7 @@ test('isEligibleCdpTarget, cleanTextWithoutPill style stripping, and batched app
       this._style = { display: 'flex', flexDirection: 'row', justifyContent: 'flex-end', visibility: 'visible', opacity: '1', overflowY: 'visible', ...style };
       this.children = [];
       this.childNodes = [];
+      this.listeners = new Map();
       this.parentElement = null;
       if (text) this.childNodes.push({ nodeType: 3, nodeValue: text });
       const self = this;
@@ -1869,7 +1878,7 @@ test('computeQuotaWindow calculates pace/reserve and getUsageSummary binds quota
   assert.equal(qReserve.remainingPct, 90);
   assert.equal(qReserve.pacePct, 60);
   assert.equal(qReserve.resetText, '3 小时后重置');
-  assert.match(qReserve.subtitle, /余量 30% · 持续到重置 · \d+\.\d 倍余量/);
+  assert.match(qReserve.subtitle, /领先进度 30% · 持续到重置 · \d+\.\d 倍余量/);
 
   // 5h window: 3h left (60% expected remaining), 30% remaining => deficit & predicted exhaustion
   const qDeficit = computeQuotaWindow({
@@ -2899,6 +2908,7 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
       this._style = { display: 'flex', flexDirection: 'row', justifyContent: 'flex-start', visibility: 'visible', opacity: '1', overflowY: 'visible', ...style };
       this.children = [];
       this.childNodes = [];
+      this.listeners = new Map();
       this.parentElement = null;
       if (text) this.childNodes.push({ nodeType: 3, nodeValue: text });
       const self = this;
@@ -2913,6 +2923,16 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
     get firstChild() { return this.childNodes[0] || null; }
     get firstElementChild() { return this.children[0] || null; }
     get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
+    }
+    get previousElementSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx > 0 ? this.parentElement.children[idx - 1] : null;
+    }
     appendChild(ch) {
       ch.parentElement = this;
       this.children.push(ch);
@@ -2937,7 +2957,13 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
     }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-    addEventListener() {}
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
     getBoundingClientRect() { return this._rect; }
     contains(other) {
       if (other === this) return true;
@@ -2995,9 +3021,12 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
     const row = new MiniEl('div', {
       rect: { left: 490, top: y + 60, right: 1250, bottom: y + 96, width: 760, height: 36 },
     });
+    const actionGroup = new MiniEl('div');
     for (const lbl of ['Copy', 'Good response', 'Bad response']) {
-      row.appendChild(new MiniEl('button', { attrs: { 'aria-label': lbl } }));
+      actionGroup.appendChild(new MiniEl('button', { attrs: { 'aria-label': lbl } }));
     }
+    row.appendChild(actionGroup);
+    row.appendChild(new MiniEl('span', { attrs: { 'data-screenshot-volatile': 'true' }, text: '4h ago' }));
     toolbar.appendChild(row);
     inner.appendChild(toolbar);
     fieldset.appendChild(inner);
@@ -3125,9 +3154,17 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
     },
   ];
 
-  // Phase 1: latest turn is still streaming, earlier turns must both get their pills
+  // Phase 1: latest turn is still streaming, earlier turns must both get their pills after native buttons
   win.__aiTurnMeterUpdateTurns(turns, 'antigravity');
-  assert.equal(t1.barRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-0`);
+  const t1Pill = t1.barRow.querySelector('.ai-turn-meter-inline-pill');
+  assert.ok(t1Pill);
+  assert.equal(t1Pill.getAttribute('data-align'), 'right');
+  assert.equal(t1Pill.getAttribute('data-wide-row'), '1');
+  assert.equal(t1Pill.getAttribute('data-after-actions'), '1');
+  assert.equal(t1.barRow.children[1], t1Pill);
+  assert.equal(t1Pill.nextElementSibling?.childNodes[0]?.nodeValue, '4h ago');
+  assert.notStrictEqual(t1.barRow.lastElementChild, t1Pill);
+  assert.equal(t1Pill.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-0`);
   assert.equal(t2.barRow.querySelector('.ai-turn-meter-inline-pill')?.dataset?.atmTurnUid, `antigravity:${sessionId}:turn-151-r2`);
   assert.deepEqual({ ...win.__aiTurnMeterMountReport() }, {
     sessionId,
@@ -3163,4 +3200,60 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
     replyCount: 3,
     mountedCount: 3,
   });
+
+  // When TPS is unavailable, omit N/A tok/s instead of displaying noisy placeholders
+  turns[turns.length - 1] = { ...turns[turns.length - 1], tps: null, estimatedCostUsd: 0.12 };
+  win.__aiTurnMeterUpdateTurns(turns, 'antigravity');
+  const noTpsPill = t3BarRow.querySelector('.ai-turn-meter-inline-pill');
+  const collectText = (n) =>
+    !n ? '' : n.nodeType === 3 ? n.nodeValue || '' : (n.childNodes || []).map(collectText).join('');
+  const noTpsText = collectText(noTpsPill);
+  assert.doesNotMatch(noTpsText, /N\/A/);
+  assert.match(noTpsText, /45\.4ktok/);
+  assert.match(noTpsText, /\$0\.12/);
+  assert.equal(noTpsPill?.getAttribute('aria-label'), '本轮用量：45.4k tok，$0.12');
+
+  // Opening a multi-model turn popover renders all participating models (modelBreakdown + usageBuckets fallback)
+  turns[0] = {
+    ...turns[0],
+    model: 'gemini-4-hydrogen',
+    callCount: 27,
+    modelBreakdown: [
+      { model: 'gemini-4-neon', callCount: 12, totalInputTokens: 3_426_037, outputTokens: 21_376, tps: 142, estimatedCostUsd: 2.31 },
+      { model: 'gemini-4-hydrogen', callCount: 15, totalInputTokens: 4_533_286, outputTokens: 16_016, tps: 219, estimatedCostUsd: 2.96 },
+    ],
+  };
+  win.__aiTurnMeterUpdateTurns(turns, 'antigravity');
+  const multiPill = t1.barRow.querySelector('.ai-turn-meter-inline-pill');
+  multiPill.dispatch('click', { stopPropagation() {} });
+  const pop = doc.getElementById('ai-turn-meter-inline-popover');
+  assert.ok(pop);
+  const popText = collectText(pop);
+  assert.match(popText, /多模型 \(2\)/);
+  assert.match(popText, /gemini-4-neon/);
+  assert.match(popText, /3\.45M tok · 142 tok\/s · \$2\.31/);
+  assert.match(popText, /gemini-4-hydrogen/);
+  assert.match(popText, /4\.55M tok · 219 tok\/s · \$2\.96/);
+  assert.doesNotMatch(popText, /12次|15次/);
+
+  // Fallback to raw usageBuckets when precomputed modelBreakdown is absent
+  turns[2] = {
+    ...turns[2],
+    model: 'gemini-4-hydrogen',
+    callCount: 6,
+    usageBuckets: [
+      { m: 'gemini-4-neon', b: 'le_100k', c: 2, in: 80_000, u: 20_000, cr: 60_000, cw5: 0, cw1h: 0, out: 1_000, ms: 10_000, so: 1_000 },
+      { m: 'gemini-4-hydrogen', b: 'gt_272k', c: 4, in: 300_000, u: 50_000, cr: 250_000, cw5: 0, cw1h: 0, out: 2_000, ms: 10_000, so: 2_000 },
+    ],
+  };
+  win.__aiTurnMeterUpdateTurns(turns, 'antigravity');
+  const fallbackPill = t2.barRow.querySelector('.ai-turn-meter-inline-pill');
+  fallbackPill.dispatch('click', { stopPropagation() {} });
+  const popFallbackText = collectText(doc.getElementById('ai-turn-meter-inline-popover'));
+  assert.match(popFallbackText, /多模型 \(2\)/);
+  assert.match(popFallbackText, /gemini-4-neon/);
+  assert.match(popFallbackText, /81k tok · 100 tok\/s/);
+  assert.match(popFallbackText, /gemini-4-hydrogen/);
+  assert.match(popFallbackText, /302k tok · 200 tok\/s/);
+  assert.doesNotMatch(popFallbackText, /2次|4次/);
 });

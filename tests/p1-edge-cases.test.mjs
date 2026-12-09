@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { CodexAdapter } from '../packages/daemon/src/adapters/codex.mjs';
 import { ExternalProviderRegistry } from '../packages/daemon/src/external-providers.mjs';
-import { computeJsDivergence, validateEndpointBaseUrl } from '../packages/daemon/src/fingerprint.mjs';
+import { modelsMatchSlug, validateEndpointBaseUrl } from '../packages/daemon/src/fingerprint.mjs';
 import { normalizeTurn } from '../packages/daemon/src/format.mjs';
 import { parseSystemProxyInfo, resetNetProxyCacheForTests } from '../packages/daemon/src/net.mjs';
 import { estimateTurnCost, loadCustomPricing, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
@@ -172,8 +172,11 @@ test('p1: quota wraps base64/JWT tokens ending with =, parses HTTP-date Retry-Af
   }
 });
 
-test('p1: fingerprint returns 0 JS divergence on dual all-zero vectors and validates endpoint base URLs', () => {
-  assert.equal(computeJsDivergence({ a: 0, b: 0 }, { a: 0, c: 0 }), 0);
+test('p1: fingerprint validates endpoint base URLs and normalizes model slug variants safely', () => {
+  assert.equal(modelsMatchSlug('claude-opus-4-6', 'claude-opus-4.6'), true);
+  assert.equal(modelsMatchSlug('anthropic/claude-opus-4-6-20260101', 'claude-opus-4.6'), true);
+  assert.equal(modelsMatchSlug('claude-opus-4-6', 'claude-haiku-4.5'), false);
+  assert.equal(modelsMatchSlug('gpt-5.4-mini', 'gpt-5.4'), false);
   assert.equal(validateEndpointBaseUrl('https://api.openai.com/v1').ok, true);
   assert.equal(validateEndpointBaseUrl('http://127.0.0.1:8080/v1').ok, true);
   assert.equal(validateEndpointBaseUrl('ftp://example.com/v1').ok, false);

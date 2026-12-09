@@ -22,10 +22,9 @@ import { drainCursorSpool } from '../packages/daemon/src/adapters/cursor.mjs';
 import { CdpInlineInjector } from '../packages/daemon/src/cdp-injector.mjs';
 import { ExternalProviderRegistry } from '../packages/daemon/src/external-providers.mjs';
 import {
+  inspectLocalClaudeConfig,
   inspectLocalCodexConfig,
-  probeCodexProtocol,
-  runQuickCapabilityProbes,
-  runTokenDistributionFingerprint,
+  runLmfpdCheck,
 } from '../packages/daemon/src/fingerprint.mjs';
 import {
   buildAppLaunchAgentPlist,
@@ -37,7 +36,7 @@ import {
   httpRequestRaw,
   resetNetProxyCacheForTests,
 } from '../packages/daemon/src/net.mjs';
-import { estimateTurnCost, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
+import { estimateTurnCost, getPricingDataMeta, resolveModelPricing } from '../packages/daemon/src/pricing.mjs';
 import {
   fetchAntigravityQuota,
   fetchCodexQuota,
@@ -139,31 +138,14 @@ test('fingerprint: custom Codex model_provider without env_key refuses probes an
       throw new Error('fetch should NEVER be called when custom provider env_key is missing');
     };
 
-    const protoRes = await probeCodexProtocol({ codexHome, fetchImpl: forbiddenFetch });
-    assert.equal(protoRes.ok, false);
-    assert.equal(protoRes.verdict, 'unavailable');
-    assert.match(protoRes.summary, /ATM_TEST_RELAY_KEY|API Key/);
-    assert.equal(fetchCalls, 0);
-
-    const quickRes = await runQuickCapabilityProbes({
+    const lmfpdMissingRes = await runLmfpdCheck({
       targetType: 'codex',
       codexHome,
       fetchImpl: forbiddenFetch,
     });
-    assert.equal(quickRes.ok, false);
-    assert.equal(quickRes.verdict, 'unavailable');
-    assert.match(quickRes.summary, /ATM_TEST_RELAY_KEY|API Key/);
-    assert.equal(fetchCalls, 0);
-
-    const deepRes = await runTokenDistributionFingerprint({
-      targetType: 'codex',
-      codexHome,
-      sampleCount: 10,
-      fetchImpl: forbiddenFetch,
-    });
-    assert.equal(deepRes.ok, false);
-    assert.equal(deepRes.verdict, 'unavailable');
-    assert.match(deepRes.summary, /ATM_TEST_RELAY_KEY|API Key/);
+    assert.equal(lmfpdMissingRes.ok, false);
+    assert.equal(lmfpdMissingRes.verdict, 'unavailable');
+    assert.match(lmfpdMissingRes.summary, /ATM_TEST_RELAY_KEY|API Key/);
     assert.equal(fetchCalls, 0);
 
     // When the custom provider's env_key IS set, use ONLY that key and NEVER send ChatGPT-Account-Id or OAuth token
@@ -175,20 +157,72 @@ test('fingerprint: custom Codex model_provider without env_key refuses probes an
     assert.equal(cfgWithKey.accessToken, null);
     assert.equal(cfgWithKey.accountId, null);
 
-    let capturedHeaders = null;
+    const capturedHeadersList = [];
     const captureFetch = async (_url, init) => {
-      capturedHeaders = init.headers;
+      capturedHeadersList.push(init.headers);
       return {
         ok: true,
         status: 200,
         headers: new Map([['openai-model', 'gpt-5.4']]),
-        text: async () => JSON.stringify({ model: 'gpt-5.4', choices: [{ message: { content: 'OK' } }] }),
+        text: async () =>
+          JSON.stringify({
+            model: 'gpt-5.4',
+            choices: [{ message: { content: Array.from({ length: 300 }, (_, i) => (i % 355) + 1).join(', ') } }],
+          }),
       };
     };
-    const okProto = await probeCodexProtocol({ codexHome, fetchImpl: captureFetch });
-    assert.equal(okProto.ok, true);
-    assert.equal(capturedHeaders.Authorization, 'Bearer sk-relay-only-key');
-    assert.equal('ChatGPT-Account-Id' in capturedHeaders, false);
+    const mockDetector = {
+      builtAt: '2026-12-05T11:16:10.742Z',
+      analyze: () => ({
+        decision: 'scored',
+        prediction: 'gpt-5.4',
+        prediction_name: 'gpt-5.4',
+        family_prediction: 'gpt',
+        family_prediction_name: 'GPT',
+        probability: 0.95,
+        used_outputs: 3,
+        results: [
+          { model: 'gpt-5.4', display_name: 'gpt-5.4', family: 'gpt', family_name: 'GPT', score: 0.9, probability: 0.95 },
+        ],
+      }),
+    };
+    const okLmfpd = await runLmfpdCheck({
+      targetType: 'codex',
+      codexHome,
+      detectorOverride: mockDetector,
+      fetchImpl: captureFetch,
+    });
+    assert.equal(okLmfpd.ok, true);
+    assert.equal(capturedHeadersList.length, 3);
+    for (const h of capturedHeadersList) {
+      assert.equal(h.Authorization, 'Bearer sk-relay-only-key');
+      assert.equal('ChatGPT-Account-Id' in h, false);
+    }
+
+    // Custom Claude provider without settings key must refuse check and never leak ambient ANTHROPIC_API_KEY
+    const claudeHome = makeTmpDir('atm-claude-sec-');
+    const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-ambient-should-not-leak';
+    try {
+      writeFileSync(
+        join(claudeHome, 'settings.json'),
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://relay.claude.untrusted/v1', ANTHROPIC_MODEL: 'claude-opus-4-6' } })
+      );
+      const claudeCfg = inspectLocalClaudeConfig(claudeHome);
+      assert.equal(claudeCfg.configured, false);
+      const claudeRes = await runLmfpdCheck({
+        targetType: 'claude',
+        claudeHome,
+        fetchImpl: forbiddenFetch,
+      });
+      assert.equal(claudeRes.ok, false);
+      assert.equal(claudeRes.verdict, 'unavailable');
+      assert.equal(fetchCalls, 0);
+    } finally {
+      if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+      rmSync(claudeHome, { recursive: true, force: true });
+    }
   } finally {
     if (prevCustomKey === undefined) delete process.env.ATM_TEST_RELAY_KEY;
     else process.env.ATM_TEST_RELAY_KEY = prevCustomKey;
@@ -1109,9 +1143,12 @@ test('server: caches getSessionTitles (15s TTL / 3s forceRefresh guard), normali
     const usageAll = await (await fetch(`${base}/v1/usage?days=7&tool=all`)).json();
     assert.equal(usageAll.totals.turnCount, 3);
     assert.equal(usageAll.tool, null);
+    assert.equal(usageAll.pricing.version, getPricingDataMeta().version);
+    assert.equal(usageAll.pricing.builtInModelCount, getPricingDataMeta().builtInModelCount);
     const receiptAll = await (await fetch(`${base}/v1/receipt?scope=day&date=2026-11-23&tool=all`)).json();
     assert.equal(receiptAll.totals.turnCount, 3);
     assert.equal(receiptAll.toolFilter, 'all');
+    assert.equal(receiptAll.pricing.version, getPricingDataMeta().version);
 
     // 3. GET /v1/turns?excludeCloud=1 and excludeCloud=true exclude host='cursor-cloud'
     const noCloud1 = await (await fetch(`${base}/v1/turns?tool=cursor&excludeCloud=1`)).json();

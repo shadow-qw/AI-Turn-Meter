@@ -431,13 +431,8 @@ export function parseAntigravityTranscriptDetailed(
         const stepWeight = Math.max(1, inp + cr + out);
         modelWeights.set(resolvedStepModel, (modelWeights.get(resolvedStepModel) || 0) + stepWeight);
       }
-      stepUsages.push({
-        model: resolvedStepModel || null,
-        uncachedInput: inp,
-        cacheRead: cr,
-        output: out,
-      });
-
+      let stepStreamingMs = 0;
+      let stepStreamOut = 0;
       if (sp) {
         if (!seenEntries.has(sp)) {
           seenEntries.add(sp);
@@ -454,9 +449,20 @@ export function parseAntigravityTranscriptDetailed(
           ) {
             sumStreamingMs += sp.streamingMs;
             sumStreamOut += spOut;
+            stepStreamingMs = sp.streamingMs;
+            stepStreamOut = spOut;
           }
         }
       }
+      stepUsages.push({
+        step: ps,
+        model: resolvedStepModel || null,
+        uncachedInput: inp,
+        cacheRead: cr,
+        output: out,
+        streamingMs: stepStreamingMs,
+        streamOut: stepStreamOut,
+      });
     }
 
     let model = 'unknown';
@@ -470,19 +476,6 @@ export function parseAntigravityTranscriptDetailed(
 
     if (uncachedInputTokens === 0 && cacheReadTokens === 0 && outputTokens === 0) continue;
 
-    const bucketMap = new Map();
-    for (const su of stepUsages) {
-      accumulateUsageBucket(bucketMap, {
-        model: su.model || (model !== 'unknown' ? model : null),
-        uncachedInput: su.uncachedInput,
-        cacheRead: su.cacheRead,
-        cacheWrite5m: 0,
-        cacheWrite1h: 0,
-        output: su.output,
-      });
-    }
-    const usageBuckets = finalizeUsageBuckets(bucketMap);
-
     const totalInputTokens = uncachedInputTokens + cacheReadTokens;
     const durationMs =
       rt.startedAtMs !== null && rt.lastAtMs !== null && rt.lastAtMs >= rt.startedAtMs
@@ -492,6 +485,7 @@ export function parseAntigravityTranscriptDetailed(
     let tps = null;
     let tpsMethod = 'unavailable';
     let modelActiveMs = null;
+    const inferredStepMs = new Map();
 
     if (sumStreamingMs >= MIN_STREAMING_SEC * 1000 && sumStreamOut > 0) {
       tps = Number((sumStreamOut / (sumStreamingMs / 1000)).toFixed(1));
@@ -513,6 +507,9 @@ export function parseAntigravityTranscriptDetailed(
         if (curStep.type === 'PLANNER_RESPONSE') {
           inferredActiveMs += deltaMs;
           inferredActiveOut += Number(curStep.output_tokens) || 0;
+          if (deltaMs > 0 && (Number(curStep.output_tokens) || 0) > 0) {
+            inferredStepMs.set(curStep, (inferredStepMs.get(curStep) || 0) + deltaMs);
+          }
         } else if (curStep.type !== 'USER_INPUT') {
           toolWaitMs += deltaMs;
         }
@@ -527,6 +524,33 @@ export function parseAntigravityTranscriptDetailed(
         tpsMethod = 'e2e_turn';
       }
     }
+
+    const bucketMap = new Map();
+    for (const su of stepUsages) {
+      let activeMs = 0;
+      let timedOutput = 0;
+      if (tpsMethod === 'streaming_decode' && su.streamingMs > 0 && su.streamOut > 0) {
+        activeMs = su.streamingMs;
+        timedOutput = su.streamOut;
+      } else if (tpsMethod === 'e2e_minus_tools') {
+        const ms = inferredStepMs.get(su.step) || 0;
+        if (ms > 0 && su.output > 0) {
+          activeMs = ms;
+          timedOutput = su.output;
+        }
+      }
+      accumulateUsageBucket(bucketMap, {
+        model: su.model || (model !== 'unknown' ? model : null),
+        uncachedInput: su.uncachedInput,
+        cacheRead: su.cacheRead,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        output: su.output,
+        activeMs,
+        timedOutput,
+      });
+    }
+    const usageBuckets = finalizeUsageBuckets(bucketMap);
 
     const stepKey = String(rt.startedStepIndex);
     const occ = (stepIndexCounts.get(stepKey) || 0) + 1;
@@ -1117,7 +1141,18 @@ export class AntigravityAdapter {
     const runPromise = (async () => {
       try {
         const effectiveNow = nowMs ?? Date.now();
-      let listed = this.listTranscriptFiles();
+      const scanStats = {
+        filesDiscovered: 0,
+        filesConsidered: 0,
+        filesSkipped: 0,
+        filesParsed: 0,
+        filesFailed: 0,
+        turnsParsed: 0,
+        errorFiles: [],
+      };
+      const discoveredFiles = this.listTranscriptFiles();
+      scanStats.filesDiscovered = discoveredFiles.length;
+      let listed = discoveredFiles;
       if (this.pendingOpenFiles.size > 0) {
         const livePaths = new Set(listed.map((f) => f.fp));
         for (const fp of this.pendingOpenFiles.keys()) {
@@ -1155,7 +1190,12 @@ export class AntigravityAdapter {
           }
           return true;
         });
-      if (dirtyFiles.length === 0) return [];
+      scanStats.filesConsidered = listed.length;
+      scanStats.filesSkipped = Math.max(0, listed.length - dirtyFiles.length);
+      if (dirtyFiles.length === 0) {
+        this.lastScanStats = { ...scanStats, changedCount: 0 };
+        return [];
+      }
 
       const metaMap = loadConversationMetaMap(this.geminiRoot);
       const hasRecentFile = dirtyFiles.some(({ mtimeMs }) => effectiveNow - mtimeMs < 15 * 60_000);
@@ -1163,15 +1203,19 @@ export class AntigravityAdapter {
       const changed = [];
 
       for (const { fp, sessionId, host, sub, mtimeMs, sizeBytes } of dirtyFiles) {
+        if (this._stopped) break;
         let content;
         try {
           content = readFileSync(fp, 'utf8');
         } catch {
+          scanStats.filesFailed += 1;
+          if (scanStats.errorFiles.length < 3 && !scanStats.errorFiles.includes(fp)) scanStats.errorFiles.push(fp);
           continue;
         }
         let speedIndex = null;
         if (servers && servers.length > 0 && effectiveNow - mtimeMs < 15 * 60_000) {
           const meta = await fetchGeneratorMetadata(servers, sessionId);
+          if (this._stopped) break;
           if (meta) speedIndex = buildAntigravitySpeedIndex(meta);
         }
         if (!speedIndex || speedIndex.size === 0) {
@@ -1188,6 +1232,8 @@ export class AntigravityAdapter {
           speedIndex,
           flushOpenTurns,
         });
+        scanStats.filesParsed += 1;
+        scanStats.turnsParsed += turns.length;
 
         if (typeof this.store.upsertTurnsBatch === 'function') {
           const batch = this.store.upsertTurnsBatch(turns, { enrichChanged: Boolean(this.onTurns) || turns.length <= 200 });
@@ -1209,6 +1255,7 @@ export class AntigravityAdapter {
         }
       }
 
+      this.lastScanStats = { ...scanStats, changedCount: changed.length };
       if (changed.length > 0 && this.onTurns) {
         this.onTurns(changed);
       }
