@@ -1,18 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as zlib from 'node:zlib';
 
 import {
-  analyzePassiveTelemetry,
-  buildManualProbePack,
-  computeJsDivergence,
-  evaluateCodexProtocolSignals,
-  runQuickCapabilityProbes,
-  runTokenDistributionFingerprint,
+  LMFPD_DATA_PIN,
+  evaluateLmfpdVerdict,
+  findLocalCliBinaryAsync,
+  inspectLocalClaudeConfig,
+  inspectLocalCodeBuddyConfig,
+  inspectLocalFingerprintTargetsAsync,
+  loadLmfpdDetector,
+  modelsMatchSlug,
+  parseHeadlessCliOutput,
+  readLmfpdCacheMeta,
+  resetLocalCliBinaryCacheForTests,
+  runLmfpdCheck,
   sanitizeEndpoint,
-  scoreManualProbeResponse,
 } from '../packages/daemon/src/fingerprint.mjs';
 import {
   buildBarcodeBars,
@@ -26,272 +34,306 @@ import { CdpInlineInjector } from '../packages/daemon/src/cdp-injector.mjs';
 import { parseCursorQuotaSummary } from '../packages/daemon/src/quota.mjs';
 import { createMeterServer } from '../packages/daemon/src/server.mjs';
 import { TurnStore } from '../packages/daemon/src/store.mjs';
+import { loadDetector } from '../packages/daemon/src/vendor/lmfpd-sdk.mjs';
 
-test('L0 passive telemetry detects TPS spike, thinking drop, and flagship-to-lightweight session drift', () => {
-  const store = new TurnStore(':memory:');
-  try {
-    const baseMs = Date.now() - 3 * 3600_000;
-    // 6 normal flagship turns establishing baseline (~55 tok/s, ~1800 thinking tokens)
-    for (let i = 0; i < 6; i += 1) {
-      store.upsertTurn({
-        turnUid: `codex:s1:norm-${i}`,
-        tool: 'codex',
-        sessionId: 's1',
-        turnId: `norm-${i}`,
-        model: 'gpt-6-astra',
-        completedAtMs: baseMs + i * 60_000,
-        totalInputTokens: 20_000,
-        cacheReadTokens: 16_000,
-        outputTokens: 400,
-        thinkingTokens: 1800,
-        tps: 55 + (i % 3),
-        tpsMethod: 'streaming_decode',
-      });
+function createMockLmfpdDetector({
+  decision = 'scored',
+  prediction = 'claude-opus-4.6',
+  predictionName = 'claude-opus-4.6',
+  familyPrediction = 'claude',
+  familyPredictionName = 'Claude',
+  probability = 0.94,
+  results = null,
+} = {}) {
+  return {
+    builtAt: '2026-12-05T11:16:10.742Z',
+    analyze(outputs) {
+      const usedOutputs = outputs.filter((o) => o.text && o.text.trim().length > 0).length;
+      const defaultResults = results || [
+        {
+          model: prediction,
+          display_name: predictionName,
+          family: familyPrediction,
+          family_name: familyPredictionName,
+          score: 0.91,
+          probability,
+        },
+        {
+          model: 'claude-sonnet-4.6',
+          display_name: 'claude-sonnet-4.6',
+          family: 'claude',
+          family_name: 'Claude',
+          score: 0.55,
+          probability: 0.06,
+        },
+      ];
+      return {
+        decision,
+        prediction,
+        prediction_name: predictionName,
+        family_prediction: familyPrediction,
+        family_prediction_name: familyPredictionName,
+        results: defaultResults,
+        ranking_score: 0.91,
+        probability: decision === 'scored' ? probability : null,
+        used_outputs: usedOutputs,
+      };
+    },
+  };
+}
+
+function makeThreeHundredNumbersText(count = 310) {
+  return Array.from({ length: count }, (_, i) => ((i * 37 + 13) % 355) + 1).join(', ');
+}
+
+test('runLmfpdCheck sends exactly 3 requests without temperature across OpenAI, Responses, Anthropic, and Gemini', async () => {
+  const protocols = [
+    {
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'claude-opus-4-6',
+      expectedUrl: 'https://api.example.com/v1/chat/completions',
+      buildResp: () => ({
+        model: 'claude-opus-4-6',
+        choices: [{ message: { content: makeThreeHundredNumbersText(310) } }],
+      }),
+    },
+    {
+      protocol: 'responses',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-5.4',
+      expectedUrl: 'https://api.openai.com/v1/responses',
+      buildResp: () => ({
+        model: 'gpt-5.4',
+        output_text: makeThreeHundredNumbersText(310),
+      }),
+    },
+    {
+      protocol: 'anthropic',
+      baseUrl: 'https://relay.example.com',
+      model: 'claude-opus-4-6',
+      expectedUrl: 'https://relay.example.com/v1/messages',
+      buildResp: () => ({
+        model: 'claude-opus-4-6',
+        content: [{ type: 'text', text: makeThreeHundredNumbersText(310) }],
+      }),
+    },
+    {
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      model: 'gemini-3.1-pro-preview',
+      expectedUrl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro-preview:generateContent',
+      buildResp: () => ({
+        modelVersion: 'gemini-3.1-pro-preview',
+        candidates: [{ index: 0, content: { parts: [{ text: makeThreeHundredNumbersText(310) }] } }],
+      }),
+    },
+  ];
+
+  for (const spec of protocols) {
+    const calls = [];
+    const detector = createMockLmfpdDetector({
+      prediction: spec.model.replace(/(\d)-(\d)/g, '$1.$2'),
+      predictionName: spec.model.replace(/(\d)-(\d)/g, '$1.$2'),
+      familyPrediction: spec.protocol === 'gemini' ? 'gemini' : spec.model.startsWith('gpt') ? 'gpt' : 'claude',
+      familyPredictionName: spec.protocol === 'gemini' ? 'Gemini' : spec.model.startsWith('gpt') ? 'GPT' : 'Claude',
+    });
+
+    const res = await runLmfpdCheck({
+      targetType: 'endpoint',
+      targetName: `Test ${spec.protocol}`,
+      endpointConfig: {
+        protocol: spec.protocol,
+        baseUrl: spec.baseUrl,
+        apiKey: 'sk-test-secret-1234',
+        model: spec.model,
+      },
+      detectorOverride: detector,
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url, headers: init.headers, body });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          text: async () => JSON.stringify(spec.buildResp()),
+        };
+      },
+    });
+
+    assert.equal(calls.length, 3, `${spec.protocol} must send exactly 3 requests`);
+    for (const c of calls) {
+      assert.equal(c.url, spec.expectedUrl);
+      assert.equal('temperature' in c.body, false, `${spec.protocol} must not send temperature`);
     }
-
-    // Anomalous turn 1: TPS spikes to 260 tok/s & thinking drops to 0
-    store.upsertTurn({
-      turnUid: 'codex:s1:anom-spike',
-      tool: 'codex',
-      sessionId: 's1',
-      turnId: 'anom-spike',
-      model: 'gpt-6-astra',
-      completedAtMs: baseMs + 10 * 60_000,
-      totalInputTokens: 22_000,
-      cacheReadTokens: 18_000,
-      outputTokens: 320,
-      thinkingTokens: 0,
-      tps: 260,
-      tpsMethod: 'streaming_decode',
-    });
-
-    // Anomalous turn 2: same session downgrades to lightweight model
-    store.upsertTurn({
-      turnUid: 'codex:s1:anom-drift',
-      tool: 'codex',
-      sessionId: 's1',
-      turnId: 'anom-drift',
-      model: 'gpt-6-luna',
-      completedAtMs: baseMs + 12 * 60_000,
-      totalInputTokens: 24_000,
-      cacheReadTokens: 20_000,
-      outputTokens: 250,
-      thinkingTokens: 0,
-      tps: 240,
-      tpsMethod: 'streaming_decode',
-    });
-
-    const report = analyzePassiveTelemetry(store, { days: 7 });
-    assert.equal(report.overallStatus, 'degraded');
-    assert.equal(report.byTool.codex.status, 'degraded');
-    const kinds = new Set(report.anomalies.map((a) => a.kind));
-    assert.ok(kinds.has('tps_spike'), 'should detect tps_spike');
-    assert.ok(kinds.has('thinking_drop'), 'should detect thinking_drop');
-    assert.ok(kinds.has('model_drift'), 'should detect model_drift');
-  } finally {
-    store.close();
+    assert.equal(res.ok, true);
+    assert.equal(res.mode, 'lmfpd');
+    assert.equal(res.verdict, 'healthy');
+    assert.equal(res.score, 94);
+    assert.equal(res.details.rounds.length, 3);
+    assert.equal(res.details.rounds.every((r) => r.ok && r.parsedCount >= 300), true);
   }
 });
 
-test('L0.5 Codex protocol evaluator flags model mismatch, active safety-buffering, and ignores normal enabled header', () => {
-  const mismatch = evaluateCodexProtocolSignals({
-    requestedModel: 'gpt-6-astra',
-    responseModel: 'gpt-6-luna',
-    headers: {
-      'x-codex-turn-state': 'abcdef1234567890',
-      'x-codex-safety-buffering-enabled': 'true',
-      'x-oneapi-request-id': 'req-123',
-    },
-    safetyBufferingActive: true,
-    status: 200,
-    latencyMs: 320,
-  });
-  assert.equal(mismatch.verdict, 'suspected_swap');
-  assert.equal(mismatch.modelMismatch, true);
-  assert.equal(mismatch.turnStateLength, 16);
-  assert.equal(mismatch.headers['x-codex-turn-state'], '<len:16>');
-  assert.ok(mismatch.findings.some((f) => f.code === 'safety_buffering'));
-  assert.ok(mismatch.findings.some((f) => f.code === 'third_party_relay'));
-
-  const ok = evaluateCodexProtocolSignals({
-    requestedModel: 'gpt-6.2-sol',
-    responseModel: 'gpt-6.2-sol',
-    headers: {
-      'x-codex-safety-buffering-enabled': 'true',
-      'x-codex-plan-type': 'plus',
-      'x-codex-active-limit': 'premium',
-      'x-request-id': 'req-ok',
-    },
-    safetyBufferingActive: false,
-    status: 200,
-    latencyMs: 180,
-  });
-  assert.equal(ok.verdict, 'healthy');
-  assert.equal(ok.modelMismatch, false);
-});
-
-test('L1 quick capability probes score full-strength vs degraded vs swapped endpoints accurately', async () => {
-  const perfectAnswers = [
-    '3,1',
-    '8',
-    '{"sum":43,"rev":"xedoc","even":true}',
-    '4',
-    '2',
-    'A cat\nB dog\nC fox',
-    'R,Q,P,S',
-    '前者指尽量多穿保暖；后者指尽量少穿清凉。',
+test('evaluateLmfpdVerdict classifies consistent, out-of-bank, suspected_swap, warning, and uncertain cleanly', () => {
+  const baseResults = [
+    { model: 'claude-opus-4.6', display_name: 'claude-opus-4.6', family: 'claude', family_name: 'Claude', score: 0.92, probability: 0.91 },
+    { model: 'claude-haiku-4.5', display_name: 'claude-haiku-4.5', family: 'claude', family_name: 'Claude', score: 0.4, probability: 0.09 },
   ];
 
-  let idx = 0;
-  const mockGoodFetch = async () => {
-    const content = perfectAnswers[idx++] || '';
-    return {
-      ok: true,
-      status: 200,
-      headers: new Map([['openai-model', 'claude-opus-4-6']]),
-      text: async () =>
-        JSON.stringify({
-          model: 'claude-opus-4-6',
-          choices: [{ message: { content } }],
-        }),
-    };
-  };
-
-  const goodRes = await runQuickCapabilityProbes({
-    targetType: 'endpoint',
-    targetName: 'Official',
-    endpointConfig: {
-      protocol: 'openai',
-      baseUrl: 'https://api.example.com/v1',
-      apiKey: 'sk-test-123456',
-      model: 'claude-opus-4-6',
+  const matched = evaluateLmfpdVerdict({
+    requestedModel: 'claude-opus-4-6',
+    responseModel: 'claude-opus-4-6-20260101',
+    analysis: {
+      decision: 'scored',
+      prediction: 'claude-opus-4.6',
+      prediction_name: 'claude-opus-4.6',
+      family_prediction: 'claude',
+      family_prediction_name: 'Claude',
+      probability: 0.91,
+      used_outputs: 3,
+      results: baseResults,
     },
-    fetchImpl: mockGoodFetch,
+    rounds: [{ ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }],
   });
-  assert.equal(goodRes.ok, true);
-  assert.equal(goodRes.score, 100);
-  assert.equal(goodRes.verdict, 'healthy');
-  assert.equal(goodRes.details.passedCount, 8);
+  assert.equal(matched.verdict, 'healthy');
+  assert.equal(matched.score, 91);
 
-  // Swapped model check (even with correct answers, responseModel mismatch flags suspected_swap)
-  idx = 0;
-  const mockSwapFetch = async () => {
-    const content = perfectAnswers[idx++] || '';
-    return {
-      ok: true,
-      status: 200,
-      headers: new Map(),
-      text: async () =>
-        JSON.stringify({
-          model: 'gpt-4o-mini',
-          choices: [{ message: { content } }],
-        }),
-    };
-  };
-  const swapRes = await runQuickCapabilityProbes({
-    targetType: 'endpoint',
-    targetName: 'Relay',
-    endpointConfig: {
-      protocol: 'openai',
-      baseUrl: 'https://relay.example.com/v1',
-      apiKey: 'sk-test-123456',
-      model: 'claude-opus-4-6',
+  const outOfBankSameFamily = evaluateLmfpdVerdict({
+    requestedModel: 'claude-opus-9.9',
+    responseModel: 'claude-opus-9.9',
+    analysis: {
+      decision: 'scored',
+      prediction: 'claude-opus-4.6',
+      prediction_name: 'claude-opus-4.6',
+      family_prediction: 'claude',
+      family_prediction_name: 'Claude',
+      probability: 0.88,
+      used_outputs: 3,
+      results: baseResults,
     },
-    fetchImpl: mockSwapFetch,
+    rounds: [{ ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }],
   });
-  assert.equal(swapRes.verdict, 'suspected_swap');
+  assert.equal(outOfBankSameFamily.verdict, 'healthy');
+  assert.match(outOfBankSameFamily.summary, /不在参考库/);
 
-  // Manual semi-auto probe pack & scorer
-  const pack = buildManualProbePack();
-  assert.ok(pack.prompt.includes('[ATM-PROBE-V1]'));
-  const manualOk = scoreManualProbeResponse(
-    '{"q1":"3,1","q2":8,"q3":4,"q4":2,"q5":"R,Q,P,S"}',
-    { tool: 'antigravity', model: 'gemini-4-neon' }
-  );
-  assert.equal(manualOk.ok, true);
-  assert.equal(manualOk.score, 100);
-  assert.equal(manualOk.verdict, 'healthy');
+  const swappedByFingerprint = evaluateLmfpdVerdict({
+    requestedModel: 'claude-opus-4-6',
+    responseModel: 'claude-opus-4-6',
+    analysis: {
+      decision: 'scored',
+      prediction: 'claude-haiku-4.5',
+      prediction_name: 'claude-haiku-4.5',
+      family_prediction: 'claude',
+      family_prediction_name: 'Claude',
+      probability: 0.89,
+      used_outputs: 3,
+      results: [
+        { model: 'claude-haiku-4.5', display_name: 'claude-haiku-4.5', family: 'claude', family_name: 'Claude', score: 0.9, probability: 0.89 },
+        { model: 'claude-opus-4.6', display_name: 'claude-opus-4.6', family: 'claude', family_name: 'Claude', score: 0.3, probability: 0.11 },
+      ],
+    },
+    rounds: [{ ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }],
+  });
+  assert.equal(swappedByFingerprint.verdict, 'suspected_swap');
+
+  const swappedByHeader = evaluateLmfpdVerdict({
+    requestedModel: 'claude-opus-4-6',
+    responseModel: 'gpt-4o-mini',
+    analysis: {
+      decision: 'scored',
+      prediction: 'claude-opus-4.6',
+      prediction_name: 'claude-opus-4.6',
+      family_prediction: 'claude',
+      family_prediction_name: 'Claude',
+      probability: 0.9,
+      used_outputs: 3,
+      results: baseResults,
+    },
+    rounds: [{ ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }],
+  });
+  assert.equal(swappedByHeader.verdict, 'suspected_swap');
+
+  const uncertain = evaluateLmfpdVerdict({
+    requestedModel: 'claude-opus-4-6',
+    responseModel: null,
+    analysis: {
+      decision: 'unscorable',
+      prediction: '',
+      prediction_name: '',
+      family_prediction: '',
+      family_prediction_name: '',
+      probability: null,
+      used_outputs: 0,
+      results: [],
+    },
+    rounds: [{ ok: true, parsedCount: 12 }, { ok: true, parsedCount: 8 }, { ok: false, parsedCount: 0 }],
+  });
+  assert.equal(uncertain.verdict, 'uncertain');
+  assert.equal(uncertain.score, null);
 });
 
-test('L2 single-token distribution JS divergence detects matching vs swapped distribution with baseline', async () => {
-  assert.equal(computeJsDivergence({ '7': 8, '3': 2 }, { '7': 8, '3': 2 }), 0);
-  assert.ok(computeJsDivergence({ '7': 10 }, { '2': 10 }) === 1);
-
-  const store = new TurnStore(':memory:');
+test('inspectLocalClaudeConfig, sanitizeEndpoint, and readLmfpdCacheMeta isolate credentials and normalize protocols', () => {
+  const tmpClaude = mkdtempSync(join(tmpdir(), 'atm-claude-cfg-'));
+  const prevEnv = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = 'sk-ambient-should-not-leak';
   try {
-    const makeMockFetch = (answers) => async (_url, init) => {
-      const body = JSON.parse(init.body);
-      const p = body.messages?.[0]?.content || '';
-      let reply = 'blue';
-      if (p.includes('integer')) reply = answers.int;
-      else if (p.includes('color')) reply = answers.color;
-      else if (p.includes('fruit')) reply = answers.fruit;
-      else if (p.includes('letter')) reply = answers.letter;
-      else if (p.includes('animal')) reply = answers.animal;
-      return {
-        ok: true,
-        status: 200,
-        headers: new Map(),
-        text: async () =>
-          JSON.stringify({
-            model: 'claude-opus-4-6',
-            choices: [{ message: { content: reply } }],
-          }),
-      };
-    };
+    writeFileSync(
+      join(tmpClaude, 'settings.json'),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'https://relay.claude.example/v1',
+          ANTHROPIC_MODEL: 'claude-opus-4-6',
+        },
+      })
+    );
+    const noKey = inspectLocalClaudeConfig(tmpClaude);
+    assert.equal(noKey.configured, false);
+    assert.equal(noKey.authMode, 'custom_provider_no_key');
+    assert.equal(noKey.apiKey, null);
 
-    const ep = {
-      protocol: 'openai',
-      baseUrl: 'https://api.example.com/v1',
-      apiKey: 'sk-test-999999',
-      model: 'claude-opus-4-6',
-    };
+    writeFileSync(
+      join(tmpClaude, 'settings.json'),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'https://relay.claude.example/v1',
+          ANTHROPIC_AUTH_TOKEN: 'sk-relay-bearer-123',
+          ANTHROPIC_MODEL: 'claude-opus-4-6',
+        },
+      })
+    );
+    const withBearer = inspectLocalClaudeConfig(tmpClaude);
+    assert.equal(withBearer.configured, true);
+    assert.equal(withBearer.authStyle, 'bearer');
+    assert.equal(withBearer.apiKey, 'sk-relay-bearer-123');
 
-    // 1. Record official baseline
-    const recorded = await runTokenDistributionFingerprint({
-      targetType: 'endpoint',
-      targetName: 'Official',
-      endpointConfig: ep,
-      sampleCount: 15,
-      recordBaseline: true,
-      baselineName: 'Opus Official',
-      store,
-      fetchImpl: makeMockFetch({ int: '7', color: 'blue', fruit: 'apple', letter: 'K', animal: 'fox' }),
+    for (const p of ['openai', 'responses', 'anthropic', 'gemini']) {
+      const san = sanitizeEndpoint({
+        id: 'e1',
+        name: 'Ep',
+        protocol: p,
+        baseUrl: 'https://api.example.com/v1',
+        model: 'm1',
+        apiKey: 'sk-secret-abcdef1234',
+      });
+      assert.equal(san.protocol, p);
+      assert.equal(san.apiKeyPreview, 'sk-s...1234');
+      assert.equal('apiKey' in san, false);
+    }
+
+    const meta = readLmfpdCacheMeta(tmpClaude);
+    assert.deepEqual(meta, {
+      bankCached: false,
+      bankBuiltAt: null,
+      bankModelCount: null,
+      bankDataVersion: LMFPD_DATA_PIN.dataVersion,
+      bankBundleSha256: null,
+      bankPinMatched: false,
     });
-    assert.equal(recorded.verdict, 'baseline_recorded');
-    assert.equal(store.listFingerprintBaselines().length, 1);
-
-    // 2. Compare identical distribution -> healthy (JS = 0)
-    const matched = await runTokenDistributionFingerprint({
-      targetType: 'endpoint',
-      targetName: 'Official Check',
-      endpointConfig: ep,
-      sampleCount: 15,
-      store,
-      fetchImpl: makeMockFetch({ int: '7', color: 'blue', fruit: 'apple', letter: 'K', animal: 'fox' }),
-    });
-    assert.equal(matched.verdict, 'healthy');
-    assert.equal(matched.jsDistance, 0);
-
-    // 3. Compare shifted distribution -> suspected_swap (JS = 1.0)
-    const swapped = await runTokenDistributionFingerprint({
-      targetType: 'endpoint',
-      targetName: 'Suspicious Relay',
-      endpointConfig: ep,
-      sampleCount: 15,
-      store,
-      fetchImpl: makeMockFetch({ int: '4', color: 'green', fruit: 'banana', letter: 'M', animal: 'cat' }),
-    });
-    assert.equal(swapped.verdict, 'suspected_swap');
-    assert.equal(swapped.jsDistance, 1);
-
-    // Verify sanitizeEndpoint hides full apiKey
-    const san = sanitizeEndpoint({ id: 'e1', name: 'Test', baseUrl: ep.baseUrl, model: ep.model, apiKey: 'sk-secret-abcdef1234' });
-    assert.equal(san.hasApiKey, true);
-    assert.equal(san.apiKeyPreview, 'sk-s...1234');
-    assert.equal('apiKey' in san, false);
   } finally {
-    store.close();
+    if (prevEnv === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevEnv;
+    rmSync(tmpClaude, { recursive: true, force: true });
   }
 });
 
@@ -519,29 +561,22 @@ test('HTTP server exposes /v1/receipt (json/ascii/svg) and /v1/fingerprint/* CRU
 
     const overview = await (await fetch(`${base}/v1/fingerprint/overview`, { headers: { 'x-atm-token': meter.authToken } })).json();
     assert.equal(overview.endpoints.length, 1);
-    assert.ok(overview.manualProbe.prompt.includes('[ATM-PROBE-V1]'));
+    assert.equal(overview.engine.name, 'lm.ikale.io');
+    assert.equal(overview.engine.roundsPerCheck, 3);
+    assert.equal('passive' in overview, false);
+    assert.equal('baselines' in overview, false);
+    assert.equal('manualProbe' in overview, false);
 
-    // Run passive scan & manual_score (auto-picking latest Cursor replyPreview)
-    const passiveRun = await (
+    // Run check against missing target returns error cleanly
+    const missingRun = await (
       await fetch(`${base}/v1/fingerprint/run`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({ mode: 'passive', days: 7 }),
+        body: JSON.stringify({ target: 'ep-nonexistent' }),
       })
     ).json();
-    assert.equal(passiveRun.ok, true);
-    assert.equal(passiveRun.run.mode, 'passive');
-
-    const manualRun = await (
-      await fetch(`${base}/v1/fingerprint/run`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ mode: 'manual_score', tool: 'cursor' }),
-      })
-    ).json();
-    assert.equal(manualRun.ok, true);
-    assert.equal(manualRun.run.score, 100);
-    assert.equal(manualRun.run.verdict, 'healthy');
+    assert.equal(missingRun.ok, false);
+    assert.match(missingRun.error, /未找到/);
 
     // Delete endpoint
     const delRes = await (
@@ -659,120 +694,25 @@ test('getRecentTurns(excludeHosts) & CdpInlineInjector prevent cursor-cloud bill
   }
 });
 
-test('Fingerprint: passive lightweight vs flagship model_drift, excluded subagents, o3-mini capability payload, and manual_score error shape', async () => {
-  const store = new TurnStore(':memory:');
+test('Server /v1/fingerprint/run executes 3-round lmfpd check with injected detector and returns error shape when all 3 requests fail', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'atm-fp-new-'));
   let meter = null;
+  let serverCalls = 0;
+  const mockUpstream = (await import('node:http')).createServer((req, res) => {
+    serverCalls += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        model: 'claude-opus-4-6',
+        choices: [{ message: { content: makeThreeHundredNumbersText(310) } }],
+      })
+    );
+  });
+
   try {
-    const baseMs = Date.now() - 2 * 3600_000;
-    // 1a. Lightweight -> lightweight (gpt-5-mini -> gpt-5-nano) must NOT trigger model_drift
-    for (let i = 0; i < 4; i += 1) {
-      store.upsertTurn({
-        turnUid: `codex:light:${i}`,
-        tool: 'codex',
-        sessionId: 'sess-light',
-        turnId: `l-${i}`,
-        model: i < 2 ? 'gpt-5-mini' : 'gpt-5-nano',
-        completedAtMs: baseMs + i * 60_000,
-        totalInputTokens: 5000,
-        cacheReadTokens: 3000,
-        outputTokens: 200,
-        thinkingTokens: 100,
-        tps: 80,
-        tpsMethod: 'streaming_decode',
-      });
-    }
-    // 1b. Flagship -> lightweight (gemini-4-neon -> gemini-3.8-flash) MUST trigger model_drift
-    for (let i = 0; i < 4; i += 1) {
-      store.upsertTurn({
-        turnUid: `ag:drift:${i}`,
-        tool: 'antigravity',
-        sessionId: 'sess-drift',
-        turnId: `d-${i}`,
-        model: i < 3 ? 'gemini-4-neon' : 'gemini-3.8-flash',
-        completedAtMs: baseMs + i * 60_000,
-        totalInputTokens: 15_000,
-        cacheReadTokens: 10_000,
-        outputTokens: 300,
-        thinkingTokens: i < 3 ? 1200 : 1200,
-        tps: i < 3 ? 45 : 48,
-        tpsMethod: 'streaming_decode',
-      });
-    }
-    // 1c. Excluded hosts (cursor-cloud & antigravity-subagent) must be ignored
-    for (let i = 0; i < 3; i += 1) {
-      store.upsertTurn({
-        turnUid: `cursor:cloud:${i}`,
-        tool: 'cursor',
-        host: 'cursor-cloud',
-        sessionId: 'sess-cloud',
-        turnId: `c-${i}`,
-        model: 'gpt-6-astra',
-        completedAtMs: baseMs + i * 60_000,
-        totalInputTokens: 10_000,
-        outputTokens: 200,
-        tps: 300,
-        tpsMethod: 'streaming_decode',
-      });
-      store.upsertTurn({
-        turnUid: `ag:sub:${i}`,
-        tool: 'antigravity',
-        host: 'antigravity-subagent',
-        sessionId: 'sess-sub',
-        turnId: `s-${i}`,
-        model: 'gemini-4-neon',
-        completedAtMs: baseMs + i * 60_000,
-        totalInputTokens: 10_000,
-        outputTokens: 200,
-        tps: 300,
-        tpsMethod: 'streaming_decode',
-      });
-    }
+    await new Promise((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = mockUpstream.address().port;
 
-    const passive = analyzePassiveTelemetry(store, { days: 7 });
-    assert.equal(passive.totalTurnsScanned, 8);
-    assert.equal(passive.byTool.cursor.turnCount, 0);
-    assert.equal(
-      passive.anomalies.some((a) => a.tool === 'codex' && a.kind === 'model_drift'),
-      false
-    );
-    assert.equal(
-      passive.anomalies.some((a) => a.tool === 'antigravity' && a.kind === 'model_drift'),
-      true
-    );
-
-    // 2. OpenAI reasoning models (o3-mini) send max_completion_tokens without max_tokens or temperature
-    const capturedBodies = [];
-    const probeRes = await runQuickCapabilityProbes({
-      targetType: 'endpoint',
-      targetName: 'o3-test',
-      endpointConfig: {
-        protocol: 'openai',
-        baseUrl: 'https://api.example.test/v1',
-        apiKey: 'test-key',
-        model: 'o3-mini',
-      },
-      fetchImpl: async (_url, init) => {
-        capturedBodies.push(JSON.parse(init.body));
-        return new Response(
-          JSON.stringify({
-            model: 'o3-mini',
-            choices: [{ message: { content: 'OK' } }],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      },
-    });
-    assert.equal(probeRes.targetName, 'o3-test');
-    assert.ok(capturedBodies.length >= 1);
-    for (const body of capturedBodies) {
-      assert.equal(typeof body.max_completion_tokens, 'number');
-      assert.ok(body.max_completion_tokens > 0);
-      assert.equal('max_tokens' in body, false);
-      assert.equal('temperature' in body, false);
-    }
-
-    // 3. POST /v1/fingerprint/run with failing manual_score returns ok: false + error + run metadata
     meter = createMeterServer({
       port: 0,
       dbPath: ':memory:',
@@ -782,31 +722,466 @@ test('Fingerprint: passive lightweight vs flagship model_drift, excluded subagen
       enableCdp: false,
       enableAntigravityRpc: false,
       enableQuotaProbe: false,
+      lmfpdDetector: createMockLmfpdDetector(),
     });
     const addr = await meter.start();
-    const res = await fetch(`http://127.0.0.1:${addr.port}/v1/fingerprint/run`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-atm-token': meter.authToken,
+    const authHeaders = { 'Content-Type': 'application/json', 'x-atm-token': meter.authToken };
+
+    const addRes = await (
+      await fetch(`http://127.0.0.1:${addr.port}/v1/fingerprint/endpoints`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: 'Local Mock Relay',
+          protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+          model: 'claude-opus-4-6',
+          apiKey: 'sk-local-test-123456',
+        }),
+      })
+    ).json();
+    assert.equal(addRes.ok, true);
+
+    const runRes = await (
+      await fetch(`http://127.0.0.1:${addr.port}/v1/fingerprint/run`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ target: addRes.endpoint.id }),
+      })
+    ).json();
+    assert.equal(serverCalls, 3);
+    assert.equal(runRes.ok, true);
+    assert.equal(runRes.mode, 'lmfpd');
+    assert.equal(runRes.run.verdict, 'healthy');
+    assert.equal(runRes.run.score, 94);
+    assert.equal(runRes.run.details.rounds.length, 3);
+    assert.equal(runRes.run.details.candidates.length, 2);
+
+    // All-3-requests-failed returns ok: false + error + run metadata
+    const failRes = await runLmfpdCheck({
+      targetType: 'endpoint',
+      targetName: 'Broken Relay',
+      endpointConfig: {
+        protocol: 'openai',
+        baseUrl: 'https://relay.invalid.example/v1',
+        apiKey: 'sk-test-1234',
+        model: 'claude-opus-4-6',
       },
-      body: JSON.stringify({
-        mode: 'manual_score',
-        replyText: 'not valid format',
+      detectorOverride: createMockLmfpdDetector(),
+      fetchImpl: async () => ({
+        ok: false,
+        status: 502,
+        headers: new Map(),
+        text: async () => JSON.stringify({ error: { message: 'bad gateway' } }),
       }),
     });
-    assert.equal(res.status, 200);
-    const json = await res.json();
-    assert.equal(json.ok, false);
-    assert.equal(typeof json.error, 'string');
-    assert.ok(json.error.length > 0);
-    assert.equal(typeof json.run?.id, 'string');
-    assert.ok(json.run.id.length > 0);
-    assert.equal(typeof json.run?.createdAtMs, 'number');
-    assert.ok(json.run.createdAtMs > 0);
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.verdict, 'error');
+    assert.match(failRes.summary, /502/);
   } finally {
+    await new Promise((resolve) => mockUpstream.close(resolve));
     await meter?.stop?.();
-    store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('inspectLocalCodeBuddyConfig, parseHeadlessCliOutput, and runLmfpdCheck support CLI-backed 3-request checks', async () => {
+  const tmpCb = mkdtempSync(join(tmpdir(), 'atm-cb-cli-'));
+  try {
+    writeFileSync(join(tmpCb, 'settings.json'), JSON.stringify({ model: 'claude-opus-4.6' }));
+    const cfg = inspectLocalCodeBuddyConfig(tmpCb, { cliPathOverride: '/opt/homebrew/bin/codebuddy' });
+    assert.equal(cfg.configured, true);
+    assert.equal(cfg.authMode, 'cli');
+    assert.equal(cfg.model, 'claude-opus-4.6');
+    assert.equal(cfg.cliPath, '/opt/homebrew/bin/codebuddy');
+
+    const numsText = makeThreeHundredNumbersText(310);
+    const parsedObj = parseHeadlessCliOutput(
+      JSON.stringify({ type: 'result', is_error: false, result: numsText, modelUsage: { 'claude-opus-4.6': {} } })
+    );
+    assert.equal(parsedObj.text, numsText);
+    assert.equal(parsedObj.responseModel, 'claude-opus-4.6');
+
+    const parsedNdjson = parseHeadlessCliOutput(
+      `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'working' }] } })}\n${JSON.stringify({ type: 'result', result: numsText })}`
+    );
+    assert.equal(parsedNdjson.text, numsText);
+
+    const cliCalls = [];
+    const cbRes = await runLmfpdCheck({
+      targetType: 'codebuddy',
+      codebuddyHome: tmpCb,
+      codebuddyCliPath: '/opt/homebrew/bin/codebuddy',
+      detectorOverride: createMockLmfpdDetector(),
+      execFileFn: async (bin, args, opts) => {
+        cliCalls.push({ bin, args, opts });
+        return {
+          stdout: JSON.stringify({
+            type: 'result',
+            is_error: false,
+            result: numsText,
+            model: 'claude-opus-4.6',
+          }),
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(cliCalls.length, 3);
+    for (const c of cliCalls) {
+      assert.equal(c.bin, '/opt/homebrew/bin/codebuddy');
+      assert.ok(c.opts?.cwd && c.opts.cwd !== process.cwd() && c.opts.cwd.includes('ai-turn-meter-fp-cwd'));
+      assert.ok(c.args.includes('--no-session-persistence'));
+      const toolsIdx = c.args.indexOf('--tools');
+      assert.ok(toolsIdx >= 0 && c.args[toolsIdx + 1] === '');
+      assert.ok(c.args.includes('--model') && c.args.includes('claude-opus-4.6'));
+    }
+    assert.equal(cbRes.ok, true);
+    assert.equal(cbRes.verdict, 'healthy');
+    assert.equal(cbRes.score, 94);
+
+    // Unspecified 'default'/'auto' model does not trigger false mismatch
+    const autoVerdict = evaluateLmfpdVerdict({
+      requestedModel: 'auto',
+      responseModel: null,
+      analysis: {
+        decision: 'scored',
+        prediction: 'claude-opus-4.6',
+        prediction_name: 'claude-opus-4.6',
+        family_prediction: 'claude',
+        family_prediction_name: 'Claude',
+        probability: 0.91,
+        used_outputs: 3,
+        results: [
+          { model: 'claude-opus-4.6', display_name: 'claude-opus-4.6', family: 'claude', family_name: 'Claude', score: 0.9, probability: 0.91 },
+        ],
+      },
+      rounds: [{ ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }, { ok: true, parsedCount: 300 }],
+    });
+    assert.equal(autoVerdict.verdict, 'healthy');
+    assert.equal(autoVerdict.score, 91);
+    assert.match(autoVerdict.summary, /识别为 claude-opus-4\.6/);
+
+    // Cursor CLI passes read-only `--mode ask` and runs inside isolated cwd
+    const cursorCliCalls = [];
+    const cursorRes = await runLmfpdCheck({
+      targetType: 'cursor',
+      cursorCliPath: '/opt/homebrew/bin/cursor-agent',
+      endpointConfig: { model: 'claude-4.5-sonnet' },
+      detectorOverride: createMockLmfpdDetector(),
+      execFileFn: async (bin, args, opts) => {
+        cursorCliCalls.push({ bin, args, opts });
+        return {
+          stdout: JSON.stringify({ type: 'result', is_error: false, result: numsText }),
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(cursorCliCalls.length, 3);
+    for (const c of cursorCliCalls) {
+      assert.ok(c.opts?.cwd && c.opts.cwd.includes('ai-turn-meter-fp-cwd'));
+      const modeIdx = c.args.indexOf('--mode');
+      assert.ok(modeIdx >= 0 && c.args[modeIdx + 1] === 'ask');
+    }
+    assert.equal(cursorRes.ok, true);
+  } finally {
+    rmSync(tmpCb, { recursive: true, force: true });
+  }
+});
+
+test('Fingerprint regressions: endpoint protocols persist across restarts, SSE ignores duplicate item.done, concurrent runs return 409, and lmfpd-sdk verifies chunk size/sha256', async () => {
+  const tmpState = mkdtempSync(join(tmpdir(), 'atm-fp-persist-'));
+  const token = 'tok-fp-persist';
+  let meter1 = null;
+  let meter2 = null;
+  try {
+    // 1. Persisting gemini & responses protocols survives daemon restart
+    meter1 = createMeterServer({
+      port: 0,
+      dbPath: ':memory:',
+      stateDir: tmpState,
+      authToken: token,
+      enableWatchers: false,
+      enableCdp: false,
+      enableAntigravityRpc: false,
+      enableQuotaProbe: false,
+    });
+    const addr1 = await meter1.start();
+    for (const [id, protocol] of [
+      ['ep-gem', 'gemini'],
+      ['ep-resp', 'responses'],
+    ]) {
+      const saveRes = await fetch(`http://127.0.0.1:${addr1.port}/v1/fingerprint/endpoints`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-atm-token': token },
+        body: JSON.stringify({
+          id,
+          name: id,
+          protocol,
+          baseUrl: 'https://relay.example.com/v1',
+          model: 'test-model',
+          apiKey: 'sk-secret-key',
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+    }
+    await meter1.stop();
+    meter1 = null;
+
+    let slowStarted;
+    let releaseSlow;
+    const slowStartedPromise = new Promise((resolve) => {
+      slowStarted = resolve;
+    });
+    const slowGate = new Promise((resolve) => {
+      releaseSlow = resolve;
+    });
+    meter2 = createMeterServer({
+      port: 0,
+      dbPath: ':memory:',
+      stateDir: tmpState,
+      authToken: token,
+      enableWatchers: false,
+      enableCdp: false,
+      enableAntigravityRpc: false,
+      enableQuotaProbe: false,
+      lmfpdDetector: {
+        builtAt: '2026-12-05T11:16:10.742Z',
+        analyze(outputs) {
+          return createMockLmfpdDetector().analyze(outputs);
+        },
+      },
+    });
+    const addr2 = await meter2.start();
+    const ov = await (
+      await fetch(`http://127.0.0.1:${addr2.port}/v1/fingerprint/overview`, {
+        headers: { 'x-atm-token': token },
+      })
+    ).json();
+    const byId = Object.fromEntries((ov.endpoints || []).map((e) => [e.id, e]));
+    assert.equal(byId['ep-gem']?.protocol, 'gemini');
+    assert.equal(byId['ep-resp']?.protocol, 'responses');
+
+    // 2. Concurrent /v1/fingerprint/run on same target returns 409
+    // Use missing-cli/fast custom check? Wait: use a local HTTP mock with controllable response
+    const gateSrv = await new Promise((resolve) => {
+      const srv = http.createServer((req, res) => {
+        if (req.url === '/v1/responses') {
+          slowStarted();
+          slowGate.then(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ model: 'gpt-5', output_text: makeThreeHundredNumbersText(305) }));
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      srv.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+    try {
+      const gatePort = gateSrv.address().port;
+      const pFirst = fetch(`http://127.0.0.1:${addr2.port}/v1/fingerprint/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-atm-token': token },
+        body: JSON.stringify({
+          target: 'ep-gate',
+          endpoint: {
+            protocol: 'responses',
+            baseUrl: `http://127.0.0.1:${gatePort}/v1`,
+            model: 'gpt-5',
+            apiKey: 'sk-gate',
+          },
+        }),
+      });
+      await slowStartedPromise;
+      const dupRes = await fetch(`http://127.0.0.1:${addr2.port}/v1/fingerprint/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-atm-token': token },
+        body: JSON.stringify({
+          target: 'ep-gate',
+          endpoint: {
+            protocol: 'responses',
+            baseUrl: `http://127.0.0.1:${gatePort}/v1`,
+            model: 'gpt-5',
+            apiKey: 'sk-gate',
+          },
+        }),
+      });
+      assert.equal(dupRes.status, 409);
+      releaseSlow();
+      const firstJson = await (await pFirst).json();
+      assert.equal(firstJson.ok, true);
+    } finally {
+      gateSrv.closeAllConnections?.();
+      await new Promise((resolve) => gateSrv.close(resolve));
+    }
+
+    // 3. Responses SSE with both output_text.delta and output_item.done does not double-append text
+    const nums = makeThreeHundredNumbersText(150);
+    const sseBody = [
+      `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: nums })}`,
+      `data: ${JSON.stringify({
+        type: 'response.output_item.done',
+        item: { type: 'message', content: [{ type: 'output_text', text: nums }] },
+      })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n\n');
+    const sseRes = await runLmfpdCheck({
+      targetType: 'endpoint',
+      targetName: 'SSE Dedup',
+      endpointConfig: {
+        protocol: 'responses',
+        baseUrl: 'https://relay.example.com/v1',
+        apiKey: 'sk-sse',
+        model: 'gpt-5',
+      },
+      detectorOverride: createMockLmfpdDetector(),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'text/event-stream']]),
+        text: async () => sseBody,
+      }),
+    });
+    assert.equal(sseRes.ok, true);
+    assert.equal(sseRes.details.rounds[0].parsedCount, 150);
+
+    // 4. lmfpd-sdk verifies downloaded chunk compressed byte length and SHA-256 before caching
+    if (typeof zlib.zstdCompressSync === 'function') {
+      const payloadRaw = Buffer.from('corrupt-or-fake-detector-bytes', 'utf8');
+      const compressed = zlib.zstdCompressSync(payloadRaw);
+      const cacheFile = join(tmpState, 'lmfpd-sdk-verify.bin');
+      const makeBundle = (bytes, sha256) =>
+        Buffer.from(
+          JSON.stringify({
+            schema: 'lmfpd-data-v1',
+            detector_schema: 'shared-detector-v2',
+            built_at: '2026-12-05T00:00:00Z',
+            models: [],
+            files: {
+              'shared_detector.bin': {
+                parts: ['p0.zst'],
+                bytes,
+                sha256,
+              },
+            },
+          }),
+          'utf8'
+        );
+
+      await assert.rejects(
+        () =>
+          loadDetector({
+            source: ['https://lm.ikale.io/data/'],
+            cache: cacheFile,
+            downloadImpl: async (u) =>
+              u.endsWith('bundle.json') ? makeBundle(compressed.length + 10, '0'.repeat(64)) : compressed,
+          }),
+        /size mismatch/
+      );
+      assert.equal(existsSync(cacheFile), false);
+
+      await assert.rejects(
+        () =>
+          loadDetector({
+            source: ['https://lm.ikale.io/data/'],
+            cache: cacheFile,
+            downloadImpl: async (u) =>
+              u.endsWith('bundle.json')
+                ? makeBundle(
+                    compressed.length,
+                    createHash('sha256').update(Buffer.from('different-bytes')).digest('hex')
+                  )
+                : compressed,
+          }),
+        /sha256 mismatch/
+      );
+      assert.equal(existsSync(cacheFile), false);
+    }
+  } finally {
+    await meter1?.stop?.();
+    await meter2?.stop?.();
+    rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test('loadLmfpdDetector rejects a bundle that does not match the pinned reference-bank hash', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-lmfpd-pin-'));
+  try {
+    const badBundle = JSON.stringify({ schema: 'lmfpd-data-v1', detector_schema: 'shared-detector-v2', files: {} });
+    await assert.rejects(
+      () => loadLmfpdDetector({
+        stateDir: tmpDir,
+        fetchImpl: async () => new Response(badBundle, { status: 200 }),
+      }),
+      /pinned lmfpd bundle sha256 mismatch/
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('findLocalCliBinaryAsync caches within TTL, refreshes on bypassCache/reset, and inspectLocalFingerprintTargetsAsync resolves targets', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-fp-async-'));
+  resetLocalCliBinaryCacheForTests();
+  try {
+    const binDir = join(tmpDir, 'bin');
+    const codexHome = join(tmpDir, '.codex');
+    const claudeHome = join(tmpDir, '.claude');
+    const codebuddyHome = join(tmpDir, '.codebuddy');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    mkdirSync(claudeHome, { recursive: true });
+    mkdirSync(codebuddyHome, { recursive: true });
+
+    const claudeBin = join(binDir, 'claude');
+    writeFileSync(claudeBin, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(claudeBin, 0o755);
+
+    const env = { PATH: binDir };
+    const found1 = await findLocalCliBinaryAsync(['claude'], { env, homeDir: tmpDir, nowMs: 10_000 });
+    assert.equal(found1, claudeBin);
+
+    // Delete binary: within 15s TTL the cache returns the prior result; bypassCache or reset clears it
+    rmSync(claudeBin, { force: true });
+    const cachedHit = await findLocalCliBinaryAsync(['claude'], { env, homeDir: tmpDir, nowMs: 15_000 });
+    assert.equal(cachedHit, claudeBin);
+
+    const refreshedMiss = await findLocalCliBinaryAsync(['claude'], {
+      env,
+      homeDir: tmpDir,
+      nowMs: 15_000,
+      bypassCache: true,
+    });
+    assert.equal(refreshedMiss, null);
+
+    writeFileSync(claudeBin, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(claudeBin, 0o755);
+    resetLocalCliBinaryCacheForTests();
+
+    writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-5.4"\n', 'utf8');
+    writeFileSync(join(codexHome, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-codex-test' }), 'utf8');
+    writeFileSync(join(binDir, 'cursor-agent'), '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(join(binDir, 'cursor-agent'), 0o755);
+
+    const targets = await inspectLocalFingerprintTargetsAsync({
+      codexHome,
+      claudeHome,
+      codebuddyHome,
+      env,
+      homeDir: tmpDir,
+      bypassCache: true,
+    });
+    assert.equal(targets.codex.configured, true);
+    assert.equal(targets.codex.model, 'gpt-5.4');
+    assert.equal(targets.claude.configured, true);
+    assert.equal(targets.claude.cliPath, claudeBin);
+    assert.equal(targets.codebuddy.configured, false);
+    assert.equal(targets.cursor.configured, true);
+    assert.equal(targets.cursor.cliPath, join(binDir, 'cursor-agent'));
+  } finally {
+    resetLocalCliBinaryCacheForTests();
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

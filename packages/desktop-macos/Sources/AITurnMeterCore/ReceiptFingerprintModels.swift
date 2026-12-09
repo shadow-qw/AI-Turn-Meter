@@ -116,51 +116,6 @@ public struct ReceiptDataResponse: Decodable {
   public let punchlines: [String]
 }
 
-public struct PassiveToolSummary: Decodable {
-  public let tool: String
-  public let toolLabel: String
-  public let status: String
-  public let turnCount: Int
-  public let anomalyCount: Int
-  public let highSeverityCount: Int
-  public let latestModel: String?
-}
-
-public struct PassiveBaselineRow: Decodable, Identifiable {
-  public var id: String { "\(tool):\(model)" }
-  public let tool: String
-  public let toolLabel: String
-  public let model: String
-  public let turnCount: Int
-  public let medianTps: Double?
-  public let medianOutputTokens: Int?
-  public let medianThinkingTokens: Int?
-  public let thinkingRatio: Double?
-}
-
-public struct PassiveAnomalyRow: Decodable, Identifiable {
-  public let id: String
-  public let turnUid: String
-  public let tool: String
-  public let toolLabel: String
-  public let model: String
-  public let completedAtMs: Double
-  public let kind: String
-  public let severity: String
-  public let title: String
-  public let detail: String
-}
-
-public struct PassiveTelemetryReport: Decodable {
-  public let scannedAtMs: Double
-  public let days: Int
-  public let totalTurnsScanned: Int
-  public let overallStatus: String
-  public let byTool: [String: PassiveToolSummary]
-  public let baselines: [PassiveBaselineRow]
-  public let anomalies: [PassiveAnomalyRow]
-}
-
 public struct CodexConfigSummary: Decodable {
   public let configured: Bool
   public let authMode: String
@@ -170,6 +125,31 @@ public struct CodexConfigSummary: Decodable {
   public let wireApi: String
   public let hasAccessToken: Bool
   public let hasApiKey: Bool
+}
+
+public struct ClaudeApiConfigSummary: Decodable {
+  public let configured: Bool
+  public let authMode: String
+  public let model: String?
+  public let baseUrl: String?
+  public let hasApiKey: Bool?
+  public let cliPath: String?
+}
+
+public struct LocalCliTargetSummary: Decodable {
+  public let configured: Bool
+  public let authMode: String
+  public let model: String?
+  public let cliPath: String?
+}
+
+public struct LmfpdEngineSummary: Decodable {
+  public let name: String
+  public let url: String
+  public let roundsPerCheck: Int
+  public let bankCached: Bool
+  public let bankBuiltAt: String?
+  public let bankModelCount: Int?
 }
 
 public struct FingerprintEndpointItem: Decodable, Identifiable {
@@ -188,40 +168,42 @@ public struct FingerprintEndpointItem: Decodable, Identifiable {
   }
 }
 
-public struct FingerprintBaselineItem: Decodable, Identifiable {
-  public let id: String
-  public let name: String
+public struct LmfpdCandidateItem: Decodable, Identifiable {
+  public var id: String { model }
   public let model: String
-  public let targetName: String
-  public let sampleCount: Int
-  public let createdAtMs: Double
+  public let displayName: String
+  public let family: String?
+  public let familyName: String?
+  public let score: Double?
+  public let probability: Double?
 }
 
-public struct FingerprintProbeItem: Decodable, Identifiable {
-  public let id: String
-  public let name: String
-  public let weight: Int?
-  public let passed: Bool
-  public let score: Int?
+public struct LmfpdRoundItem: Decodable, Identifiable {
+  public var id: Int { index }
+  public let index: Int
+  public let ok: Bool
+  public let parsedCount: Int
+  public let expectedCount: Int
   public let latencyMs: Int?
-  public let reason: String?
-  public let snippet: String?
+  public let responseModel: String?
+  public let error: String?
 }
 
 public struct FingerprintRunDetails: Decodable {
-  public let passedCount: Int?
-  public let totalCount: Int?
-  public let avgLatencyMs: Int?
+  public let prediction: String?
+  public let predictionName: String?
+  public let familyPrediction: String?
+  public let familyPredictionName: String?
+  public let probability: Double?
+  public let decision: String?
+  public let usedOutputs: Int?
+  public let inReferenceBank: Bool?
   public let modelMismatch: Bool?
-  public let probes: [FingerprintProbeItem]?
-  public let totalSamples: Int?
-  public let succeededSamples: Int?
-  public let meanJsDistance: Double?
-  public let maxJsDistance: Double?
-  public let baselineName: String?
-  public let turnStateLength: Int?
-  public let safetyBuffering: String?
-  public let headers: [String: String]?
+  public let avgLatencyMs: Int?
+  public let bankBuiltAt: String?
+  public let bankModelCount: Int?
+  public let candidates: [LmfpdCandidateItem]?
+  public let rounds: [LmfpdRoundItem]?
   public let error: String?
 }
 
@@ -265,19 +247,14 @@ public struct FingerprintRunItem: Decodable, Identifiable {
   }
 }
 
-public struct ManualProbePack: Decodable {
-  public let marker: String
-  public let prompt: String
-  public let questionCount: Int
-}
-
 public struct FingerprintOverviewResponse: Decodable {
-  public let passive: PassiveTelemetryReport
   public let codex: CodexConfigSummary
+  public let claude: ClaudeApiConfigSummary?
+  public let codebuddy: LocalCliTargetSummary?
+  public let cursor: LocalCliTargetSummary?
   public let endpoints: [FingerprintEndpointItem]
-  public let baselines: [FingerprintBaselineItem]
   public let runs: [FingerprintRunItem]
-  public let manualProbe: ManualProbePack
+  public let engine: LmfpdEngineSummary?
 }
 
 public struct FingerprintRunResponse: Decodable {
@@ -285,5 +262,4 @@ public struct FingerprintRunResponse: Decodable {
   public let mode: String?
   public let error: String?
   public let run: FingerprintRunItem?
-  public let passive: PassiveTelemetryReport?
 }

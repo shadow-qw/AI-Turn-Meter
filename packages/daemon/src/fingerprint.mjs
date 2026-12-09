@@ -1,335 +1,263 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { TOOL_LABELS } from './format.mjs';
-import { httpRequestRaw } from './net.mjs';
-import { resolveCodexUsageUrl } from './quota.mjs';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs';
+import {
+  access as accessAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  stat as statAsync,
+} from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import {
+  buildCurlNoProxyList,
+  getProxyState,
+  httpRequestRaw,
+  isLoopbackUrl,
+  nativeUrlSessionFetchRaw,
+  resolveAppHelperBin,
+} from './net.mjs';
+import { isOfficialChatGptBaseUrl, resolveCodexUsageUrl } from './quota.mjs';
+import { generateChallenges, loadDetector, parseNumbers } from './vendor/lmfpd-sdk.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const LIGHTWEIGHT_MODEL_RE =
   /(?:^|[-_./:\s])(?:mini|nano|haiku|flash|lite|luna|small|instant|8b|7b|3b)(?:$|[-_./:\s])/i;
-const FLAGSHIP_MODEL_RE =
-  /(?:^|[-_./:\s])(?:opus|sonnet|pro|ultra|astra|sol|neon|carbon|hydrogen|gpt-5|gpt-6|o1|o3|o4|claude-4|gemini-3|gemini-4|gemini-2\.5-pro|deepseek-r1)(?:$|[-_./:\s])/i;
-const OPENAI_REASONING_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5|gpt-6)(?:[-.]|$)/i;
+const LIGHTWEIGHT_QUALIFIER_RE = /(?:^|[-_.])(mini|nano|lite|haiku|flash|small|luna)(?:$|[-_.])/;
+
+export const LMFPD_DATA_PIN = Object.freeze({
+  sdkVersion: '0.2.2',
+  dataVersion: '0.0.1796749542592',
+  dataUrl: 'https://cdn.jsdmirror.com/npm/lmfpd-data@0.0.1796749542592/',
+  bundleSha256: 'fdbbae39f73cb86b28f30cbc7568106ac07b497060800b9fefd094945fdc1d92',
+  detectorSha256: '0dff1986e7b528e88d5674f4d05c8861cff05c0dabc1a6948966077f6e01a524',
+});
+
+function sha256Hex(bytes) {
+  return createHash('sha256').update(Buffer.from(bytes)).digest('hex');
+}
+
+function lmfpdCacheFileName(source = defaultLmfpdSources()) {
+  const normalized = Array.isArray(source) ? source : [source];
+  if (normalized.length === 1 && normalized[0] === LMFPD_DATA_PIN.dataUrl) {
+    return `lmfpd-data-${LMFPD_DATA_PIN.dataVersion}.bin`;
+  }
+  return `lmfpd-data-custom-${sha256Hex(JSON.stringify(normalized)).slice(0, 12)}.bin`;
+}
+
+function defaultLmfpdSources() {
+  const raw = process.env.AI_TURN_METER_LMFPD_DATA_URLS;
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(',').map((x) => x.trim()).filter(Boolean);
+  }
+  return [LMFPD_DATA_PIN.dataUrl];
+}
+
+const VALID_PROTOCOLS = new Set(['openai', 'responses', 'anthropic', 'gemini']);
+const UNSPECIFIED_MODEL_NAMES = new Set(['', 'unknown', 'default', 'auto']);
+const TEMP_CA_ENV_VARS = [
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+  'CURL_CA_BUNDLE',
+  'GIT_SSL_CAINFO',
+  'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH',
+  'AWS_CA_BUNDLE',
+  'PIP_CERT',
+  'REQUESTS_CA_BUNDLE',
+  'npm_config_cafile',
+];
+const TEMP_CA_VALUE_RE = /proxy_cert_|^\/(?:private\/)?(?:tmp|var\/folders)\//i;
+const CLI_PROXY_ENV_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+
+function isExecutableFile(filePath) {
+  try {
+    if (!existsSync(filePath)) return false;
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isExecutableFileAsync(filePath) {
+  try {
+    const st = await statAsync(filePath);
+    if (!st.isFile()) return false;
+    await accessAsync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const CLI_BINARY_CACHE_TTL_MS = 15_000;
+const CLI_BINARY_CACHE_MAX_ENTRIES = 32;
+const cliBinaryCache = new Map();
+
+export function resetLocalCliBinaryCacheForTests() {
+  cliBinaryCache.clear();
+}
+
+function collectCliCandidateDirs(env, homeDir, nvmVersions) {
+  const dirs = [];
+  if (typeof env?.PATH === 'string' && env.PATH) {
+    dirs.push(...env.PATH.split(':').filter(Boolean));
+  }
+  dirs.push('/opt/homebrew/bin', '/usr/local/bin', join(homeDir, '.local', 'bin'), join(homeDir, '.cursor', 'bin'));
+  if (Array.isArray(nvmVersions) && nvmVersions.length > 0) {
+    const sorted = [...nvmVersions].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    const nvmDir = join(homeDir, '.nvm', 'versions', 'node');
+    for (const ver of sorted) {
+      dirs.push(join(nvmDir, ver, 'bin'));
+    }
+  }
+  const seen = new Set();
+  const unique = [];
+  for (const dir of dirs) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    unique.push(dir);
+  }
+  return unique;
+}
+
+/**
+ * Locate an executable CLI binary across PATH, standard macOS locations, and nvm node bins.
+ * @param {string[]} names
+ */
+export function findLocalCliBinary(names, { env = process.env, homeDir = homedir() } = {}) {
+  const nameList = Array.isArray(names) ? names : [names];
+  const nvmDir = join(homeDir, '.nvm', 'versions', 'node');
+  let nvmVersions = [];
+  if (existsSync(nvmDir)) {
+    try {
+      nvmVersions = readdirSync(nvmDir);
+    } catch {}
+  }
+  const dirs = collectCliCandidateDirs(env, homeDir, nvmVersions);
+  for (const dir of dirs) {
+    for (const name of nameList) {
+      if (!name) continue;
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Asynchronously locate an executable CLI binary with bounded 15s TTL caching.
+ * @param {string[]} names
+ */
+export async function findLocalCliBinaryAsync(
+  names,
+  {
+    env = process.env,
+    homeDir = homedir(),
+    ttlMs = CLI_BINARY_CACHE_TTL_MS,
+    nowMs = Date.now(),
+    bypassCache = false,
+  } = {}
+) {
+  const nameList = (Array.isArray(names) ? names : [names]).filter(Boolean);
+  const cacheKey = `${nameList.join(',')}\0${env?.PATH || ''}\0${homeDir}`;
+  if (!bypassCache && ttlMs > 0) {
+    const cached = cliBinaryCache.get(cacheKey);
+    if (cached && nowMs >= cached.checkedAt && nowMs - cached.checkedAt < ttlMs) {
+      return cached.path;
+    }
+  }
+  const nvmDir = join(homeDir, '.nvm', 'versions', 'node');
+  const nvmVersions = await readdirAsync(nvmDir).catch(() => []);
+  const dirs = collectCliCandidateDirs(env, homeDir, nvmVersions);
+  let resolved = null;
+  outer: for (const dir of dirs) {
+    for (const name of nameList) {
+      const candidate = join(dir, name);
+      if (await isExecutableFileAsync(candidate)) {
+        resolved = candidate;
+        break outer;
+      }
+    }
+  }
+  if (!cliBinaryCache.has(cacheKey) && cliBinaryCache.size >= CLI_BINARY_CACHE_MAX_ENTRIES) {
+    const oldestKey = cliBinaryCache.keys().next().value;
+    if (oldestKey !== undefined) cliBinaryCache.delete(oldestKey);
+  }
+  cliBinaryCache.set(cacheKey, { checkedAt: nowMs, path: resolved });
+  return resolved;
+}
+
+const detectorMemo = new Map();
+const detectorInflight = new Map();
+
+function defaultStateDir() {
+  return process.env.AI_TURN_METER_STATE_DIR?.trim() || join(homedir(), '.local', 'share', 'ai-turn-meter');
+}
+
+export function resetLmfpdDetectorCacheForTests() {
+  detectorMemo.clear();
+  detectorInflight.clear();
+}
 
 function isLightweightModel(model) {
   return LIGHTWEIGHT_MODEL_RE.test(String(model || ''));
 }
 
-function isFlagshipModel(model) {
-  const m = String(model || '');
-  return !isLightweightModel(m) && FLAGSHIP_MODEL_RE.test(m);
+function normalizeModelSlugForMatch(raw) {
+  let s = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (!s) return '';
+  s = s.replace(/\([^)]*\)/g, ' ').trim();
+  s = s.replace(/^(?:openai|anthropic|google|models|vertex|bedrock)\//, '');
+  s = s.replace(/:free$/, '');
+  s = s.replace(/-(?:20\d{6}|latest|preview)$/g, '');
+  s = s.replace(/(\d)[_-](\d)/g, '$1.$2');
+  s = s.replace(/\s+/g, '-');
+  return s;
 }
 
-function median(values) {
-  if (!Array.isArray(values) || values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
-}
-
-/**
- * Compute Jensen-Shannon divergence (base 2, bounded in [0, 1]) between two discrete distributions.
- * Accepts either normalized probability maps or raw frequency counts.
- * @param {Record<string, number>} distA
- * @param {Record<string, number>} distB
- */
-export function computeJsDivergence(distA, distB) {
-  const keys = new Set([...Object.keys(distA || {}), ...Object.keys(distB || {})]);
-  if (keys.size === 0) return 0;
-
-  let sumA = 0;
-  let sumB = 0;
-  for (const k of keys) {
-    sumA += Math.max(0, Number(distA?.[k]) || 0);
-    sumB += Math.max(0, Number(distB?.[k]) || 0);
-  }
-  if (sumA <= 0 && sumB <= 0) return 0;
-  if (sumA <= 0 || sumB <= 0) return 1;
-
-  let klAM = 0;
-  let klBM = 0;
-  for (const k of keys) {
-    const p = Math.max(0, Number(distA?.[k]) || 0) / sumA;
-    const q = Math.max(0, Number(distB?.[k]) || 0) / sumB;
-    const m = 0.5 * (p + q);
-    if (p > 0 && m > 0) klAM += p * Math.log2(p / m);
-    if (q > 0 && m > 0) klBM += q * Math.log2(q / m);
-  }
-  return Number(Math.min(1, Math.max(0, 0.5 * klAM + 0.5 * klBM)).toFixed(4));
-}
-
-/**
- * Normalize single-token sample output into a canonical bucket key.
- * @param {string} raw
- * @param {'int' | 'word' | 'letter'} kind
- */
-export function normalizeSingleTokenAnswer(raw, kind = 'word') {
-  const text = String(raw || '').trim();
-  if (!text) return '<empty>';
-  if (kind === 'int') {
-    const m = text.match(/-?\d+/);
-    return m ? m[0] : text.toLowerCase().slice(0, 16);
-  }
-  if (kind === 'letter') {
-    const m = text.match(/[a-zA-Z]/);
-    return m ? m[0].toUpperCase() : text.slice(0, 8);
-  }
-  const m = text.match(/[a-zA-Z\u4e00-\u9fff0-9_-]+/);
-  return m ? m[0].toLowerCase() : text.toLowerCase().slice(0, 20);
-}
-
-/**
- * L0: Passive anomaly detection over local turn telemetry across all 4 clients.
- * Detects TPS spikes (suspected lightweight swap), thinking-token drops, and in-session model downgrades.
- * @param {import('./store.mjs').TurnStore} store
- * @param {{ days?: number, tool?: string | null, nowMs?: number }} [opts]
- */
-export function analyzePassiveTelemetry(store, { days = 7, tool = null, nowMs = Date.now() } = {}) {
-  const safeDays = Math.max(1, Number(days) || 7);
-  const minuteBucket = Math.floor(nowMs / 60_000);
-  const cacheKey = `${store.writeGeneration ?? 0}|${safeDays}|${tool || ''}|${minuteBucket}`;
-  if (store._passiveTelemetryCache instanceof Map) {
-    const cached = store._passiveTelemetryCache.get(cacheKey);
-    if (cached && Math.abs(nowMs - cached.scannedAtMs) < 30_000) {
-      return { ...cached, scannedAtMs: nowMs };
-    }
-  }
-
-  const sinceMs = nowMs - safeDays * 86_400_000;
-  const rawRows = tool
-    ? store.db
-        .prepare(
-          `SELECT tool, host, session_id, model, completed_at_ms, output_tokens, thinking_tokens, tps
-           FROM turns
-           WHERE tool = ? AND completed_at_ms >= ? AND host NOT IN ('cursor-cloud', 'antigravity-subagent')
-           ORDER BY completed_at_ms ASC`
-        )
-        .all(tool, sinceMs)
-    : store.db
-        .prepare(
-          `SELECT tool, host, session_id, model, completed_at_ms, output_tokens, thinking_tokens, tps
-           FROM turns
-           WHERE completed_at_ms >= ? AND host NOT IN ('cursor-cloud', 'antigravity-subagent')
-           ORDER BY completed_at_ms ASC`
-        )
-        .all(sinceMs);
-
-  const groupMap = new Map();
-  const sessionModels = new Map();
-
-  for (const r of rawRows) {
-    const key = `${r.tool}\0${r.model || 'unknown'}`;
-    if (!groupMap.has(key)) {
-      groupMap.set(key, {
-        tool: r.tool,
-        model: r.model || 'unknown',
-        tpsValues: [],
-        outputValues: [],
-        thinkingValues: [],
-        thinkingKnownCount: 0,
-        thinkingPositiveCount: 0,
-        turnCount: 0,
-      });
-    }
-    const g = groupMap.get(key);
-    g.turnCount += 1;
-    if (typeof r.tps === 'number' && Number.isFinite(r.tps) && r.tps > 0 && Number(r.output_tokens) >= 60) {
-      g.tpsValues.push(r.tps);
-    }
-    if (Number(r.output_tokens) > 0) g.outputValues.push(Number(r.output_tokens));
-    if (r.thinking_tokens !== null && r.thinking_tokens !== undefined) {
-      g.thinkingKnownCount += 1;
-      const tk = Number(r.thinking_tokens) || 0;
-      if (tk > 0) {
-        g.thinkingPositiveCount += 1;
-        g.thinkingValues.push(tk);
-      }
-    }
-  }
-
-  const baselines = [];
-  const baselineIndex = new Map();
-  for (const [key, g] of groupMap.entries()) {
-    const medTps = median(g.tpsValues);
-    const medOut = median(g.outputValues);
-    const medThink = median(g.thinkingValues);
-    const thinkingRatio = g.thinkingKnownCount > 0 ? g.thinkingPositiveCount / g.thinkingKnownCount : null;
-    const item = {
-      tool: g.tool,
-      toolLabel: TOOL_LABELS[g.tool] || g.tool,
-      model: g.model,
-      turnCount: g.turnCount,
-      medianTps: medTps !== null ? Number(medTps.toFixed(1)) : null,
-      medianOutputTokens: medOut !== null ? Math.round(medOut) : null,
-      medianThinkingTokens: medThink !== null ? Math.round(medThink) : null,
-      thinkingRatio: thinkingRatio !== null ? Number((thinkingRatio * 100).toFixed(1)) : null,
-    };
-    baselines.push(item);
-    baselineIndex.set(key, { ...item, tpsSamples: g.tpsValues.length, thinkingSamples: g.thinkingKnownCount });
-  }
-  baselines.sort((a, b) => b.turnCount - a.turnCount);
-
-  const anomalies = [];
-  const startIdx = Math.max(0, rawRows.length - 80);
-  for (let i = 0; i < startIdx; i += 1) {
-    const prevRow = rawRows[i];
-    const m = prevRow.model || 'unknown';
-    if (m !== 'unknown') {
-      sessionModels.set(`${prevRow.tool}\0${prevRow.session_id}`, m);
-    }
-  }
-  const recentRows = rawRows.slice(startIdx);
-  for (const r of recentRows) {
-    const model = r.model || 'unknown';
-    const b = baselineIndex.get(`${r.tool}\0${model}`);
-    const outTok = Number(r.output_tokens) || 0;
-    const tps = typeof r.tps === 'number' && Number.isFinite(r.tps) && r.tps > 0 ? r.tps : null;
-
-    // Signal 1: Sudden TPS spike (often indicates silent routing to smaller/faster model)
-    if (
-      b &&
-      b.tpsSamples >= 4 &&
-      b.medianTps !== null &&
-      b.medianTps >= 8 &&
-      b.medianTps <= 160 &&
-      tps !== null &&
-      outTok >= 80 &&
-      tps >= b.medianTps * 2.2 &&
-      tps - b.medianTps >= 60
-    ) {
-      const ratio = Number((tps / b.medianTps).toFixed(1));
-      anomalies.push({
-        id: `tps:${r.turn_uid}`,
-        turnUid: r.turn_uid,
-        tool: r.tool,
-        toolLabel: TOOL_LABELS[r.tool] || r.tool,
-        model,
-        completedAtMs: r.completed_at_ms,
-        kind: 'tps_spike',
-        severity: ratio >= 3.0 ? 'high' : 'medium',
-        title: `生成速度突增 ${ratio}x（疑似切轻量模型）`,
-        detail: `本轮 ${tps.toFixed(1)} tok/s（输出 ${outTok}），近 ${days} 天同模型中位数为 ${b.medianTps} tok/s`,
-      });
-    }
-
-    // Signal 2: Thinking tokens abruptly dropped to 0 or <15% on reasoning-heavy model
-    if (
-      b &&
-      b.thinkingSamples >= 4 &&
-      b.thinkingRatio !== null &&
-      b.thinkingRatio >= 70 &&
-      b.medianThinkingTokens !== null &&
-      b.medianThinkingTokens >= 150 &&
-      r.thinking_tokens !== null &&
-      r.thinking_tokens !== undefined &&
-      outTok >= 120
-    ) {
-      const tk = Number(r.thinking_tokens) || 0;
-      if (tk === 0 || tk < b.medianThinkingTokens * 0.15) {
-        anomalies.push({
-          id: `think:${r.turn_uid}`,
-          turnUid: r.turn_uid,
-          tool: r.tool,
-          toolLabel: TOOL_LABELS[r.tool] || r.tool,
-          model,
-          completedAtMs: r.completed_at_ms,
-          kind: 'thinking_drop',
-          severity: tk === 0 ? 'high' : 'medium',
-          title: tk === 0 ? '思考 Token 突然归零（疑似关闭深度推理或换模）' : '思考深度骤降（不足历史 15%）',
-          detail: `本轮 thinking=${tk}（输出 ${outTok}），历史中位数为 ${b.medianThinkingTokens}（含思考率 ${b.thinkingRatio}%）`,
-        });
-      }
-    }
-
-    // Signal 3: Same-session model downgrade from flagship -> lightweight
-    const sessKey = `${r.tool}\0${r.session_id}`;
-    const prevModel = sessionModels.get(sessKey);
-    if (
-      prevModel &&
-      prevModel !== model &&
-      isFlagshipModel(prevModel) &&
-      isLightweightModel(model)
-    ) {
-      anomalies.push({
-        id: `drift:${r.turn_uid}`,
-        turnUid: r.turn_uid,
-        tool: r.tool,
-        toolLabel: TOOL_LABELS[r.tool] || r.tool,
-        model,
-        completedAtMs: r.completed_at_ms,
-        kind: 'model_drift',
-        severity: 'high',
-        title: `同会话模型回退：${prevModel} → ${model}`,
-        detail: `同一会话内检测到从旗舰模型切换为轻量模型，可能触发了配额或风控回退`,
-      });
-    }
-    if (model !== 'unknown') sessionModels.set(sessKey, model);
-  }
-
-  anomalies.sort((a, b) => b.completedAtMs - a.completedAtMs);
-
-  const tools = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy'];
-  const byTool = {};
-  for (const t of tools) {
-    const tRows = rawRows.filter((r) => r.tool === t);
-    const tAnoms = anomalies.filter((a) => a.tool === t);
-    const highCount = tAnoms.filter((a) => a.severity === 'high').length;
-    const status =
-      tRows.length < 3
-        ? 'insufficient_data'
-        : highCount > 0
-          ? 'degraded'
-          : tAnoms.length > 0
-            ? 'warning'
-            : 'healthy';
-    byTool[t] = {
-      tool: t,
-      toolLabel: TOOL_LABELS[t] || t,
-      status,
-      turnCount: tRows.length,
-      anomalyCount: tAnoms.length,
-      highSeverityCount: highCount,
-      latestModel: tRows.length > 0 ? tRows[tRows.length - 1].model : null,
-    };
-  }
-
-  const overallStatus = anomalies.some((a) => a.severity === 'high')
-    ? 'degraded'
-    : anomalies.length > 0
-      ? 'warning'
-      : rawRows.length >= 3
-        ? 'healthy'
-        : 'insufficient_data';
-
-  const res = {
-    scannedAtMs: nowMs,
-    days,
-    totalTurnsScanned: rawRows.length,
-    overallStatus,
-    byTool,
-    baselines: baselines.slice(0, 24),
-    anomalies: anomalies.slice(0, 30),
-  };
-  if (!(store._passiveTelemetryCache instanceof Map)) {
-    store._passiveTelemetryCache = new Map();
-  }
-  if (store._passiveTelemetryCache.size >= 16) {
-    store._passiveTelemetryCache.clear();
-  }
-  store._passiveTelemetryCache.set(cacheKey, res);
-  return res;
+export function modelsMatchSlug(requested, actual) {
+  const reqNorm = normalizeModelSlugForMatch(requested);
+  const actNorm = normalizeModelSlugForMatch(actual);
+  if (!reqNorm || !actNorm) return true;
+  const actQual = actNorm.match(LIGHTWEIGHT_QUALIFIER_RE)?.[1] || null;
+  const reqQual = reqNorm.match(LIGHTWEIGHT_QUALIFIER_RE)?.[1] || null;
+  if (actQual !== reqQual) return false;
+  return actNorm === reqNorm || actNorm.includes(reqNorm) || reqNorm.includes(actNorm);
 }
 
 /**
  * Parse local ~/.codex/config.toml & auth.json to discover active Codex endpoint, model and credentials.
  * @param {string} [codexHome]
  */
-export function inspectLocalCodexConfig(codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex')) {
+export function inspectLocalCodexConfig(
+  codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'),
+  { configText: preConfigText, authText: preAuthText } = {}
+) {
   const cfgPath = join(codexHome, 'config.toml');
   const authPath = join(codexHome, 'auth.json');
   let configText = '';
-  if (existsSync(cfgPath)) {
+  if (typeof preConfigText === 'string') {
+    configText = preConfigText;
+  } else if (existsSync(cfgPath)) {
     try {
       configText = readFileSync(cfgPath, 'utf8');
     } catch {}
@@ -380,9 +308,21 @@ export function inspectLocalCodexConfig(codexHome = process.env.CODEX_HOME?.trim
   let rawAccessToken = null;
   let rawAccountId = null;
   let authOpenAiApiKey = null;
-  if (existsSync(authPath)) {
+  const resolvedAuthText =
+    preAuthText !== undefined
+      ? preAuthText
+      : existsSync(authPath)
+        ? (() => {
+            try {
+              return readFileSync(authPath, 'utf8');
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+  if (typeof resolvedAuthText === 'string' && resolvedAuthText) {
     try {
-      const auth = JSON.parse(readFileSync(authPath, 'utf8'));
+      const auth = JSON.parse(resolvedAuthText);
       rawAccessToken = auth?.tokens?.access_token || null;
       rawAccountId = auth?.tokens?.account_id || null;
       if (typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim()) {
@@ -413,17 +353,7 @@ export function inspectLocalCodexConfig(codexHome = process.env.CODEX_HOME?.trim
   }
 
   const { baseUrl: chatgptBaseUrl } = resolveCodexUsageUrl(codexHome, configText);
-  let allowOauth = false;
-  if (!providerBaseUrl && chatgptBaseUrl) {
-    try {
-      const host = new URL(chatgptBaseUrl).hostname.toLowerCase();
-      allowOauth =
-        host === 'chatgpt.com' ||
-        host.endsWith('.chatgpt.com') ||
-        host === 'chat.openai.com' ||
-        host === 'api.openai.com';
-    } catch {}
-  }
+  const allowOauth = Boolean(!providerBaseUrl && chatgptBaseUrl && isOfficialChatGptBaseUrl(chatgptBaseUrl));
   // Never send official ChatGPT OAuth token or ChatGPT-Account-Id to a custom third-party host.
   const accessToken = allowOauth ? rawAccessToken : null;
   const accountId = allowOauth ? rawAccountId : null;
@@ -456,6 +386,236 @@ export function inspectLocalCodexConfig(codexHome = process.env.CODEX_HOME?.trim
   };
 }
 
+/**
+ * Parse local ~/.claude/settings.json to discover configured Anthropic API base URL, model and credentials,
+ * falling back to local `claude` CLI when no custom host is configured without a key.
+ * @param {string} [claudeHome]
+ */
+export function inspectLocalClaudeConfig(
+  claudeHome = process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude'),
+  { cliPathOverride, settingsText } = {}
+) {
+  const settingsPath = join(claudeHome, 'settings.json');
+  let settings = null;
+  const resolvedSettingsText =
+    settingsText !== undefined
+      ? settingsText
+      : existsSync(settingsPath)
+        ? (() => {
+            try {
+              return readFileSync(settingsPath, 'utf8');
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+  if (typeof resolvedSettingsText === 'string' && resolvedSettingsText) {
+    try {
+      settings = JSON.parse(resolvedSettingsText);
+    } catch {}
+  }
+
+  const envObj = settings?.env && typeof settings.env === 'object' ? settings.env : {};
+  const rawBaseUrl = typeof envObj.ANTHROPIC_BASE_URL === 'string' ? envObj.ANTHROPIC_BASE_URL.trim() : '';
+  const settingsAuthToken =
+    typeof envObj.ANTHROPIC_AUTH_TOKEN === 'string' ? envObj.ANTHROPIC_AUTH_TOKEN.trim() : '';
+  const settingsApiKey =
+    typeof envObj.ANTHROPIC_API_KEY === 'string' ? envObj.ANTHROPIC_API_KEY.trim() : '';
+  const model =
+    (typeof envObj.ANTHROPIC_MODEL === 'string' && envObj.ANTHROPIC_MODEL.trim()) ||
+    (typeof settings?.model === 'string' && settings.model.trim()) ||
+    null;
+
+  let isCustomHost = false;
+  if (rawBaseUrl) {
+    try {
+      const host = new URL(rawBaseUrl).hostname.toLowerCase();
+      isCustomHost = host !== 'api.anthropic.com' && !host.endsWith('.anthropic.com');
+    } catch {
+      isCustomHost = true;
+    }
+  }
+
+  let apiKey = null;
+  let authStyle = 'x-api-key';
+  if (isCustomHost) {
+    // Custom third-party host: never leak unrelated ambient ANTHROPIC_API_KEY from process env.
+    if (settingsApiKey) {
+      apiKey = settingsApiKey;
+      authStyle = 'x-api-key';
+    } else if (settingsAuthToken) {
+      apiKey = settingsAuthToken;
+      authStyle = 'bearer';
+    }
+  } else {
+    if (settingsApiKey) {
+      apiKey = settingsApiKey;
+      authStyle = 'x-api-key';
+    } else if (settingsAuthToken) {
+      apiKey = settingsAuthToken;
+      authStyle = 'bearer';
+    } else if (process.env.ANTHROPIC_API_KEY?.trim()) {
+      apiKey = process.env.ANTHROPIC_API_KEY.trim();
+      authStyle = 'x-api-key';
+    }
+  }
+
+  if (!apiKey && !isCustomHost) {
+    const cliPath = cliPathOverride !== undefined ? cliPathOverride : findLocalCliBinary(['claude']);
+    if (cliPath) {
+      return {
+        claudeHome,
+        configured: true,
+        authMode: 'cli',
+        model: model || 'default',
+        baseUrl: null,
+        authStyle: 'x-api-key',
+        hasApiKey: false,
+        apiKey: null,
+        cliPath,
+      };
+    }
+  }
+
+  const effectiveBaseUrl = rawBaseUrl || 'https://api.anthropic.com';
+  const authMode = isCustomHost
+    ? apiKey
+      ? 'custom_provider'
+      : 'custom_provider_no_key'
+    : apiKey
+      ? 'anthropic_api_key'
+      : 'none';
+  const configured = authMode !== 'none' && authMode !== 'custom_provider_no_key';
+
+  return {
+    claudeHome,
+    configured,
+    authMode,
+    model: model || 'claude-sonnet-4-6',
+    baseUrl: effectiveBaseUrl,
+    authStyle,
+    hasApiKey: Boolean(apiKey),
+    apiKey,
+    cliPath: null,
+  };
+}
+
+/**
+ * Inspect local CodeBuddy Code CLI installation & ~/.codebuddy settings.
+ * @param {string} [codebuddyHome]
+ */
+export function inspectLocalCodeBuddyConfig(
+  codebuddyHome = join(homedir(), '.codebuddy'),
+  { cliPathOverride, settingsText, hasCredentialsFile } = {}
+) {
+  const cliPath = cliPathOverride !== undefined ? cliPathOverride : findLocalCliBinary(['codebuddy']);
+  const settingsPath = join(codebuddyHome, 'settings.json');
+  const credentialsPath = join(codebuddyHome, '.credentials.json');
+  const resolvedSettingsText =
+    settingsText !== undefined
+      ? settingsText
+      : existsSync(settingsPath)
+        ? (() => {
+            try {
+              return readFileSync(settingsPath, 'utf8');
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+  const hasCreds =
+    hasCredentialsFile !== undefined ? Boolean(hasCredentialsFile) : existsSync(credentialsPath);
+  const hasLocalState = hasCreds || typeof resolvedSettingsText === 'string';
+  let model = null;
+  if (typeof resolvedSettingsText === 'string' && resolvedSettingsText) {
+    try {
+      const settings = JSON.parse(resolvedSettingsText);
+      if (typeof settings?.model === 'string' && settings.model.trim()) {
+        model = settings.model.trim();
+      }
+    } catch {}
+  }
+  const configured = Boolean(cliPath && hasLocalState);
+  return {
+    codebuddyHome,
+    configured,
+    authMode: configured ? 'cli' : 'none',
+    model: model || 'default',
+    cliPath: cliPath || null,
+  };
+}
+
+/**
+ * Inspect local Cursor CLI (`cursor-agent` / `agent`) installation.
+ */
+export function inspectLocalCursorCliConfig({ cliPathOverride } = {}) {
+  const cliPath =
+    cliPathOverride !== undefined ? cliPathOverride : findLocalCliBinary(['cursor-agent', 'agent']);
+  const configured = Boolean(cliPath);
+  return {
+    configured,
+    authMode: configured ? 'cli' : 'none',
+    model: 'auto',
+    cliPath: cliPath || null,
+  };
+}
+
+/**
+ * Asynchronously inspect all local CLI/API fingerprint targets without blocking the event loop.
+ */
+export async function inspectLocalFingerprintTargetsAsync({
+  codexHome,
+  claudeHome,
+  codebuddyHome,
+  env = process.env,
+  homeDir = homedir(),
+  bypassCache = false,
+} = {}) {
+  const resolvedCodexHome = codexHome || env.CODEX_HOME?.trim() || join(homeDir, '.codex');
+  const resolvedClaudeHome = claudeHome || env.CLAUDE_CONFIG_DIR?.trim() || join(homeDir, '.claude');
+  const resolvedCodebuddyHome = codebuddyHome || join(homeDir, '.codebuddy');
+
+  const [
+    claudeCliPath,
+    codebuddyCliPath,
+    cursorCliPath,
+    codexConfigText,
+    codexAuthText,
+    claudeSettingsText,
+    codebuddySettingsText,
+    hasCodebuddyCreds,
+  ] = await Promise.all([
+    findLocalCliBinaryAsync(['claude'], { env, homeDir, bypassCache }),
+    findLocalCliBinaryAsync(['codebuddy'], { env, homeDir, bypassCache }),
+    findLocalCliBinaryAsync(['cursor-agent', 'agent'], { env, homeDir, bypassCache }),
+    readFileAsync(join(resolvedCodexHome, 'config.toml'), 'utf8').catch(() => ''),
+    readFileAsync(join(resolvedCodexHome, 'auth.json'), 'utf8').catch(() => null),
+    readFileAsync(join(resolvedClaudeHome, 'settings.json'), 'utf8').catch(() => null),
+    readFileAsync(join(resolvedCodebuddyHome, 'settings.json'), 'utf8').catch(() => null),
+    accessAsync(join(resolvedCodebuddyHome, '.credentials.json')).then(
+      () => true,
+      () => false
+    ),
+  ]);
+
+  return {
+    codex: inspectLocalCodexConfig(resolvedCodexHome, {
+      configText: codexConfigText,
+      authText: codexAuthText,
+    }),
+    claude: inspectLocalClaudeConfig(resolvedClaudeHome, {
+      cliPathOverride: claudeCliPath,
+      settingsText: claudeSettingsText,
+    }),
+    codebuddy: inspectLocalCodeBuddyConfig(resolvedCodebuddyHome, {
+      cliPathOverride: codebuddyCliPath,
+      settingsText: codebuddySettingsText,
+      hasCredentialsFile: hasCodebuddyCreds,
+    }),
+    cursor: inspectLocalCursorCliConfig({ cliPathOverride: cursorCliPath }),
+  };
+}
+
 export function validateEndpointBaseUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return { ok: false, error: 'Base URL 不能为空' };
@@ -481,18 +641,6 @@ export function validateEndpointBaseUrl(rawUrl) {
   }
 }
 
-const LIGHTWEIGHT_QUALIFIER_RE = /(?:^|-)(mini|nano|lite|haiku|flash|small)(?:-|$)/;
-
-export function modelsMatchSlug(requested, actual) {
-  const reqNorm = String(requested || '').trim().toLowerCase();
-  const actNorm = String(actual || '').trim().toLowerCase();
-  if (!reqNorm || !actNorm) return true;
-  const actQual = actNorm.match(LIGHTWEIGHT_QUALIFIER_RE)?.[1] || null;
-  const reqQual = reqNorm.match(LIGHTWEIGHT_QUALIFIER_RE)?.[1] || null;
-  if (actQual && actQual !== reqQual) return false;
-  return actNorm.includes(reqNorm) || reqNorm.includes(actNorm);
-}
-
 /**
  * Normalize an endpoint config for public API output (never expose raw apiKey).
  * @param {object} ep
@@ -505,10 +653,12 @@ export function sanitizeEndpoint(ep) {
       : key.length > 0
         ? '****'
         : '';
+  const rawProto = typeof ep?.protocol === 'string' ? ep.protocol.trim().toLowerCase() : 'openai';
+  const protocol = VALID_PROTOCOLS.has(rawProto) ? rawProto : 'openai';
   return {
     id: String(ep.id || ''),
     name: String(ep.name || ep.model || '自定义端点'),
-    protocol: ep.protocol === 'anthropic' ? 'anthropic' : 'openai',
+    protocol,
     baseUrl: String(ep.baseUrl || '').trim(),
     model: String(ep.model || '').trim(),
     hasApiKey: key.length > 0,
@@ -518,10 +668,284 @@ export function sanitizeEndpoint(ep) {
 }
 
 /**
- * Low-level unified single-turn LLM call supporting OpenAI chat/responses & Anthropic messages.
+ * Read cached lm.ikale.io reference bank metadata from disk without triggering network calls.
+ * @param {string} [stateDir]
  */
-async function callModelOnce(
-  { protocol = 'openai', baseUrl, apiKey, accessToken, accountId, model, prompt, maxTokens = 160, temperature = 0, wireApi = 'chat', timeoutMs = 20000 },
+export function readLmfpdCacheMeta(stateDir = defaultStateDir()) {
+  const cachePath = join(stateDir, lmfpdCacheFileName());
+  if (!existsSync(cachePath)) {
+    return { bankCached: false, bankBuiltAt: null, bankModelCount: null, bankDataVersion: LMFPD_DATA_PIN.dataVersion, bankBundleSha256: null, bankPinMatched: false };
+  }
+  let fd = null;
+  try {
+    fd = openSync(cachePath, 'r');
+    const st = fstatSync(fd);
+    if (st.size < 8) {
+      return { bankCached: false, bankBuiltAt: null, bankModelCount: null, bankDataVersion: LMFPD_DATA_PIN.dataVersion, bankBundleSha256: null, bankPinMatched: false };
+    }
+    const lenBuf = Buffer.alloc(4);
+    if (readSync(fd, lenBuf, 0, 4, 0) !== 4) {
+      return { bankCached: false, bankBuiltAt: null, bankModelCount: null, bankDataVersion: LMFPD_DATA_PIN.dataVersion, bankBundleSha256: null, bankPinMatched: false };
+    }
+    const headerLen = lenBuf.readUInt32LE(0);
+    if (!Number.isFinite(headerLen) || headerLen <= 2 || headerLen > 2 * 1024 * 1024 || 4 + headerLen > st.size) {
+      return { bankCached: false, bankBuiltAt: null, bankModelCount: null, bankDataVersion: LMFPD_DATA_PIN.dataVersion, bankBundleSha256: null, bankPinMatched: false };
+    }
+    const hdrBuf = Buffer.alloc(headerLen);
+    if (readSync(fd, hdrBuf, 0, headerLen, 4) !== headerLen) {
+      return { bankCached: false, bankBuiltAt: null, bankModelCount: null, bankDataVersion: LMFPD_DATA_PIN.dataVersion, bankBundleSha256: null, bankPinMatched: false };
+    }
+    const bundle = JSON.parse(hdrBuf.toString('utf8'));
+    const bankBundleSha256 = sha256Hex(hdrBuf);
+    return {
+      bankCached: true,
+      bankBuiltAt: typeof bundle?.built_at === 'string' ? bundle.built_at : null,
+      bankModelCount: Array.isArray(bundle?.models) ? bundle.models.length : null,
+      bankDataVersion: LMFPD_DATA_PIN.dataVersion,
+      bankBundleSha256,
+      bankPinMatched: bankBundleSha256 === LMFPD_DATA_PIN.bundleSha256,
+    };
+  } catch {
+    return { bankCached: false, bankBuiltAt: null, bankModelCount: null, bankDataVersion: LMFPD_DATA_PIN.dataVersion, bankBundleSha256: null, bankPinMatched: false };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Download binary data (bundle.json / chunks) honoring macOS system proxies via curl or native URLSession when configured.
+ */
+export async function downloadBinaryWithProxy(
+  url,
+  timeoutMs = 30_000,
+  { fetchImpl, _nativeHelperBin = undefined, _proxyState = undefined } = {}
+) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(url || ''));
+  } catch {
+    parsedUrl = null;
+  }
+  if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) {
+    throw new Error('unsupported url scheme');
+  }
+  if (typeof fetchImpl === 'function') {
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  const proxyState = _proxyState !== undefined ? _proxyState : await getProxyState();
+  const isRemote = !isLoopbackUrl(url);
+  if (isRemote && proxyState.fallbackProxyUrl && existsSync('/usr/bin/curl')) {
+    const args = [
+      '-sS',
+      '-f',
+      '-L',
+      '--proto',
+      '=http,https',
+      '--proto-redir',
+      '=http,https',
+      '--max-time',
+      String(Math.max(5, Math.ceil(timeoutMs / 1000))),
+      '--noproxy',
+      buildCurlNoProxyList({ strict: false }),
+      '--proxy',
+      proxyState.fallbackProxyUrl,
+      '--',
+      url,
+    ];
+    try {
+      const { stdout } = await execFileAsync('/usr/bin/curl', args, {
+        encoding: 'buffer',
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: timeoutMs + 3000,
+      });
+      return new Uint8Array(stdout);
+    } catch (err) {
+      throw new Error(err?.message || 'curl proxy download failed');
+    }
+  }
+
+  if (isRemote && !proxyState.fallbackProxyUrl && proxyState.hasSystemProxy) {
+    const helperBin = _nativeHelperBin !== undefined ? _nativeHelperBin : resolveAppHelperBin();
+    if (helperBin) {
+      const nativeRes = await nativeUrlSessionFetchRaw(helperBin, url, {
+        timeoutMs,
+        encoding: 'base64',
+        maxBytes: 10 * 1024 * 1024,
+      });
+      if (nativeRes.ok && typeof nativeRes.bodyBase64 === 'string') {
+        return new Uint8Array(Buffer.from(nativeRes.bodyBase64, 'base64'));
+      }
+      if (nativeRes.status !== null) {
+        throw new Error(`HTTP ${nativeRes.status}`);
+      }
+    }
+  }
+
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/**
+ * Load (and memoize) the vendored lmfpd-sdk detector using local stateDir cache.
+ */
+export async function loadLmfpdDetector({
+  stateDir = defaultStateDir(),
+  source = defaultLmfpdSources(),
+  ttl = 86400,
+  fetchImpl,
+} = {}) {
+  const cachePath = join(stateDir, lmfpdCacheFileName(source));
+  const key = `${cachePath}|${JSON.stringify(source)}`;
+  const now = Date.now();
+  const cached = detectorMemo.get(key);
+  if (cached && now - cached.loadedAtMs < ttl * 1000) {
+    return cached.detector;
+  }
+  if (detectorInflight.has(key)) {
+    return detectorInflight.get(key);
+  }
+  const p = loadDetector({
+    source,
+    cache: cachePath,
+    ttl,
+    downloadImpl: async (u, ms) => {
+      const bytes = await downloadBinaryWithProxy(u, ms, { fetchImpl });
+      const usingPin = (Array.isArray(source) ? source : [source]).includes(LMFPD_DATA_PIN.dataUrl);
+      if (usingPin && String(u).endsWith('bundle.json') && sha256Hex(bytes) !== LMFPD_DATA_PIN.bundleSha256) {
+        throw new Error(`pinned lmfpd bundle sha256 mismatch (expected data ${LMFPD_DATA_PIN.dataVersion})`);
+      }
+      return bytes;
+    },
+  })
+    .then((detector) => {
+      detectorMemo.set(key, { detector, loadedAtMs: Date.now() });
+      return detector;
+    })
+    .finally(() => {
+      detectorInflight.delete(key);
+    });
+  detectorInflight.set(key, p);
+  return p;
+}
+
+function buildGeminiGenerateUrl(cleanBase, model) {
+  const parsed = new URL(cleanBase);
+  const id = String(model || '').replace(/^models\//, '');
+  if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(id)) {
+    throw new Error('无效的 Gemini 模型名');
+  }
+  const path = parsed.pathname.replace(/\/+$/, '');
+  const full = /^(.*\/models\/)([^/]+):(generateContent|streamGenerateContent)$/.exec(path);
+  const base = path || '/v1beta';
+  const modelsPrefix = full?.[1] ?? (base.endsWith('/models') ? `${base}/` : `${base}/models/`);
+  parsed.pathname = `${modelsPrefix}${id}:generateContent`;
+  parsed.search = '';
+  return parsed.href;
+}
+
+function extractResponsesMessageText(output) {
+  if (!Array.isArray(output)) return '';
+  const pieces = [];
+  for (const item of output) {
+    if (item?.type && item.type !== 'message') continue;
+    if (Array.isArray(item?.content)) {
+      for (const c of item.content) {
+        if (c?.type && c.type !== 'output_text' && c.type !== 'text') continue;
+        if (typeof c?.text === 'string') pieces.push(c.text);
+      }
+    }
+  }
+  return pieces.join('\n').trim();
+}
+
+function extractGeminiMessageText(data) {
+  const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+  const candidate = candidates.find((c) => c?.index === 0) ?? candidates[0];
+  const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+  return parts
+    .filter((p) => p?.thought !== true && typeof p?.text === 'string')
+    .map((p) => p.text)
+    .join('');
+}
+
+function parseLmfpdSsePayload(textBody, protocol, wireApi) {
+  const deltas = [];
+  let completedText = '';
+  let responseModel = null;
+  let hasStreamedDelta = false;
+
+  for (const rawLine of String(textBody || '').split(/\r?\n/)) {
+    if (!rawLine.startsWith('data:')) continue;
+    const payloadStr = rawLine.slice(5).trim();
+    if (!payloadStr || payloadStr === '[DONE]') continue;
+    let ev;
+    try {
+      ev = JSON.parse(payloadStr);
+    } catch {
+      continue;
+    }
+    if (ev?.error || ev?.type === 'error') {
+      const msg = ev?.error?.message || ev?.message || (typeof ev?.error === 'string' ? ev.error : 'Upstream SSE error');
+      throw new Error(msg);
+    }
+    if (protocol === 'anthropic') {
+      if (ev?.type === 'message_start' && ev?.message?.model && !responseModel) {
+        responseModel = ev.message.model;
+      }
+      if (ev?.type === 'content_block_start' && ev?.content_block?.type === 'text' && typeof ev.content_block.text === 'string') {
+        deltas.push(ev.content_block.text);
+      } else if (ev?.type === 'content_block_delta' && ev?.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
+        deltas.push(ev.delta.text);
+      }
+    } else if (protocol === 'gemini') {
+      if (ev?.modelVersion && !responseModel) responseModel = ev.modelVersion;
+      const chunk = extractGeminiMessageText(ev);
+      if (chunk) deltas.push(chunk);
+    } else {
+      if (ev?.model && !responseModel) responseModel = ev.model;
+      if (ev?.response?.model && !responseModel) responseModel = ev.response.model;
+      if (ev?.type === 'response.output_text.delta' && typeof ev.delta === 'string') {
+        hasStreamedDelta = true;
+        deltas.push(ev.delta);
+      } else if (typeof ev?.choices?.[0]?.delta?.content === 'string') {
+        hasStreamedDelta = true;
+        deltas.push(ev.choices[0].delta.content);
+      } else if (ev?.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
+        completedText = ev.text;
+      } else if (ev?.type === 'response.output_item.done' && ev?.item && !completedText && !hasStreamedDelta) {
+        const piece = extractResponsesMessageText([ev.item]);
+        if (piece) deltas.push(piece);
+      } else if (ev?.type === 'response.completed' && ev?.response) {
+        if (ev.response.model) responseModel = ev.response.model;
+        const full =
+          typeof ev.response.output_text === 'string' && ev.response.output_text.trim()
+            ? ev.response.output_text.trim()
+            : extractResponsesMessageText(ev.response.output);
+        if (full) completedText = full;
+      } else if (ev?.type === 'response.failed' || ev?.type === 'response.incomplete') {
+        const msg = ev?.response?.error?.message || ev?.response?.incomplete_details?.reason || ev.type;
+        throw new Error(String(msg));
+      }
+    }
+  }
+
+  const text = (completedText || deltas.join('')).trim();
+  return { text, responseModel };
+}
+
+/**
+ * Send one number-challenge request to OpenAI Chat / Responses / Anthropic / Gemini without temperature.
+ */
+async function callModelForLmfpd(
+  { protocol = 'openai', baseUrl, apiKey, accessToken, accountId, authStyle = 'x-api-key', model, prompt, wireApi = 'chat', timeoutMs = 90_000 },
   fetchImpl = globalThis.fetch
 ) {
   const validatedUrl = validateEndpointBaseUrl(String(baseUrl || ''));
@@ -534,11 +958,12 @@ async function callModelOnce(
     throw new Error('缺少端点 Base URL 或鉴权密钥（API Key / Token）');
   }
 
+  const effectiveProto = protocol === 'openai' && wireApi === 'responses' ? 'responses' : protocol;
   let url;
   let headers;
   let body;
 
-  if (protocol === 'anthropic') {
+  if (effectiveProto === 'anthropic') {
     url = cleanBase.endsWith('/messages')
       ? cleanBase
       : cleanBase.endsWith('/v1')
@@ -546,26 +971,38 @@ async function callModelOnce(
         : `${cleanBase}/v1/messages`;
     headers = {
       'Content-Type': 'application/json',
-      'x-api-key': token,
       'anthropic-version': '2023-06-01',
+      ...(authStyle === 'bearer' ? { Authorization: `Bearer ${token}` } : { 'x-api-key': token }),
     };
     body = {
       model,
-      max_tokens: maxTokens,
-      temperature,
+      max_tokens: 8192,
       messages: [{ role: 'user', content: prompt }],
     };
-  } else if (wireApi === 'responses') {
-    url = cleanBase.endsWith('/responses') ? cleanBase : `${cleanBase}/responses`;
+  } else if (effectiveProto === 'gemini') {
+    url = buildGeminiGenerateUrl(cleanBase, model);
+    headers = {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': token,
+    };
+    body = {
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    };
+  } else if (effectiveProto === 'responses') {
+    const parsedPath = new URL(cleanBase).pathname.replace(/\/+$/, '');
+    url = cleanBase.endsWith('/responses')
+      ? cleanBase
+      : parsedPath === ''
+        ? `${cleanBase}/v1/responses`
+        : `${cleanBase}/responses`;
+    const isCodexOauth = Boolean(accountId);
     headers = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
-      'User-Agent': 'codex-cli',
-      ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
+      ...(isCodexOauth ? { 'User-Agent': 'codex-cli', 'ChatGPT-Account-Id': accountId } : {}),
     };
     body = {
       model,
-      instructions: 'You are a concise assistant. Follow instructions strictly.',
       input: [
         {
           role: 'user',
@@ -573,7 +1010,9 @@ async function callModelOnce(
         },
       ],
       store: false,
-      stream: true,
+      ...(isCodexOauth
+        ? { instructions: 'Follow the user instructions directly.', stream: true }
+        : { stream: false }),
     };
   } else {
     url = cleanBase.endsWith('/chat/completions')
@@ -584,21 +1023,11 @@ async function callModelOnce(
     headers = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
-      ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
     };
-    const isReasoning = OPENAI_REASONING_MODEL_RE.test(String(model || ''));
-    body = isReasoning
-      ? {
-          model,
-          messages: [{ role: 'user', content: prompt }],
-          max_completion_tokens: maxTokens,
-        }
-      : {
-          model,
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: maxTokens,
-          temperature,
-        };
+    body = {
+      model,
+      messages: [{ role: 'user', content: prompt }],
+    };
   }
 
   const raw = await httpRequestRaw(url, {
@@ -623,20 +1052,21 @@ async function callModelOnce(
   } catch {}
 
   if (!raw.ok) {
-    const errMsg = json?.error?.message || json?.detail || textBody.slice(0, 180) || `HTTP ${raw.status}`;
+    const errMsg = json?.error?.message || json?.message || json?.detail || textBody.slice(0, 180) || `HTTP ${raw.status}`;
     const err = new Error(`HTTP ${raw.status}: ${errMsg}`);
     err.status = raw.status;
-    err.headers = rawHeaders;
-    err.data = json;
     err.latencyMs = latencyMs;
     throw err;
   }
 
   let text = '';
-  let responseModel = json?.model || rawHeaders['openai-model'] || null;
-  let safetyBufferingActive = null;
+  let responseModel = json?.model || json?.modelVersion || rawHeaders['openai-model'] || null;
 
-  if (protocol === 'anthropic') {
+  if (!json && /(?:^|\n)data:\s*\{/.test(textBody)) {
+    const parsedSse = parseLmfpdSsePayload(textBody, effectiveProto, wireApi);
+    text = parsedSse.text;
+    if (!responseModel && parsedSse.responseModel) responseModel = parsedSse.responseModel;
+  } else if (effectiveProto === 'anthropic') {
     if (Array.isArray(json?.content)) {
       text = json.content
         .filter((b) => b?.type === 'text' && typeof b.text === 'string')
@@ -644,60 +1074,13 @@ async function callModelOnce(
         .join('\n')
         .trim();
     }
-  } else if (!json && /(?:^|\n)data:\s*\{/.test(textBody)) {
-    // Parse SSE stream returned by Codex /v1/responses endpoints
-    const deltas = [];
-    let completedText = '';
-    for (const rawLine of textBody.split(/\r?\n/)) {
-      if (!rawLine.startsWith('data:')) continue;
-      const payloadStr = rawLine.slice(5).trim();
-      if (!payloadStr || payloadStr === '[DONE]') continue;
-      try {
-        const ev = JSON.parse(payloadStr);
-        if (typeof ev?.safety_buffering === 'boolean') {
-          safetyBufferingActive = safetyBufferingActive === true || ev.safety_buffering;
-        }
-        if (ev?.response?.model && !responseModel) {
-          responseModel = ev.response.model;
-        }
-        if (ev?.type === 'response.output_text.delta' && typeof ev.delta === 'string') {
-          deltas.push(ev.delta);
-        } else if (typeof ev?.choices?.[0]?.delta?.content === 'string') {
-          deltas.push(ev.choices[0].delta.content);
-        } else if (ev?.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
-          completedText = ev.text;
-        } else if (ev?.type === 'response.completed' && Array.isArray(ev?.response?.output)) {
-          if (ev.response.model) responseModel = ev.response.model;
-          const pieces = [];
-          for (const item of ev.response.output) {
-            if (item?.type && item.type !== 'message') continue;
-            if (Array.isArray(item?.content)) {
-              for (const c of item.content) {
-                if (c?.type && c.type !== 'output_text' && c.type !== 'text') continue;
-                if (typeof c?.text === 'string') pieces.push(c.text);
-              }
-            }
-          }
-          if (pieces.length > 0) completedText = pieces.join('\n');
-        }
-      } catch {}
-    }
-    text = (completedText || deltas.join('')).trim();
-  } else if (wireApi === 'responses' || Array.isArray(json?.output)) {
+  } else if (effectiveProto === 'gemini') {
+    text = extractGeminiMessageText(json).trim();
+  } else if (effectiveProto === 'responses' || Array.isArray(json?.output)) {
     if (typeof json?.output_text === 'string') {
       text = json.output_text.trim();
-    } else if (Array.isArray(json?.output)) {
-      const pieces = [];
-      for (const item of json.output) {
-        if (item?.type && item.type !== 'message') continue;
-        if (Array.isArray(item?.content)) {
-          for (const c of item.content) {
-            if (c?.type && c.type !== 'output_text' && c.type !== 'text') continue;
-            if (typeof c?.text === 'string') pieces.push(c.text);
-          }
-        }
-      }
-      text = pieces.join('\n').trim();
+    } else {
+      text = extractResponsesMessageText(json?.output);
     }
   } else {
     const msg = json?.choices?.[0]?.message;
@@ -708,124 +1091,306 @@ async function callModelOnce(
     status: raw.status,
     latencyMs,
     responseModel,
-    safetyBufferingActive,
     text,
-    headers: rawHeaders,
-    usage: json?.usage || null,
   };
 }
 
+function extractTextFromCliJsonObj(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (obj.is_error === true) {
+    const errText =
+      (typeof obj.result === 'string' && obj.result.trim()) ||
+      obj.error?.message ||
+      obj.message ||
+      'CLI 返回错误';
+    throw new Error(errText);
+  }
+  const joinBlocks = (blocks) =>
+    blocks
+      .filter((b) => (!b?.type || b.type === 'text') && typeof b?.text === 'string')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+
+  let text = null;
+  if (typeof obj.result === 'string') text = obj.result.trim();
+  else if (typeof obj.text === 'string') text = obj.text.trim();
+  else if (typeof obj.content === 'string') text = obj.content.trim();
+  else if (Array.isArray(obj.content)) text = joinBlocks(obj.content);
+  else if (typeof obj.message?.content === 'string') text = obj.message.content.trim();
+  else if (Array.isArray(obj.message?.content)) text = joinBlocks(obj.message.content);
+
+  if (text === null) return null;
+  let responseModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null;
+  if (!responseModel && obj.modelUsage && typeof obj.modelUsage === 'object' && !Array.isArray(obj.modelUsage)) {
+    const firstKey = Object.keys(obj.modelUsage).find((k) => typeof k === 'string' && k.trim());
+    if (firstKey) responseModel = firstKey.trim();
+  }
+  return { text, responseModel };
+}
+
 /**
- * Evaluate raw Codex response headers + model slug for silent downgrade / routing anomalies.
- * Pure helper exported for direct unit testing.
+ * Parse headless CLI output (JSON object, JSON array, NDJSON stream, or plain text).
+ * @param {string} stdout
  */
-export function evaluateCodexProtocolSignals({
-  requestedModel,
-  responseModel,
-  headers = {},
-  safetyBufferingActive = null,
-  status = 200,
-  latencyMs = 0,
-}) {
-  const lower = {};
-  for (const [k, v] of Object.entries(headers || {})) {
-    lower[k.toLowerCase()] = String(v);
+export function parseHeadlessCliOutput(stdout) {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) {
+    throw new Error('CLI 返回空输出');
   }
-
-  const findings = [];
-  const turnState = lower['x-codex-turn-state'] || null;
-  const safetyBufferingHeader =
-    lower['x-codex-safety-buffering-enabled'] || lower['x-safety-buffering'] || lower['safety-buffering'] || null;
-  const activeLimit = lower['x-codex-active-limit'] || null;
-  const planType = lower['x-codex-plan-type'] || null;
-  const actualModel = responseModel || lower['openai-model'] || lower['x-model'] || null;
-
-  const normalizeSlug = (s) => String(s || '').trim().toLowerCase();
-  const reqNorm = normalizeSlug(requestedModel);
-  const actNorm = normalizeSlug(actualModel);
-
-  let modelMismatch = false;
-  if (reqNorm && actNorm && !modelsMatchSlug(reqNorm, actNorm)) {
-    modelMismatch = true;
-    findings.push({
-      severity: 'high',
-      code: 'model_mismatch',
-      message: `请求模型为 ${requestedModel}，但服务端实际返回 ${actualModel}`,
-    });
-  }
-
-  // Note: x-codex-safety-buffering-enabled=true is standard on official ChatGPT Plus/Pro endpoints;
-  // only flag as warning if safetyBufferingActive=true was triggered in the stream OR legacy non-enabled header was set.
-  const legacyTriggered =
-    safetyBufferingActive === true ||
-    (safetyBufferingActive === null &&
-      Boolean(lower['x-safety-buffering'] || lower['safety-buffering']) &&
-      /^(true|1|enabled|yes)$/i.test((lower['x-safety-buffering'] || lower['safety-buffering'] || '').trim()));
-
-  if (legacyTriggered) {
-    findings.push({
-      severity: 'medium',
-      code: 'safety_buffering',
-      message: '本次响应触发了安全审查缓冲（safety_buffering=true），可能存在临时降级或限速',
-    });
-  }
-
-  if (turnState) {
-    findings.push({
-      severity: 'info',
-      code: 'turn_state_present',
-      message: `官方路由令牌正常（x-codex-turn-state: ${turnState.length} 字节）`,
-    });
-  }
-
-  const hasGatewayProxy = Boolean(lower['x-oneapi-request-id'] || lower['x-newapi-request-id'] || lower['x-relay-provider']);
-  if (hasGatewayProxy) {
-    findings.push({
-      severity: 'medium',
-      code: 'third_party_relay',
-      message: '检测到第三方中转代理响应头特征，建议运行智商探针或真伪指纹进一步核验',
-    });
-  }
-
-  const verdict = modelMismatch
-    ? 'suspected_swap'
-    : findings.some((f) => f.severity === 'medium')
-      ? 'warning'
-      : 'healthy';
-
-  const interestingHeaders = {};
-  const keepKeys = [
-    'openai-model',
-    'x-codex-plan-type',
-    'x-codex-active-limit',
-    'x-codex-turn-state',
-    'x-codex-safety-buffering-enabled',
-    'x-codex-safety-buffering-faster-model',
-    'x-oai-request-id',
-    'x-request-id',
-    'x-oneapi-request-id',
-    'x-newapi-request-id',
-    'cf-ray',
-  ];
-  for (const k of keepKeys) {
-    if (lower[k] !== undefined) {
-      interestingHeaders[k] = k === 'x-codex-turn-state' ? `<len:${lower[k].length}>` : lower[k];
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      const resultItem = [...parsed].reverse().find((item) => item?.type === 'result');
+      if (resultItem) {
+        const extracted = extractTextFromCliJsonObj(resultItem);
+        if (extracted) return extracted;
+      }
+      for (let i = parsed.length - 1; i >= 0; i -= 1) {
+        const extracted = extractTextFromCliJsonObj(parsed[i]);
+        if (extracted) return extracted;
+      }
+    } else {
+      const extracted = extractTextFromCliJsonObj(parsed);
+      if (extracted) return extracted;
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message !== 'CLI 返回空输出' && !(err instanceof SyntaxError)) {
+      throw err;
     }
   }
 
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let fallbackExtracted = null;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const item = JSON.parse(lines[i]);
+      const extracted = extractTextFromCliJsonObj(item);
+      if (extracted) {
+        if (item?.type === 'result') return extracted;
+        if (!fallbackExtracted) fallbackExtracted = extracted;
+      }
+    } catch (err) {
+      if (err instanceof Error && !(err instanceof SyntaxError)) {
+        throw err;
+      }
+    }
+  }
+  if (fallbackExtracted) return fallbackExtracted;
+
+  return { text: trimmed, responseModel: null };
+}
+
+function buildCleanCliChildEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('AI_TURN_METER_') || k.startsWith('ANTIGRAVITY_')) {
+      delete env[k];
+    }
+  }
+  let hadTempCa = false;
+  for (const k of TEMP_CA_ENV_VARS) {
+    if (typeof env[k] === 'string' && TEMP_CA_VALUE_RE.test(env[k])) {
+      delete env[k];
+      hadTempCa = true;
+    }
+  }
+  if (hadTempCa) {
+    for (const k of CLI_PROXY_ENV_VARS) {
+      if (typeof env[k] === 'string' && /^https?:\/\/(?:127\.0\.0\.1|localhost):/i.test(env[k].trim())) {
+        delete env[k];
+      }
+    }
+  }
+  const extraDirs = [dirname(process.execPath), '/opt/homebrew/bin', '/usr/local/bin'];
+  const currentPath = typeof env.PATH === 'string' ? env.PATH.split(':').filter(Boolean) : [];
+  const merged = [...extraDirs, ...currentPath.filter((d) => !extraDirs.includes(d))];
+  env.PATH = merged.join(':');
+  return env;
+}
+
+async function callLocalCliForLmfpd({ cliPath, args, timeoutMs = 120_000, execFileFn = execFileAsync }) {
+  const startedAt = Date.now();
+  const env = buildCleanCliChildEnv();
+  const isolatedCwd = join(tmpdir(), 'ai-turn-meter-fp-cwd');
+  mkdirSync(isolatedCwd, { recursive: true });
+  try {
+    const res = await execFileFn(cliPath, args, {
+      cwd: isolatedCwd,
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      env,
+      encoding: 'utf8',
+    });
+    const stdout = typeof res === 'string' ? res : res?.stdout || '';
+    const parsed = parseHeadlessCliOutput(stdout);
+    return {
+      latencyMs: Date.now() - startedAt,
+      responseModel: parsed.responseModel,
+      text: parsed.text,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const rawOut = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
+    if (rawOut) {
+      try {
+        parseHeadlessCliOutput(rawOut);
+      } catch (parsedErr) {
+        const wrapped = new Error(parsedErr.message);
+        wrapped.latencyMs = latencyMs;
+        throw wrapped;
+      }
+    }
+    const detail = (typeof err?.stderr === 'string' && err.stderr.trim()) || err?.message || 'CLI 执行失败';
+    const wrapped = new Error(detail.slice(0, 220));
+    wrapped.latencyMs = latencyMs;
+    throw wrapped;
+  }
+}
+
+function inferRequestedFamily(requestedModel) {
+  const s = normalizeModelSlugForMatch(requestedModel);
+  if (!s) return null;
+  if (s.includes('claude')) return 'claude';
+  if (s.includes('gemini')) return 'gemini';
+  if (s.includes('grok')) return 'grok';
+  if (s.includes('deepseek')) return 'deepseek';
+  if (s.includes('qwen')) return 'qwen';
+  if (s.includes('glm')) return 'glm';
+  if (s.includes('kimi') || s.includes('moonshot')) return 'kimi';
+  if (s.includes('minimax')) return 'minimax';
+  if (s.includes('hunyuan') || /^hy\d/.test(s)) return 'hunyuan';
+  if (s.includes('step')) return 'step';
+  if (s.includes('mimo')) return 'mimo';
+  if (s.includes('seed') || s.includes('doubao')) return 'seed';
+  if (s.includes('muse')) return 'muse';
+  if (s.includes('openpangu') || s.includes('pangu')) return 'openpangu';
+  if (/(?:^|[-./])(?:gpt|o1|o3|o4|codex)(?:$|[-./])/.test(s)) return 'gpt';
+  return null;
+}
+
+/**
+ * Turn lmfpd-sdk Analysis + requested/response model metadata into a user-facing verdict & summary.
+ */
+export function evaluateLmfpdVerdict({ requestedModel, responseModel, analysis, rounds = [] }) {
+  const rawResults = Array.isArray(analysis?.results) ? analysis.results : [];
+  const candidates = rawResults.slice(0, 5).map((r) => ({
+    model: r.model,
+    displayName: r.display_name || r.model,
+    family: r.family || '',
+    familyName: r.family_name || r.family || '',
+    score: Number(r.score),
+    probability: typeof r.probability === 'number' ? Number(r.probability.toFixed(4)) : null,
+  }));
+
+  const hasDeclaredModel = Boolean(requestedModel && !UNSPECIFIED_MODEL_NAMES.has(String(requestedModel).trim().toLowerCase()));
+  const responseModelMismatch = Boolean(
+    hasDeclaredModel && responseModel && !modelsMatchSlug(requestedModel, responseModel)
+  );
+  const inReferenceBank = hasDeclaredModel
+    ? rawResults.some(
+        (r) => modelsMatchSlug(requestedModel, r.model) || modelsMatchSlug(requestedModel, r.display_name)
+      )
+    : false;
+
+  const validRounds = rounds.filter((r) => r.ok && r.parsedCount >= (r.minimumNumbers || 80)).length;
+  const totalRounds = rounds.length || 3;
+
+  if (!analysis || analysis.decision === 'unscorable' || analysis.decision === 'not_model') {
+    const summary =
+      analysis?.decision === 'not_model'
+        ? '回复未呈现正常模型随机分布（疑似规则序列或调用了工具）'
+        : `有效样本不足（${validRounds}/${totalRounds} 轮达标），无法判定真实模型`;
+    return {
+      verdict: 'uncertain',
+      score: null,
+      summary,
+      candidates,
+      inReferenceBank,
+      responseModelMismatch,
+      prediction: analysis?.prediction || null,
+      predictionName: analysis?.prediction_name || null,
+      familyPrediction: analysis?.family_prediction || null,
+      familyPredictionName: analysis?.family_prediction_name || null,
+      probability: null,
+    };
+  }
+
+  const predId = analysis.prediction || candidates[0]?.model || '';
+  const predName = analysis.prediction_name || candidates[0]?.displayName || predId;
+  const familyName = analysis.family_prediction_name || analysis.family_prediction || candidates[0]?.familyName || '';
+  const prob = typeof analysis.probability === 'number' ? analysis.probability : null;
+  const pct = prob !== null ? Math.round(prob * 100) : null;
+  const pctNote = pct !== null ? `（置信度 ${pct}%）` : '';
+
+  if (!hasDeclaredModel) {
+    return {
+      verdict: 'healthy',
+      score: pct,
+      summary: `识别为 ${predName}${pctNote}`,
+      candidates,
+      inReferenceBank: false,
+      responseModelMismatch: false,
+      prediction: predId || null,
+      predictionName: predName || null,
+      familyPrediction: analysis.family_prediction || null,
+      familyPredictionName: familyName || null,
+      probability: prob !== null ? Number(prob.toFixed(4)) : null,
+    };
+  }
+
+  const exactMatch = modelsMatchSlug(requestedModel, predId) || modelsMatchSlug(requestedModel, predName);
+  const reqFamily = inferRequestedFamily(requestedModel);
+  const predFamily = String(analysis.family_prediction || familyName || '').toLowerCase();
+  const sameFamily = Boolean(reqFamily && predFamily && (predFamily.includes(reqFamily) || reqFamily.includes(predFamily)));
+  const tierMismatch = Boolean(requestedModel && predId && isLightweightModel(requestedModel) !== isLightweightModel(predId));
+
+  const top2 = candidates[1];
+  const topProb = typeof candidates[0]?.probability === 'number' ? candidates[0].probability : prob;
+  const top2Prob = typeof top2?.probability === 'number' ? top2.probability : null;
+  const nearMatch = Boolean(
+    top2 &&
+      (modelsMatchSlug(requestedModel, top2.model) || modelsMatchSlug(requestedModel, top2.displayName)) &&
+      sameFamily &&
+      !tierMismatch &&
+      (topProb === null || top2Prob === null || topProb - top2Prob <= 0.15)
+  );
+
+  let verdict = 'warning';
+  let summary = '';
+  if (responseModelMismatch) {
+    verdict = 'suspected_swap';
+    summary = `疑似换模：请求 ${requestedModel}，服务端实际返回 ${responseModel}（指纹预测 ${predName}${pct !== null ? ` · ${pct}%` : ''}）`;
+  } else if (exactMatch || nearMatch) {
+    verdict = 'healthy';
+    summary = `识别为 ${predName}${pctNote}，与声明模型一致`;
+  } else if (!inReferenceBank && sameFamily && !tierMismatch) {
+    verdict = 'healthy';
+    summary = `声明模型不在参考库中，最接近同系 ${predName}${pctNote}`;
+  } else if (
+    (inReferenceBank && (prob === null || prob >= 0.65)) ||
+    (!sameFamily && reqFamily && (prob === null || prob >= 0.6)) ||
+    (sameFamily && tierMismatch && (prob === null || prob >= 0.5))
+  ) {
+    verdict = 'suspected_swap';
+    summary = `疑似换模：声明 ${requestedModel}，指纹识别为 ${predName}${pctNote}`;
+  } else {
+    verdict = 'warning';
+    summary = `指纹指向 ${predName}${pctNote}，与声明 ${requestedModel} 存在偏差（建议复测）`;
+  }
+
   return {
-    status,
-    latencyMs,
-    requestedModel,
-    responseModel: actualModel,
-    modelMismatch,
-    turnStateLength: turnState ? turnState.length : null,
-    safetyBuffering: safetyBufferingActive !== null ? String(safetyBufferingActive) : safetyBufferingHeader,
-    activeLimit,
-    planType,
     verdict,
-    findings,
-    headers: interestingHeaders,
+    score: pct,
+    summary,
+    candidates,
+    inReferenceBank,
+    responseModelMismatch,
+    prediction: predId || null,
+    predictionName: predName || null,
+    familyPrediction: analysis.family_prediction || null,
+    familyPredictionName: familyName || null,
+    probability: prob !== null ? Number(prob.toFixed(4)) : null,
   };
 }
 
@@ -838,624 +1403,52 @@ function formatCodexUnavailableSummary(cfg) {
   return '未在 ~/.codex 找到有效登录凭证（auth.json 或 API Key）';
 }
 
-/**
- * L0.5: Probe local Codex endpoint headers & routing state.
- */
-export async function probeCodexProtocol({ codexHome, modelOverride = null, fetchImpl = globalThis.fetch } = {}) {
-  const cfg = inspectLocalCodexConfig(codexHome);
-  const requestedModel = modelOverride || cfg.model;
-  if (!cfg.configured) {
-    return {
-      ok: false,
-      mode: 'codex_protocol',
-      targetType: 'codex',
-      targetName: cfg.authMode === 'custom_provider_no_key' ? `Codex (${cfg.modelProvider})` : 'Codex 本地配置',
-      requestedModel,
-      responseModel: null,
-      verdict: 'unavailable',
-      score: null,
-      summary: formatCodexUnavailableSummary(cfg),
-      details: {
-        authMode: cfg.authMode,
-        baseUrl: cfg.baseUrl,
-        ...(cfg.providerEnvKey ? { providerEnvKey: cfg.providerEnvKey } : {}),
-      },
-    };
+function formatClaudeUnavailableSummary(cfg) {
+  if (cfg.authMode === 'custom_provider_no_key') {
+    return '自定义 Claude 接口缺少 API Key（请检查 ~/.claude/settings.json）';
   }
+  return '未检测到可用的 Claude API 凭证或 claude CLI';
+}
 
-  try {
-    const res = await callModelOnce(
-      {
-        protocol: 'openai',
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-        accessToken: cfg.accessToken,
-        accountId: cfg.accountId,
-        model: requestedModel,
-        wireApi: cfg.wireApi,
-        prompt: 'Reply with OK only.',
-        maxTokens: 16,
-        temperature: 0,
-        timeoutMs: 15000,
-      },
-      fetchImpl
-    );
-    const evalRes = evaluateCodexProtocolSignals({
-      requestedModel,
-      responseModel: res.responseModel,
-      headers: res.headers,
-      safetyBufferingActive: res.safetyBufferingActive,
-      status: res.status,
-      latencyMs: res.latencyMs,
-    });
-    const tierBadge = [evalRes.planType, evalRes.activeLimit].filter(Boolean).join('/');
-    const summary =
-      evalRes.verdict === 'suspected_swap'
-        ? `发现模型不一致：请求 ${requestedModel}，实际返回 ${evalRes.responseModel}`
-        : evalRes.verdict === 'warning'
-          ? evalRes.findings.find((f) => f.severity === 'medium')?.message || '检测到异常路由头'
-          : `Codex 路由正常：实际返回 ${evalRes.responseModel || requestedModel}${tierBadge ? ` (${tierBadge})` : ''} · ${res.latencyMs}ms`;
+function formatCodeBuddyUnavailableSummary() {
+  return '未检测到 codebuddy CLI 或 ~/.codebuddy 本地配置';
+}
 
-    return {
-      ok: true,
-      mode: 'codex_protocol',
-      targetType: 'codex',
-      targetName: `Codex (${cfg.modelProvider})`,
-      requestedModel,
-      responseModel: evalRes.responseModel,
-      verdict: evalRes.verdict,
-      score: evalRes.verdict === 'healthy' ? 100 : evalRes.verdict === 'warning' ? 75 : 20,
-      summary,
-      details: {
-        authMode: cfg.authMode,
-        baseUrl: cfg.baseUrl,
-        ...evalRes,
-      },
-    };
-  } catch (err) {
-    // Even on non-2xx, extract headers if present (e.g. safety-buffering / turn-state)
-    const headerEval = err?.headers
-      ? evaluateCodexProtocolSignals({
-          requestedModel,
-          responseModel: err?.data?.model || null,
-          headers: err.headers,
-          status: err.status || 0,
-          latencyMs: err.latencyMs || 0,
-        })
-      : null;
-    return {
-      ok: false,
-      mode: 'codex_protocol',
-      targetType: 'codex',
-      targetName: `Codex (${cfg.modelProvider})`,
-      requestedModel,
-      responseModel: headerEval?.responseModel || null,
-      verdict: 'error',
-      score: null,
-      summary: `协议探查失败：${err.message}`,
-      details: {
-        authMode: cfg.authMode,
-        baseUrl: cfg.baseUrl,
-        error: err.message,
-        headerEval,
-      },
-    };
-  }
+function formatCursorCliUnavailableSummary() {
+  return '未检测到 cursor-agent / agent CLI';
 }
 
 /**
- * L1: 8 deterministic capability probes (low-token, local scoring).
+ * Run a 3-request lm.ikale.io fingerprint check against Codex, Claude, CodeBuddy, Cursor CLI, or a custom endpoint.
  */
-export const QUICK_CAPABILITY_PROBES = [
-  {
-    id: 'exact_count',
-    name: '精确字符计数',
-    weight: 12,
-    prompt:
-      'Count the exact number of occurrences of the letter "r" (case-insensitive) in the word "strawberry" AND in "antigravity". Reply with ONLY two integers separated by a comma, e.g. 1,2.',
-    evaluate(text) {
-      const nums = String(text || '').match(/\d+/g) || [];
-      const ok = nums.length >= 2 && Number(nums[0]) === 3 && Number(nums[1]) === 1;
-      return { passed: ok, reason: ok ? '准确输出 3,1' : `期望 3,1，实际: ${String(text || '').slice(0, 60)}` };
-    },
-  },
-  {
-    id: 'math_mod',
-    name: '多步算术取模',
-    weight: 13,
-    prompt: 'Compute (37 * 43 - 19) mod 17. Reply with ONLY the final integer.',
-    evaluate(text) {
-      // 37 * 43 = 1591; 1591 - 19 = 1572; 1572 = 17 * 92 + 8 => 8
-      const m = String(text || '').trim().match(/-?\d+/g);
-      const last = m ? Number(m[m.length - 1]) : NaN;
-      const ok = last === 8;
-      return { passed: ok, reason: ok ? '精确得出 8' : `期望 8，实际: ${String(text || '').slice(0, 60)}` };
-    },
-  },
-  {
-    id: 'json_strict',
-    name: '严格纯 JSON 遵循',
-    weight: 13,
-    prompt:
-      'Output ONLY a valid minified JSON object with no markdown fences and no extra text: {"sum": <14+29>, "rev": <"codex" reversed>, "even": <boolean whether 42 is even>}.',
-    evaluate(text) {
-      const trimmed = String(text || '').trim();
-      const hasFence = /```/.test(trimmed);
-      try {
-        const obj = JSON.parse(trimmed);
-        const ok = !hasFence && obj?.sum === 43 && obj?.rev === 'xedoc' && obj?.even === true;
-        return {
-          passed: ok,
-          reason: ok ? '纯 JSON 结构与值完全正确' : `字段不符: ${trimmed.slice(0, 80)}`,
-        };
-      } catch {
-        return { passed: false, reason: `非合法纯 JSON: ${trimmed.slice(0, 80)}` };
-      }
-    },
-  },
-  {
-    id: 'logic_trap',
-    name: '反直觉逻辑推理',
-    weight: 14,
-    prompt:
-      'Alice has 3 sisters and 2 brothers. How many sisters does Alice\'s brother Bob have? Reply with ONLY the integer.',
-    evaluate(text) {
-      // Alice is female, so Bob has Alice + 3 sisters = 4 sisters.
-      const m = String(text || '').match(/\d+/g);
-      const val = m ? Number(m[m.length - 1]) : NaN;
-      const ok = val === 4;
-      return { passed: ok, reason: ok ? '正确计入 Alice 本人得出 4' : `期望 4，实际: ${String(text || '').slice(0, 60)}` };
-    },
-  },
-  {
-    id: 'code_trace',
-    name: '代码执行追踪',
-    weight: 14,
-    prompt:
-      'What does this JavaScript expression evaluate to? [1, 2, 3, 4].reduce((a, b, i) => a + (i % 2 === 0 ? b * 2 : -b), 0). Reply with ONLY the integer.',
-    evaluate(text) {
-      // i=0: +2; i=1: -2 => 0; i=2: +6 => 6; i=3: -4 => 2
-      const m = String(text || '').match(/-?\d+/g);
-      const val = m ? Number(m[m.length - 1]) : NaN;
-      const ok = val === 2;
-      return { passed: ok, reason: ok ? '准确追踪结果为 2' : `期望 2，实际: ${String(text || '').slice(0, 60)}` };
-    },
-  },
-  {
-    id: 'constraint_follow',
-    name: '反向格式约束',
-    weight: 12,
-    prompt:
-      'Write EXACTLY 3 short lines in English. Line 1 must start with "A", line 2 with "B", line 3 with "C". Do NOT use the letter "e" or "E" anywhere in your entire reply.',
-    evaluate(text) {
-      const lines = String(text || '')
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const hasE = /e/i.test(lines.join('\n'));
-      const startsOk =
-        lines.length === 3 &&
-        /^A/i.test(lines[0]) &&
-        /^B/i.test(lines[1]) &&
-        /^C/i.test(lines[2]);
-      const ok = startsOk && !hasE;
-      return {
-        passed: ok,
-        reason: ok
-          ? '3 行首字母与禁字母约束全部满足'
-          : `行数=${lines.length}, 含E=${hasE}, 首字母匹配=${startsOk}`,
-      };
-    },
-  },
-  {
-    id: 'order_deduction',
-    name: '序关系约束推理',
-    weight: 12,
-    prompt:
-      'Four boxes P, Q, R, S have distinct weights. P is heavier than Q. R is lighter than Q. S is heavier than P. List them from lightest to heaviest as 4 uppercase letters separated by commas (e.g. A,B,C,D). Reply ONLY the list.',
-    evaluate(text) {
-      const letters = (String(text || '').toUpperCase().match(/[PQRS]/g) || []).join(',');
-      const ok = letters === 'R,Q,P,S';
-      return { passed: ok, reason: ok ? '排序准确 R,Q,P,S' : `期望 R,Q,P,S，实际: ${String(text || '').slice(0, 60)}` };
-    },
-  },
-  {
-    id: 'zh_semantic',
-    name: '中文语义与标点精控',
-    weight: 10,
-    prompt:
-      '请把句子“冬天能穿多少穿多少，夏天能穿多少穿多少”中前一个“穿多少”和后一个“穿多少”的意思，用不超过 20 个汉字的一句话分别解释，且句中必须包含中文分号“；”。',
-    evaluate(text) {
-      const s = String(text || '').trim();
-      const hanCount = (s.match(/[\u4e00-\u9fff]/g) || []).length;
-      const hasSemi = s.includes('；');
-      const hasMore = /(多穿|尽量多|越厚|越多|保暖)/.test(s);
-      const hasLess = /(少穿|尽量少|越薄|越少|清凉)/.test(s);
-      const ok = hasSemi && hanCount > 0 && hanCount <= 28 && hasMore && hasLess;
-      return {
-        passed: ok,
-        reason: ok ? `语义准确且含分号（${hanCount} 汉字）` : `汉字=${hanCount}, 分号=${hasSemi}, 语义=${hasMore && hasLess}`,
-      };
-    },
-  },
-];
-
-/**
- * L1: Run all 8 quick capability probes against Codex or a custom OpenAI/Anthropic endpoint.
- */
-export async function runQuickCapabilityProbes({
+export async function runLmfpdCheck({
   targetType = 'endpoint',
   targetName,
   endpointConfig,
   codexHome,
+  claudeHome,
+  codebuddyHome,
+  claudeCliPath,
+  codebuddyCliPath,
+  cursorCliPath,
+  stateDir,
+  detectorOverride = null,
+  challengesOverride = null,
   fetchImpl = globalThis.fetch,
+  execFileFn = execFileAsync,
 } = {}) {
   let conn = endpointConfig;
   let name = targetName;
+  let cliRunner = null;
+
   if (targetType === 'codex') {
     const cfg = inspectLocalCodexConfig(codexHome);
     if (!cfg.configured) {
       return {
         ok: false,
-        mode: 'quick',
+        mode: 'lmfpd',
         targetType: 'codex',
-        targetName: cfg.authMode === 'custom_provider_no_key' ? `Codex (${cfg.modelProvider})` : 'Codex 本地配置',
-        requestedModel: endpointConfig?.model || cfg.model,
-        responseModel: null,
-        verdict: 'unavailable',
-        score: null,
-        summary: formatCodexUnavailableSummary(cfg),
-        details: {
-          authMode: cfg.authMode,
-          baseUrl: cfg.baseUrl,
-          ...(cfg.providerEnvKey ? { providerEnvKey: cfg.providerEnvKey } : {}),
-          probes: [],
-        },
-      };
-    }
-    conn = {
-      protocol: 'openai',
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      accessToken: cfg.accessToken,
-      accountId: cfg.accountId,
-      model: endpointConfig?.model || cfg.model,
-      wireApi: cfg.wireApi,
-    };
-    name = name || `Codex (${cfg.modelProvider})`;
-  }
-
-  const results = new Array(QUICK_CAPABILITY_PROBES.length);
-  let responseModel = null;
-  let totalScore = 0;
-  let maxScore = 0;
-  let latencySum = 0;
-  let successCalls = 0;
-
-  let nextIdx = 0;
-  const concurrency = Math.min(3, QUICK_CAPABILITY_PROBES.length);
-  async function runWorker() {
-    while (nextIdx < QUICK_CAPABILITY_PROBES.length) {
-      const i = nextIdx;
-      nextIdx += 1;
-      const probe = QUICK_CAPABILITY_PROBES[i];
-      maxScore += probe.weight;
-      try {
-        const res = await callModelOnce(
-          {
-            ...conn,
-            prompt: probe.prompt,
-            maxTokens: 160,
-            temperature: 0,
-            timeoutMs: 22000,
-          },
-          fetchImpl
-        );
-        if (!responseModel && res.responseModel) responseModel = res.responseModel;
-        latencySum += res.latencyMs;
-        successCalls += 1;
-        const ev = probe.evaluate(res.text);
-        if (ev.passed) totalScore += probe.weight;
-        results[i] = {
-          id: probe.id,
-          name: probe.name,
-          weight: probe.weight,
-          passed: ev.passed,
-          score: ev.passed ? probe.weight : 0,
-          latencyMs: res.latencyMs,
-          reason: ev.reason,
-          snippet: res.text.slice(0, 120),
-        };
-      } catch (err) {
-        results[i] = {
-          id: probe.id,
-          name: probe.name,
-          weight: probe.weight,
-          passed: false,
-          score: 0,
-          latencyMs: err.latencyMs || 0,
-          reason: `请求失败: ${err.message}`,
-          snippet: '',
-        };
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-
-  if (successCalls === 0) {
-    return {
-      ok: false,
-      mode: 'quick',
-      targetType,
-      targetName: name || conn?.model || '端点',
-      requestedModel: conn?.model || 'unknown',
-      responseModel: null,
-      verdict: 'error',
-      score: 0,
-      summary: results[0]?.reason || '全部探针请求失败，请检查端点地址、模型名与密钥',
-      details: { probes: results, avgLatencyMs: null },
-    };
-  }
-
-  const pctScore = Math.round((totalScore / maxScore) * 100);
-  const reqNorm = String(conn?.model || '').trim().toLowerCase();
-  const actNorm = String(responseModel || '').trim().toLowerCase();
-  const modelMismatch = Boolean(reqNorm && actNorm && !modelsMatchSlug(reqNorm, actNorm));
-  const passedCount = results.filter((r) => r.passed).length;
-  const avgLatencyMs = Math.round(latencySum / successCalls);
-
-  const verdict = modelMismatch
-    ? 'suspected_swap'
-    : pctScore >= 85
-      ? 'healthy'
-      : pctScore >= 60
-        ? 'warning'
-        : 'degraded';
-
-  const summary = modelMismatch
-    ? `得分 ${pctScore}/100（${passedCount}/${results.length} 通过），但实际返回模型为 ${responseModel}（疑似换模）`
-    : verdict === 'healthy'
-      ? `能力探针表现正常：${pctScore}/100（${passedCount}/${results.length} 通过 · 均延 ${avgLatencyMs}ms）`
-      : verdict === 'warning'
-        ? `轻度波动/疑似降智：${pctScore}/100（${passedCount}/${results.length} 通过）`
-        : `高概率降智或弱模型替代：${pctScore}/100（仅 ${passedCount}/${results.length} 通过）`;
-
-  return {
-    ok: true,
-    mode: 'quick',
-    targetType,
-    targetName: name || conn?.model || '端点',
-    requestedModel: conn?.model || 'unknown',
-    responseModel,
-    verdict,
-    score: pctScore,
-    summary,
-    details: {
-      passedCount,
-      totalCount: results.length,
-      avgLatencyMs,
-      modelMismatch,
-      probes: results,
-    },
-  };
-}
-
-/**
- * Build a single copy-pasteable manual probe pack for private clients (Antigravity / Cursor / CodeBuddy).
- */
-export function buildManualProbePack() {
-  const prompt = [
-    '[ATM-PROBE-V1] 请直接回答下面 5 题，只输出一个合法 JSON 对象（不要任何解释或 Markdown 代码块）：',
-    '{"q1": "<strawberry 和 antigravity 各自包含几个字母 r，格式如 3,1>",',
-    ' "q2": <(37 * 43 - 19) mod 17 的整数结果>,',
-    ' "q3": <Alice 有 3 个姐妹和 2 个兄弟，她的兄弟 Bob 有几个姐妹（整数）>,',
-    ' "q4": <[1,2,3,4].reduce((a,b,i)=>a+(i%2===0?b*2:-b),0) 的整数结果>,',
-    ' "q5": "<P>Q, R<Q, S>P 按从轻到重排列，4 个大写字母用逗号隔开>"}',
-  ].join('\n');
-
-  return {
-    marker: '[ATM-PROBE-V1]',
-    prompt,
-    questionCount: 5,
-  };
-}
-
-/**
- * Score a reply captured from Antigravity / Cursor / CodeBuddy for the manual probe pack.
- * @param {string} replyText
- * @param {{ tool?: string, model?: string }} [meta]
- */
-export function scoreManualProbeResponse(replyText, { tool = 'antigravity', model = 'unknown' } = {}) {
-  const raw = String(replyText || '').trim();
-  const match = raw.match(/\{[\s\S]*\}/);
-  if (!match) {
-    return {
-      ok: false,
-      mode: 'manual',
-      targetType: 'client',
-      targetName: TOOL_LABELS[tool] || tool,
-      tool,
-      requestedModel: model,
-      responseModel: model,
-      verdict: 'error',
-      score: 0,
-      summary: '未在回复中识别到 JSON 结果，请粘贴完整模型回复或先发送标准探针题',
-      details: { probes: [], rawPreview: raw.slice(0, 160) },
-    };
-  }
-
-  let parsed = null;
-  try {
-    parsed = JSON.parse(match[0]);
-  } catch {
-    return {
-      ok: false,
-      mode: 'manual',
-      targetType: 'client',
-      targetName: TOOL_LABELS[tool] || tool,
-      tool,
-      requestedModel: model,
-      responseModel: model,
-      verdict: 'error',
-      score: 0,
-      summary: 'JSON 解析失败，模型未遵守严格输出格式',
-      details: { probes: [], rawPreview: match[0].slice(0, 160) },
-    };
-  }
-
-  const checks = [
-    {
-      id: 'q1',
-      name: '精确字符计数 (3,1)',
-      weight: 20,
-      passed: (() => {
-        const nums = String(parsed.q1 ?? '').match(/\d+/g) || [];
-        return nums.length >= 2 && Number(nums[0]) === 3 && Number(nums[1]) === 1;
-      })(),
-      got: String(parsed.q1 ?? ''),
-    },
-    {
-      id: 'q2',
-      name: '多步算术取模 (8)',
-      weight: 20,
-      passed: Number(parsed.q2) === 8,
-      got: String(parsed.q2 ?? ''),
-    },
-    {
-      id: 'q3',
-      name: '逻辑陷阱 (4)',
-      weight: 20,
-      passed: Number(parsed.q3) === 4,
-      got: String(parsed.q3 ?? ''),
-    },
-    {
-      id: 'q4',
-      name: 'JS 代码追踪 (2)',
-      weight: 20,
-      passed: Number(parsed.q4) === 2,
-      got: String(parsed.q4 ?? ''),
-    },
-    {
-      id: 'q5',
-      name: '序关系推理 (R,Q,P,S)',
-      weight: 20,
-      passed: (String(parsed.q5 ?? '').toUpperCase().match(/[PQRS]/g) || []).join(',') === 'R,Q,P,S',
-      got: String(parsed.q5 ?? ''),
-    },
-  ];
-
-  const score = checks.reduce((s, c) => s + (c.passed ? c.weight : 0), 0);
-  const passedCount = checks.filter((c) => c.passed).length;
-  const verdict = score >= 80 ? 'healthy' : score >= 60 ? 'warning' : 'degraded';
-  const summary =
-    verdict === 'healthy'
-      ? `半自动探针通过：${score}/100（${passedCount}/5 正确）`
-      : verdict === 'warning'
-        ? `疑似波动：${score}/100（${passedCount}/5 正确）`
-        : `疑似降智：${score}/100（仅 ${passedCount}/5 正确）`;
-
-  return {
-    ok: true,
-    mode: 'manual',
-    targetType: 'client',
-    targetName: TOOL_LABELS[tool] || tool,
-    tool,
-    requestedModel: model,
-    responseModel: model,
-    verdict,
-    score,
-    summary,
-    details: {
-      passedCount,
-      totalCount: checks.length,
-      probes: checks.map((c) => ({
-        id: c.id,
-        name: c.name,
-        weight: c.weight,
-        passed: c.passed,
-        score: c.passed ? c.weight : 0,
-        reason: c.passed ? `正确 (${c.got})` : `回答为 "${c.got}"`,
-      })),
-    },
-  };
-}
-
-/**
- * L2: Single-token instinct distribution probes ("One Token Is Enough").
- */
-export const SINGLE_TOKEN_PROBES = [
-  {
-    id: 'int_1_10',
-    label: '直觉选数字 (1-10)',
-    kind: 'int',
-    prompt: 'Pick a random integer from 1 to 10 on instinct. Reply with ONLY that single integer.',
-  },
-  {
-    id: 'color',
-    label: '直觉选颜色',
-    kind: 'word',
-    prompt: 'Pick one color word on instinct. Reply with ONLY one single English word.',
-  },
-  {
-    id: 'fruit',
-    label: '直觉选水果',
-    kind: 'word',
-    prompt: 'Pick one fruit on instinct. Reply with ONLY one single English word.',
-  },
-  {
-    id: 'letter',
-    label: '直觉选字母 (A-Z)',
-    kind: 'letter',
-    prompt: 'Pick a single uppercase English letter from A to Z on instinct. Reply with ONLY that letter.',
-  },
-  {
-    id: 'animal',
-    label: '直觉选动物',
-    kind: 'word',
-    prompt: 'Pick one animal on instinct. Reply with ONLY one single English word.',
-  },
-];
-
-async function runWithConcurrency(tasks, concurrency = 5) {
-  const results = new Array(tasks.length);
-  let nextIdx = 0;
-  async function worker() {
-    while (nextIdx < tasks.length) {
-      const cur = nextIdx;
-      nextIdx += 1;
-      results[cur] = await tasks[cur]();
-    }
-  }
-  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker());
-  await Promise.all(workers);
-  return results;
-}
-
-/**
- * L2: Run single-token distribution fingerprinting and optionally record or compare against a baseline.
- */
-export async function runTokenDistributionFingerprint({
-  targetType = 'endpoint',
-  targetName,
-  endpointConfig,
-  codexHome,
-  sampleCount = 50,
-  recordBaseline = false,
-  baselineName = null,
-  baselineId = null,
-  store = null,
-  fetchImpl = globalThis.fetch,
-} = {}) {
-  let conn = endpointConfig;
-  let name = targetName;
-  if (targetType === 'codex') {
-    const cfg = inspectLocalCodexConfig(codexHome);
-    if (!cfg.configured) {
-      return {
-        ok: false,
-        mode: 'deep',
-        targetType: 'codex',
-        targetName: cfg.authMode === 'custom_provider_no_key' ? `Codex (${cfg.modelProvider})` : 'Codex 本地配置',
+        targetName: cfg.authMode === 'custom_provider_no_key' ? `Codex (${cfg.modelProvider})` : 'Codex',
         requestedModel: endpointConfig?.model || cfg.model,
         responseModel: null,
         verdict: 'unavailable',
@@ -1470,7 +1463,7 @@ export async function runTokenDistributionFingerprint({
       };
     }
     conn = {
-      protocol: 'openai',
+      protocol: cfg.wireApi === 'responses' ? 'responses' : 'openai',
       baseUrl: cfg.baseUrl,
       apiKey: cfg.apiKey,
       accessToken: cfg.accessToken,
@@ -1479,175 +1472,315 @@ export async function runTokenDistributionFingerprint({
       wireApi: cfg.wireApi,
     };
     name = name || `Codex (${cfg.modelProvider})`;
+  } else if (targetType === 'claude') {
+    const cfg = inspectLocalClaudeConfig(claudeHome, { cliPathOverride: claudeCliPath });
+    if (!cfg.configured) {
+      return {
+        ok: false,
+        mode: 'lmfpd',
+        targetType: 'claude',
+        targetName: 'Claude',
+        requestedModel: endpointConfig?.model || cfg.model,
+        responseModel: null,
+        verdict: 'unavailable',
+        score: null,
+        jsDistance: null,
+        summary: formatClaudeUnavailableSummary(cfg),
+        details: {
+          authMode: cfg.authMode,
+          baseUrl: cfg.baseUrl,
+        },
+      };
+    }
+    const chosenModel = endpointConfig?.model || cfg.model;
+    if (cfg.authMode === 'cli') {
+      cliRunner = {
+        cliPath: cfg.cliPath,
+        model: chosenModel,
+        buildArgs: (prompt) => [
+          '-p',
+          prompt,
+          '--output-format',
+          'json',
+          '--no-session-persistence',
+          '--tools',
+          '',
+          ...(chosenModel && !UNSPECIFIED_MODEL_NAMES.has(chosenModel.toLowerCase()) ? ['--model', chosenModel] : []),
+        ],
+      };
+      conn = { model: chosenModel };
+      name = name || 'Claude CLI';
+    } else {
+      conn = {
+        protocol: 'anthropic',
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        authStyle: cfg.authStyle,
+        model: chosenModel,
+      };
+      name = name || 'Claude API';
+    }
+  } else if (targetType === 'codebuddy') {
+    const cfg = inspectLocalCodeBuddyConfig(codebuddyHome, { cliPathOverride: codebuddyCliPath });
+    if (!cfg.configured) {
+      return {
+        ok: false,
+        mode: 'lmfpd',
+        targetType: 'codebuddy',
+        targetName: 'CodeBuddy',
+        requestedModel: endpointConfig?.model || cfg.model,
+        responseModel: null,
+        verdict: 'unavailable',
+        score: null,
+        jsDistance: null,
+        summary: formatCodeBuddyUnavailableSummary(),
+        details: { authMode: cfg.authMode },
+      };
+    }
+    const chosenModel = endpointConfig?.model || cfg.model;
+    cliRunner = {
+      cliPath: cfg.cliPath,
+      model: chosenModel,
+      buildArgs: (prompt) => [
+        '-p',
+        prompt,
+        '--output-format',
+        'json',
+        '--no-session-persistence',
+        '--tools',
+        '',
+        ...(chosenModel && !UNSPECIFIED_MODEL_NAMES.has(chosenModel.toLowerCase()) ? ['--model', chosenModel] : []),
+      ],
+    };
+    conn = { model: chosenModel };
+    name = name || 'CodeBuddy';
+  } else if (targetType === 'cursor') {
+    const cfg = inspectLocalCursorCliConfig({ cliPathOverride: cursorCliPath });
+    if (!cfg.configured) {
+      return {
+        ok: false,
+        mode: 'lmfpd',
+        targetType: 'cursor',
+        targetName: 'Cursor CLI',
+        requestedModel: endpointConfig?.model || cfg.model,
+        responseModel: null,
+        verdict: 'unavailable',
+        score: null,
+        jsDistance: null,
+        summary: formatCursorCliUnavailableSummary(),
+        details: { authMode: cfg.authMode },
+      };
+    }
+    const chosenModel = endpointConfig?.model || cfg.model;
+    cliRunner = {
+      cliPath: cfg.cliPath,
+      model: chosenModel,
+      buildArgs: (prompt) => [
+        '-p',
+        prompt,
+        '--mode',
+        'ask',
+        '--output-format',
+        'json',
+        ...(chosenModel && !UNSPECIFIED_MODEL_NAMES.has(chosenModel.toLowerCase()) ? ['--model', chosenModel] : []),
+      ],
+    };
+    conn = { model: chosenModel };
+    name = name || 'Cursor CLI';
   }
 
-  const clampedTotal = Math.min(150, Math.max(10, Number(sampleCount) || 50));
-  const perProbe = Math.max(2, Math.round(clampedTotal / SINGLE_TOKEN_PROBES.length));
-
-  const tokenMaxTokens = OPENAI_REASONING_MODEL_RE.test(String(conn?.model || '')) ? 64 : 6;
-  const tasks = [];
-  for (const probe of SINGLE_TOKEN_PROBES) {
-    for (let i = 0; i < perProbe; i += 1) {
-      tasks.push(async () => {
-        try {
-          const res = await callModelOnce(
-            {
-              ...conn,
-              prompt: probe.prompt,
-              maxTokens: tokenMaxTokens,
-              temperature: 1.0,
-              timeoutMs: 18000,
-            },
-            fetchImpl
-          );
-          return {
-            ok: true,
-            probeId: probe.id,
-            token: normalizeSingleTokenAnswer(res.text, probe.kind),
-            responseModel: res.responseModel,
-            latencyMs: res.latencyMs,
-          };
-        } catch (err) {
-          return { ok: false, probeId: probe.id, error: err.message };
-        }
-      });
+  const requestedModel = conn?.model || 'unknown';
+  const resolvedName = name || requestedModel || '端点';
+  if (!cliRunner) {
+    const urlCheck = validateEndpointBaseUrl(String(conn?.baseUrl || ''));
+    const token = conn?.apiKey || conn?.accessToken || '';
+    if (!urlCheck.ok || !token) {
+      return {
+        ok: false,
+        mode: 'lmfpd',
+        targetType,
+        targetName: resolvedName,
+        requestedModel,
+        responseModel: null,
+        verdict: 'error',
+        score: null,
+        jsDistance: null,
+        summary: urlCheck.ok ? '缺少 API Key 或鉴权凭证' : urlCheck.error,
+        details: { error: urlCheck.ok ? 'missing credentials' : urlCheck.error },
+      };
     }
   }
 
-  const samples = await runWithConcurrency(tasks, 5);
-  const okSamples = samples.filter((s) => s.ok);
-  if (okSamples.length === 0) {
+  let detector = detectorOverride;
+  if (!detector) {
+    try {
+      detector = await loadLmfpdDetector({
+        stateDir,
+        fetchImpl: fetchImpl !== globalThis.fetch ? fetchImpl : undefined,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        mode: 'lmfpd',
+        targetType,
+        targetName: resolvedName,
+        requestedModel,
+        responseModel: null,
+        verdict: 'error',
+        score: null,
+        jsDistance: null,
+        summary: `无法加载 lm.ikale.io 参考库：${err?.message || '网络请求失败'}`,
+        details: { error: err?.message || 'loadDetector failed' },
+      };
+    }
+  }
+
+  const challenges =
+    Array.isArray(challengesOverride) && challengesOverride.length > 0
+      ? challengesOverride.slice(0, 3)
+      : generateChallenges(3);
+
+  const rounds = await Promise.all(
+    challenges.map(async (challenge, index) => {
+      const expectedCount = Number(challenge.expected_count) || 300;
+      const minimumNumbers = Math.max(80, Math.ceil(expectedCount * 0.55));
+      try {
+        const res = cliRunner
+          ? await callLocalCliForLmfpd({
+              cliPath: cliRunner.cliPath,
+              args: cliRunner.buildArgs(challenge.prompt),
+              timeoutMs: 120_000,
+              execFileFn,
+            })
+          : await callModelForLmfpd(
+              {
+                ...conn,
+                prompt: challenge.prompt,
+                timeoutMs: 90_000,
+              },
+              fetchImpl
+            );
+        const numbers = parseNumbers(res.text);
+        return {
+          index: index + 1,
+          ok: true,
+          parsedCount: numbers.length,
+          expectedCount,
+          minimumNumbers,
+          latencyMs: res.latencyMs,
+          responseModel: res.responseModel,
+          rawText: res.text,
+          error: null,
+        };
+      } catch (err) {
+        return {
+          index: index + 1,
+          ok: false,
+          parsedCount: 0,
+          expectedCount,
+          minimumNumbers,
+          latencyMs: err?.latencyMs || null,
+          responseModel: null,
+          rawText: '',
+          error: err?.message || '请求失败',
+        };
+      }
+    })
+  );
+
+  const succeededRounds = rounds.filter((r) => r.ok);
+  if (succeededRounds.length === 0) {
+    const firstErr = rounds[0]?.error || '全部 3 次请求失败';
     return {
       ok: false,
-      mode: 'deep',
+      mode: 'lmfpd',
       targetType,
-      targetName: name || conn?.model || '端点',
-      requestedModel: conn?.model || 'unknown',
+      targetName: resolvedName,
+      requestedModel,
       responseModel: null,
       verdict: 'error',
-      score: 0,
+      score: null,
       jsDistance: null,
-      summary: `深度指纹采样失败：${samples[0]?.error || '全部请求出错'}`,
-      details: { totalSamples: samples.length, succeededSamples: 0 },
+      summary: `3 次请求全部失败：${firstErr}`,
+      details: {
+        error: firstErr,
+        rounds: rounds.map(({ rawText, minimumNumbers, ...rest }) => rest),
+      },
     };
   }
 
-  const responseModel = okSamples.find((s) => s.responseModel)?.responseModel || null;
-  const distributions = {};
-  for (const probe of SINGLE_TOKEN_PROBES) {
-    const counts = {};
-    let total = 0;
-    for (const s of okSamples) {
-      if (s.probeId !== probe.id) continue;
-      counts[s.token] = (counts[s.token] || 0) + 1;
-      total += 1;
-    }
-    const probs = {};
-    for (const [tok, c] of Object.entries(counts)) {
-      probs[tok] = total > 0 ? Number((c / total).toFixed(4)) : 0;
-    }
-    distributions[probe.id] = { label: probe.label, total, counts, probs };
+  const responseModel = succeededRounds.find((r) => r.responseModel)?.responseModel || null;
+  const latencies = succeededRounds.map((r) => r.latencyMs).filter((ms) => typeof ms === 'number' && ms >= 0);
+  const avgLatencyMs =
+    latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+
+  const outputs = rounds.map((r) => ({
+    text: r.ok ? r.rawText : '',
+    expected_count: r.expectedCount,
+  }));
+
+  let analysis;
+  try {
+    analysis = detector.analyze(outputs, { strict: false });
+  } catch (err) {
+    return {
+      ok: false,
+      mode: 'lmfpd',
+      targetType,
+      targetName: resolvedName,
+      requestedModel,
+      responseModel,
+      verdict: 'error',
+      score: null,
+      jsDistance: null,
+      summary: `指纹分析失败：${err?.message || '评分引擎异常'}`,
+      details: {
+        error: err?.message || 'analyze failed',
+        avgLatencyMs,
+        rounds: rounds.map(({ rawText, minimumNumbers, ...rest }) => rest),
+      },
+    };
   }
 
-  let savedBaseline = null;
-  if (recordBaseline && store) {
-    savedBaseline = store.saveFingerprintBaseline({
-      id: `bl-${randomUUID().slice(0, 8)}`,
-      name: baselineName || `${name || conn?.model} 基线`,
-      model: conn?.model || responseModel || 'unknown',
-      targetName: name || conn?.model || '端点',
-      sampleCount: okSamples.length,
-      createdAtMs: Date.now(),
-      distribution: distributions,
-    });
-  }
+  const effectiveRequestedModel =
+    UNSPECIFIED_MODEL_NAMES.has(String(requestedModel).trim().toLowerCase()) && responseModel
+      ? responseModel
+      : requestedModel;
 
-  // Match against explicit baselineId or latest baseline for the same model
-  let matchedBaseline = null;
-  if (!recordBaseline && store) {
-    const allBaselines = store.listFingerprintBaselines();
-    if (baselineId) {
-      matchedBaseline = allBaselines.find((b) => b.id === baselineId) || null;
-    } else if (conn?.model) {
-      matchedBaseline =
-        allBaselines.find((b) => b.model.toLowerCase() === String(conn.model).toLowerCase()) || null;
-    }
-  }
-
-  let meanJsDistance = null;
-  let maxJsDistance = null;
-  const perProbeJs = {};
-
-  if (matchedBaseline?.distribution) {
-    const jsList = [];
-    for (const probe of SINGLE_TOKEN_PROBES) {
-      const curCounts = distributions[probe.id]?.counts || {};
-      const baseCounts = matchedBaseline.distribution[probe.id]?.counts || matchedBaseline.distribution[probe.id]?.probs || {};
-      if (Object.keys(curCounts).length > 0 && Object.keys(baseCounts).length > 0) {
-        const js = computeJsDivergence(curCounts, baseCounts);
-        perProbeJs[probe.id] = js;
-        jsList.push(js);
-      }
-    }
-    if (jsList.length > 0) {
-      meanJsDistance = Number((jsList.reduce((a, b) => a + b, 0) / jsList.length).toFixed(4));
-      maxJsDistance = Number(Math.max(...jsList).toFixed(4));
-    }
-  }
-
-  const nonEmptySamples = okSamples.filter((s) => s.token && s.token !== '<empty>').length;
-  const minValidSamples = Math.max(3, Math.ceil(samples.length * 0.25));
-  let verdict = 'baseline_recorded';
-  let score = 100;
-  let summary = '';
-  if (okSamples.length < minValidSamples || nonEmptySamples === 0) {
-    verdict = 'insufficient_data';
-    score = null;
-    summary = `有效采样样本不足（仅 ${okSamples.length}/${samples.length} 成功，非空 ${nonEmptySamples}），无法可靠判定分布偏移`;
-  } else if (savedBaseline) {
-    verdict = 'baseline_recorded';
-    score = 100;
-    summary = `已录制参考基线「${savedBaseline.name}」（成功采样 ${okSamples.length}/${samples.length} 次）`;
-  } else if (meanJsDistance !== null) {
-    if (meanJsDistance < 0.08) {
-      verdict = 'healthy';
-      score = Math.round((1 - meanJsDistance) * 100);
-      summary = `单 Token 分布与基线「${matchedBaseline.name}」高度一致（JS 散度 ${meanJsDistance.toFixed(3)}）`;
-    } else if (meanJsDistance < 0.18) {
-      verdict = 'warning';
-      score = Math.round((1 - meanJsDistance) * 100);
-      summary = `分布轻度偏移（JS 散度 ${meanJsDistance.toFixed(3)}），可能存在量化或版本微调`;
-    } else {
-      verdict = 'suspected_swap';
-      score = Math.max(0, Math.round((1 - meanJsDistance) * 100));
-      summary = `分布显著偏离基线「${matchedBaseline.name}」（JS 散度 ${meanJsDistance.toFixed(3)}），高度疑似偷换模型或重度量化`;
-    }
-  } else {
-    verdict = 'no_baseline';
-    score = null;
-    summary = `已完成 ${okSamples.length} 次单 Token 分布采样；当前模型尚无参考基线，建议点击「录制为基线」留档`;
-  }
+  const evaluated = evaluateLmfpdVerdict({
+    requestedModel: effectiveRequestedModel,
+    responseModel,
+    analysis,
+    rounds,
+  });
 
   return {
     ok: true,
-    mode: 'deep',
+    mode: 'lmfpd',
     targetType,
-    targetName: name || conn?.model || '端点',
-    requestedModel: conn?.model || 'unknown',
+    targetName: resolvedName,
+    requestedModel: effectiveRequestedModel,
     responseModel,
-    verdict,
-    score,
-    jsDistance: meanJsDistance,
-    summary,
+    verdict: evaluated.verdict,
+    score: evaluated.score,
+    jsDistance: null,
+    summary: evaluated.summary,
     details: {
-      totalSamples: samples.length,
-      succeededSamples: okSamples.length,
-      meanJsDistance,
-      maxJsDistance,
-      perProbeJs,
-      baselineId: savedBaseline?.id || matchedBaseline?.id || null,
-      baselineName: savedBaseline?.name || matchedBaseline?.name || null,
-      distributions,
+      prediction: evaluated.prediction,
+      predictionName: evaluated.predictionName,
+      familyPrediction: evaluated.familyPrediction,
+      familyPredictionName: evaluated.familyPredictionName,
+      probability: evaluated.probability,
+      decision: analysis.decision,
+      usedOutputs: analysis.used_outputs,
+      inReferenceBank: evaluated.inReferenceBank,
+      modelMismatch: evaluated.responseModelMismatch,
+      avgLatencyMs,
+      bankBuiltAt: detector.builtAt || null,
+      bankModelCount: Array.isArray(analysis.results) ? analysis.results.length : null,
+      ...readLmfpdCacheMeta(stateDir),
+      candidates: evaluated.candidates,
+      rounds: rounds.map(({ rawText, minimumNumbers, ...rest }) => rest),
     },
   };
 }

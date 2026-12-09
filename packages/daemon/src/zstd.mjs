@@ -223,6 +223,7 @@ export async function forEachFileLine(filePath, onLine, opts = {}) {
     return forEachZstdLine(filePath, onLine, opts);
   }
   const warn = opts.warn || ((msg) => console.warn(msg));
+  const maxLineChars = Number.isFinite(opts.maxLineChars) && opts.maxLineChars > 0 ? opts.maxLineChars : 16 * 1024 * 1024;
   const stream = createReadStream(filePath, { encoding: 'utf8', highWaterMark: 128 * 1024 });
   let streamErr = null;
   stream.on('error', (err) => {
@@ -235,10 +236,25 @@ export async function forEachFileLine(filePath, onLine, opts = {}) {
       let start = 0;
       let idx = chunk.indexOf('\n');
       if (idx === -1) {
+        if (carry.length + chunk.length > maxLineChars) {
+          streamErr = new Error(`line exceeds ${maxLineChars} chars`);
+          stream.destroy();
+          break;
+        }
         carry += chunk;
         continue;
       }
       while (idx !== -1) {
+        if (start === 0 && carry && carry.length + idx > maxLineChars) {
+          streamErr = new Error(`line exceeds ${maxLineChars} chars`);
+          stream.destroy();
+          break;
+        }
+        if (idx - start > maxLineChars) {
+          streamErr = new Error(`line exceeds ${maxLineChars} chars`);
+          stream.destroy();
+          break;
+        }
         let line = start === 0 && carry ? carry + chunk.slice(0, idx) : chunk.slice(start, idx);
         if (start === 0 && carry) carry = '';
         if (line.endsWith('\r')) line = line.slice(0, -1);
@@ -247,14 +263,24 @@ export async function forEachFileLine(filePath, onLine, opts = {}) {
         start = idx + 1;
         idx = chunk.indexOf('\n', start);
       }
+      if (streamErr) break;
       if (start < chunk.length) {
+        if (chunk.length - start > maxLineChars) {
+          streamErr = new Error(`line exceeds ${maxLineChars} chars`);
+          stream.destroy();
+          break;
+        }
         carry = chunk.slice(start);
       }
     }
-    if (carry.length > 0) {
-      const lastLine = carry.endsWith('\r') ? carry.slice(0, -1) : carry;
-      const res = onLine(lastLine);
-      if (res && typeof res.then === 'function') await res;
+    if (!streamErr && carry.length > 0) {
+      if (carry.length > maxLineChars) {
+        streamErr = new Error(`line exceeds ${maxLineChars} chars`);
+      } else {
+        const lastLine = carry.endsWith('\r') ? carry.slice(0, -1) : carry;
+        const res = onLine(lastLine);
+        if (res && typeof res.then === 'function') await res;
+      }
     }
     if (streamErr) {
       warn(`[ai-turn-meter] stream read failed for ${filePath}: ${streamErr?.message || streamErr}`);
