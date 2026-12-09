@@ -768,28 +768,106 @@ struct AITurnMeterCoreTests {
     ]))
   }
 
-  @Test("FingerprintRunResponse and DoctorResponse tolerate missing run metadata and decode vsixVersionMismatch")
+  @Test("FingerprintOverviewResponse, FingerprintRunResponse, and DoctorResponse decode lmfpd & legacy shapes")
   func fingerprintRunAndDoctorTolerantDecoding() throws {
+    let overviewJson = """
+    {
+      "codex": {
+        "configured": true,
+        "authMode": "chatgpt_oauth",
+        "model": "gpt-5.4",
+        "modelProvider": "chatgpt-oauth",
+        "baseUrl": "https://chatgpt.com/backend-api/codex",
+        "wireApi": "responses",
+        "hasAccessToken": true,
+        "hasApiKey": false
+      },
+      "claude": {
+        "configured": false,
+        "authMode": "none",
+        "model": "claude-sonnet-4-6",
+        "baseUrl": "https://api.anthropic.com",
+        "hasApiKey": false,
+        "cliPath": null
+      },
+      "codebuddy": {
+        "configured": true,
+        "authMode": "cli",
+        "model": "claude-opus-4.6",
+        "cliPath": "/opt/homebrew/bin/codebuddy"
+      },
+      "cursor": {
+        "configured": false,
+        "authMode": "none",
+        "model": "auto",
+        "cliPath": null
+      },
+      "endpoints": [],
+      "runs": [
+        {
+          "id": "legacy-run-1",
+          "createdAtMs": 1700000000000,
+          "targetType": "one_click",
+          "targetName": "Legacy",
+          "mode": "one_click",
+          "verdict": "healthy",
+          "summary": "legacy ok",
+          "details": { "days": 7, "anomalyCount": 0 }
+        }
+      ],
+      "engine": {
+        "name": "lm.ikale.io",
+        "url": "https://lm.ikale.io/",
+        "roundsPerCheck": 3,
+        "bankCached": true,
+        "bankBuiltAt": "2026-12-05T11:16:10.742Z",
+        "bankModelCount": 82
+      }
+    }
+    """
+    let decodedOverview = try JSONDecoder().decode(FingerprintOverviewResponse.self, from: Data(overviewJson.utf8))
+    #expect(decodedOverview.codex.configured == true)
+    #expect(decodedOverview.codebuddy?.configured == true)
+    #expect(decodedOverview.codebuddy?.cliPath == "/opt/homebrew/bin/codebuddy")
+    #expect(decodedOverview.cursor?.configured == false)
+    #expect(decodedOverview.engine?.bankModelCount == 82)
+    #expect(decodedOverview.runs.count == 1)
+
     let runJson = """
     {
-      "ok": false,
-      "mode": "manual_score",
-      "error": "manual failed",
+      "ok": true,
+      "mode": "lmfpd",
       "run": {
-        "targetType": "manual",
-        "targetName": "Clipboard",
-        "mode": "manual_score",
-        "verdict": "fail",
-        "summary": "manual failed"
+        "targetType": "endpoint",
+        "targetName": "Relay",
+        "mode": "lmfpd",
+        "verdict": "healthy",
+        "score": 94,
+        "summary": "识别为 claude-opus-4.6",
+        "details": {
+          "prediction": "claude-opus-4.6",
+          "predictionName": "claude-opus-4.6",
+          "familyPrediction": "claude",
+          "familyPredictionName": "Claude",
+          "probability": 0.94,
+          "avgLatencyMs": 1200,
+          "candidates": [
+            { "model": "claude-opus-4.6", "displayName": "claude-opus-4.6", "probability": 0.94 }
+          ],
+          "rounds": [
+            { "index": 1, "ok": true, "parsedCount": 305, "expectedCount": 310, "latencyMs": 1150 }
+          ]
+        }
       }
     }
     """
     let decodedRun = try JSONDecoder().decode(FingerprintRunResponse.self, from: Data(runJson.utf8))
-    #expect(decodedRun.ok == false)
-    #expect(decodedRun.error == "manual failed")
+    #expect(decodedRun.ok == true)
     let run = try #require(decodedRun.run)
     #expect(!run.id.isEmpty)
     #expect(run.createdAtMs == 0)
+    #expect(run.details?.candidates?.first?.model == "claude-opus-4.6")
+    #expect(run.details?.rounds?.first?.parsedCount == 305)
 
     let doctorJson = """
     {
@@ -1070,7 +1148,7 @@ struct AITurnMeterCoreTests {
 
   @Test("Built-in claude order, config payload, menu bar formatting, and alerts work end-to-end")
   func claudeBuiltInProviderCoreSupport() throws {
-    #expect(ProviderOrder.defaultBuiltIn == ["codex", "claude", "cursor", "antigravity", "codebuddy"])
+    #expect(ProviderOrder.defaultBuiltIn == ["codex", "claude", "cursor", "antigravity", "codebuddy", "devin"])
 
     let cfgJson = """
     {

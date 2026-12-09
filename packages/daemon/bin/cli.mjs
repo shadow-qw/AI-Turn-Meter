@@ -10,7 +10,7 @@
  *   ai-turn-meter ssh-info [host]
  *   ai-turn-meter ssh-apply <host> [--remote]
  *   ai-turn-meter app-autostart <enable|disable|status>
- *   ai-turn-meter daemon [--port=47831]
+ *   ai-turn-meter daemon [--port=47831] [--once] [--json]
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -80,14 +80,29 @@ function getPkgVersion() {
   }
 }
 
+export function readFlagValue(flags, prefix) {
+  const f = Array.isArray(flags) ? flags.find((a) => typeof a === 'string' && a.startsWith(prefix)) : null;
+  return f ? f.slice(prefix.length) : null;
+}
+
+export function parseDaemonPortFlag(flags, fallbackPort = PORT) {
+  const raw = readFlagValue(flags, '--port=');
+  if (raw === null) return fallbackPort;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) return null;
+  return parsed;
+}
+
 function readLocalPublicConfig() {
-  const toolKeys = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy'];
+  const toolKeys = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy', 'devin'];
   const defaultProxy = resolveClaudeProxyConfig({});
   const defaults = {
     enabled: true,
-    tools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true },
+    tools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
     inlineEnabled: true,
-    inlineTools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true },
+    inlineTools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
     hasCursorCookie: false,
     hasClaudeCookie: false,
     claudeProxyUrl: null,
@@ -137,11 +152,11 @@ function printHelp() {
   console.log(`ai-turn-meter v${getPkgVersion()}
 
 Usage:
-  ai-turn-meter [status]                查看后台守护进程、CDP 与 4 家最近一轮指标
+  ai-turn-meter [status]                查看后台守护进程、CDP 与各客户端最近一轮指标
   ai-turn-meter providers [import|remove] 管理本地外部数据源插件（列表、导入 .mjs 或移除）
   ai-turn-meter cost [--days=7]         查看今日/本周/历史 Token 用量与 API 等效费用估算
   ai-turn-meter receipt [--date=...]    打印超市小票风每日账单（支持 --scope=day|week|month --group=model|tool|project --currency=both|usd|cny --rate=7 --svg=out.svg）
-  ai-turn-meter fingerprint [--mode=.]  运行模型指纹与降智检测（one_click|passive|codex_protocol|manual_score|quick|deep，支持 --target=codex|<id> --record-baseline）
+  ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<id>] [--model=.]  通过 lm.ikale.io 指纹引擎发送 3 次请求检测模型真伪
   ai-turn-meter doctor                  检查 Node、LaunchAgent、Cursor Hooks、VSIX 与 CDP 状态
   ai-turn-meter install                 安装或更新 LaunchAgent、Cursor Hooks、VSIX 与 CLI 软链
     --dry-run                           仅预览安装步骤，不写入文件
@@ -154,7 +169,8 @@ Usage:
   ai-turn-meter ssh-info [host]         输出 Cursor Remote-SSH 所需的 RemoteForward、hooks.json 与一键命令
   ai-turn-meter ssh-apply <host>        一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端）
   ai-turn-meter app-autostart <action>  管理菜单栏应用开机自启 (enable|disable|status)
-  ai-turn-meter daemon [--port=47831]   在前台直接启动守护进程`);
+  ai-turn-meter daemon [--port=47831]   在前台直接启动守护进程
+  ai-turn-meter daemon --once [--json]  启动一次并输出状态后退出（--json 时 stdout 只保留 JSON）`);
 }
 
 async function cmdStatus(jsonMode = false) {
@@ -274,6 +290,93 @@ export function formatDoctorReport(report, cliVersion = getPkgVersion()) {
     }
     lines.push(`- [${appMark}] ${key.padEnd(11)} ${parts.join(' | ')}`);
   }
+
+  const cdpHealth = report.daemon?.cdp;
+  if (cdpHealth && typeof cdpHealth === 'object' && Object.keys(cdpHealth).length > 0) {
+    lines.push('- [INFO] CDP 内嵌注入');
+    for (const [key, item] of Object.entries(cdpHealth)) {
+      const pushes = Number(item?.pushAttempts) || 0;
+      const pushFailures = Number(item?.pushFailures) || 0;
+      const targetAttempts = Number(item?.targetAttempts) || 0;
+      const targetFailures = Number(item?.targetFailures) || 0;
+      const targets = Number(item?.lastTargetCount) || 0;
+      const injected = Number(item?.injectedTargets) || 0;
+      const watchersTotal = Number(item?.watchersTotal) || 0;
+      const watchersOpen = Number(item?.watchersOpen) || 0;
+      const failedRecently =
+        typeof item?.lastFailureAtMs === 'number' &&
+        (!item?.lastSuccessAtMs || item.lastFailureAtMs > item.lastSuccessAtMs);
+      const mark = failedRecently || (targetAttempts > 0 && targetFailures >= targetAttempts) ? 'WARN' : pushes > 0 ? 'OK  ' : 'SKIP';
+      const err = item?.lastError ? ` | 错误: ${item.lastError}` : '';
+      lines.push(
+        `  - [${mark}] ${key.padEnd(11)} pushes=${pushes} fail=${pushFailures} | targets=${injected}/${targets} targetFail=${targetFailures} | watchers=${watchersOpen}/${watchersTotal}${err}`
+      );
+    }
+  }
+
+  const sqliteHealth = report.daemon?.sqlite;
+  if (sqliteHealth && typeof sqliteHealth === 'object' && sqliteHealth.operations) {
+    lines.push('- [INFO] SQLite 同步操作');
+    const preferred = [
+      'upsertTurn',
+      'upsertTurnsBatch',
+      'syncFileTurns',
+      'deleteTurns',
+      'deleteTurnByUid',
+      'ensureRollupsReady',
+      'getState',
+      'getUsageSummary',
+      'getReceiptData',
+      'getRecentSessions',
+      'getRecentTurns',
+    ];
+    const names = [...new Set([...preferred, ...Object.keys(sqliteHealth.operations || {})])];
+    for (const name of names) {
+      const op = sqliteHealth.operations?.[name];
+      if (!op || !op.calls) continue;
+      const maxMs = Number(op.maxDurationMs) || 0;
+      const avgMs = Number(op.avgDurationMs) || 0;
+      const slowCalls = Number(op.slowCalls) || 0;
+      const errors = Number(op.errors) || 0;
+      const rows = Number(op.totalRows) || 0;
+      const sqliteMark = errors > 0 || slowCalls > 0 || maxMs >= 100 ? 'WARN' : 'OK  ';
+      const work = typeof op.workRuns === 'number' && op.workRuns !== op.calls ? ` work=${op.workRuns}` : '';
+      lines.push(
+        `  - [${sqliteMark}] ${name.padEnd(20)} calls=${op.calls}${work} rows=${rows} avg=${avgMs.toFixed(2)}ms max=${maxMs.toFixed(2)}ms slow=${slowCalls} errors=${errors}`
+      );
+    }
+    const last = sqliteHealth.lastOperation;
+    if (last?.name) {
+      const lastMs = Number(last.durationMs) || 0;
+      lines.push(`  - [INFO] last=${last.name} ${lastMs.toFixed(2)}ms rows=${last.rows ?? 0}`);
+    }
+  }
+
+  const scanHealth = report.daemon?.adapters;
+  if (scanHealth && typeof scanHealth === 'object' && Object.keys(scanHealth).length > 0) {
+    lines.push('- [INFO] 数据源扫描');
+    for (const [key, item] of Object.entries(scanHealth)) {
+      const scanCount = Number(item?.scanCount) || 0;
+      const errorCount = Number(item?.errorCount) || 0;
+      const changed = typeof item?.lastChangedCount === 'number' ? `${item.lastChangedCount} 条变更` : '无变更计数';
+      const fileParts = [];
+      if (typeof item?.lastFilesParsed === 'number') fileParts.push(`parsed=${item.lastFilesParsed}`);
+      if (typeof item?.lastFilesSkipped === 'number') fileParts.push(`skipped=${item.lastFilesSkipped}`);
+      if (typeof item?.lastFilesFailed === 'number') fileParts.push(`failed=${item.lastFilesFailed}`);
+      if (typeof item?.lastTurnsParsed === 'number') fileParts.push(`turns=${item.lastTurnsParsed}`);
+      const files = fileParts.length > 0 ? ` | 文件 ${fileParts.join('/')}` : '';
+      const errorFiles = Array.isArray(item?.lastErrorFiles) ? item.lastErrorFiles : [];
+      const errorFileText = errorFiles.length > 0
+        ? ` | 错误文件=${errorFiles.length}:${errorFiles.map((fp) => String(fp).split('/').pop()).join(',')}`
+        : '';
+      const running = item?.running ? '扫描中' : item?.lastSuccessAtMs ? '最近成功' : '尚未成功';
+      const scanMark = item?.lastError ? 'WARN' : scanCount > 0 ? 'OK  ' : 'SKIP';
+      const err = item?.lastError ? ` | 错误: ${item.lastError}` : '';
+      lines.push(
+        `  - [${scanMark}] ${key.padEnd(11)} scans=${scanCount} errors=${errorCount} | ${running} | ${changed}${files}${errorFileText}${err}`
+      );
+    }
+  }
   return lines;
 }
 
@@ -288,11 +391,52 @@ async function cmdDoctor(jsonMode = false) {
   }
 }
 
+const PROXY_ENV_VARS = [
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+];
+
+const CA_CERT_ENV_VARS = [
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+  'CURL_CA_BUNDLE',
+  'GIT_SSL_CAINFO',
+  'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH',
+  'AWS_CA_BUNDLE',
+  'PIP_CERT',
+  'REQUESTS_CA_BUNDLE',
+  'npm_config_cafile',
+];
+
+const TEMP_CA_VALUE_RE = /proxy_cert_|^\/(?:private\/)?(?:tmp|var\/folders)\//i;
+
 export function buildCleanLaunchEnv(baseEnv = process.env) {
   const env = { ...baseEnv };
   delete env.AI_TURN_METER_STABLE_ROOT;
   delete env.AI_TURN_METER_NODE_BIN;
   delete env.AI_TURN_METER_MANAGED_BY;
+  // Inherited from Electron-hosted CLIs (Devin/Cursor shells). It would make the launched
+  // app binary behave like plain Node instead of Electron.
+  delete env.ELECTRON_RUN_AS_NODE;
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('ANTIGRAVITY_')) {
+      delete env[k];
+    }
+  }
+  for (const k of PROXY_ENV_VARS) {
+    delete env[k];
+  }
+  for (const k of CA_CERT_ENV_VARS) {
+    if (typeof env[k] === 'string' && TEMP_CA_VALUE_RE.test(env[k])) {
+      delete env[k];
+    }
+  }
   return env;
 }
 
@@ -325,7 +469,7 @@ export async function openSingleApp(
 
   const baseSpec = Object.hasOwn(APP_SPECS, target) ? APP_SPECS[target] : null;
   if (!baseSpec) {
-    return fail(`Unknown app "${target}". Choose: codex | claude | cursor | codebuddy | antigravity | all`);
+    return fail(`Unknown app "${target}". Choose: codex | claude | cursor | codebuddy | antigravity | devin | all`);
   }
   const spec = resolveAppPathsFn(baseSpec);
   if (!spec.installed || !spec.appPath) {
@@ -481,11 +625,10 @@ function fmtUsd(val) {
 }
 
 async function cmdCost(flags, jsonMode = false) {
-  const daysFlag = flags.find((a) => a.startsWith('--days='));
-  const toolFlag = flags.find((a) => a.startsWith('--tool='));
-  const rawDays = daysFlag ? daysFlag.split('=')[1] : '7';
+  const rawDays = readFlagValue(flags, '--days=') ?? '7';
+  const rawTool = readFlagValue(flags, '--tool=');
   const days = rawDays === 'all' || rawDays === '0' ? 0 : Math.max(1, Math.round(Number(rawDays) || 7));
-  const tool = toolFlag ? toolFlag.split('=')[1].trim() || null : null;
+  const tool = rawTool ? rawTool.trim() || null : null;
 
   let usage = null;
   try {
@@ -610,53 +753,35 @@ async function cmdReceipt(flags, jsonMode = false) {
 
 export function formatFingerprintOutput(out) {
   const lines = [];
-  if (out?.passive) {
-    const p = out.passive;
-    lines.push(`模型降智被动诊断（近 ${p.days} 天 · 扫描 ${p.totalTurnsScanned} 轮 · 状态: ${p.overallStatus}）`);
-    for (const info of Object.values(p.byTool || {})) {
-      lines.push(
-        `- ${info.toolLabel.padEnd(11)} [${info.status}]  ${info.turnCount} 轮 | 异常 ${info.anomalyCount} 条${info.latestModel ? ` | 最新模型: ${info.latestModel}` : ''}`
-      );
-    }
-    if (Array.isArray(p.anomalies) && p.anomalies.length > 0) {
-      lines.push('\n可疑轮次:');
-      for (const a of p.anomalies.slice(0, 10)) {
-        lines.push(`  ! [${a.toolLabel}/${a.model}] ${a.title} — ${a.detail}`);
-      }
-    }
-  }
-
-  if (out?.codexProto) {
-    const cp = out.codexProto;
-    if (lines.length > 0) lines.push('');
-    lines.push(
-      `Codex 路由核验: ${cp.verdict || (cp.ok ? 'healthy' : 'error')}${cp.responseModel ? ` (模型: ${cp.responseModel})` : ''}`
-    );
-    if (cp.summary) {
-      lines.push(`  摘要: ${cp.summary}`);
-    }
-  }
-
   const r = out?.run;
-  const shouldPrintRun = Boolean(
-    r && (!out?.passive || out?.mode === 'one_click' || r.mode === 'one_click' || out?.codexProto)
-  );
-  if (shouldPrintRun) {
-    if (lines.length > 0) lines.push('');
-    lines.push(
-      `[${r.mode}] ${r.targetName} | 结论: ${r.verdict}${r.score !== null && r.score !== undefined ? ` (${r.score}/100)` : ''}`
-    );
+  if (!r) return lines;
+
+  const pctStr = r.score !== null && r.score !== undefined ? ` (置信度 ${r.score}%)` : '';
+  lines.push(`[${r.mode || 'lmfpd'}] ${r.targetName} | 结论: ${r.verdict}${pctStr}`);
+  if (r.summary) {
     lines.push(`摘要: ${r.summary}`);
-    if (Array.isArray(r.details?.probes)) {
-      for (const p of r.details.probes) {
-        lines.push(`  - [${p.passed ? 'PASS' : 'FAIL'}] ${p.name}: ${p.reason}`);
+  }
+  const candidates = Array.isArray(r.details?.candidates) ? r.details.candidates : [];
+  if (candidates.length > 0) {
+    lines.push('候选模型:');
+    candidates.slice(0, 5).forEach((c, idx) => {
+      const p =
+        typeof c.probability === 'number' ? ` (${Math.round(c.probability * 100)}%)` : '';
+      lines.push(`  ${idx + 1}. ${c.displayName || c.model}${p}`);
+    });
+  }
+  const rounds = Array.isArray(r.details?.rounds) ? r.details.rounds : [];
+  if (rounds.length > 0) {
+    lines.push('3 次测试详情:');
+    for (const rd of rounds) {
+      if (rd.ok) {
+        const lat = typeof rd.latencyMs === 'number' ? ` · ${rd.latencyMs}ms` : '';
+        lines.push(`  第 ${rd.index} 次: ${rd.parsedCount}/${rd.expectedCount} 数字${lat}`);
+      } else {
+        lines.push(`  第 ${rd.index} 次: 失败 (${rd.error || '未知错误'})`);
       }
     }
-    if (r.jsDistance !== null && r.jsDistance !== undefined) {
-      lines.push(`JS 散度: ${r.jsDistance} (基线: ${r.details?.baselineName || '无'})`);
-    }
   }
-
   return lines;
 }
 
@@ -665,15 +790,7 @@ async function cmdFingerprint(flags, jsonMode = false) {
     const f = flags.find((a) => a.startsWith(prefix));
     return f ? f.slice(prefix.length).trim() : '';
   };
-  const mode = getVal('--mode=') || 'passive';
   const target = getVal('--target=') || 'codex';
-  const tool = getVal('--tool=') || null;
-  const replyText = getVal('--reply=') || null;
-  const days = Math.max(1, Number(getVal('--days=')) || 7);
-  const sampleCount = Math.max(10, Number(getVal('--samples=')) || 50);
-  const recordBaseline = flags.includes('--record-baseline');
-  const baselineName = getVal('--baseline-name=') || null;
-  const baselineId = getVal('--baseline-id=') || null;
   const model = getVal('--model=') || null;
 
   let out = null;
@@ -687,18 +804,10 @@ async function cmdFingerprint(flags, jsonMode = false) {
         ...(token ? { [AUTH_TOKEN_HEADER]: token } : {}),
       },
       body: JSON.stringify({
-        mode,
         target,
-        ...(tool ? { tool } : {}),
-        ...(replyText ? { replyText } : {}),
-        days,
-        sampleCount,
-        recordBaseline,
-        baselineName,
-        baselineId,
-        model,
+        ...(model ? { model } : {}),
       }),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(240_000),
     });
     let data = null;
     try {
@@ -730,47 +839,22 @@ async function cmdFingerprint(flags, jsonMode = false) {
   if (!out) {
     ensureSqliteRuntime();
     const { TurnStore } = await import('../src/store.mjs');
-    const {
-      analyzePassiveTelemetry,
-      probeCodexProtocol,
-      runQuickCapabilityProbes,
-      runTokenDistributionFingerprint,
-    } = await import('../src/fingerprint.mjs');
+    const { runLmfpdCheck } = await import('../src/fingerprint.mjs');
     const store = new TurnStore(undefined, { allowIngestReset: false });
     try {
-      if (mode === 'passive') {
-        const passive = analyzePassiveTelemetry(store, { days });
-        out = { ok: true, mode, passive };
-      } else if (mode === 'codex_protocol' || mode === 'protocol') {
-        const run = await probeCodexProtocol({ modelOverride: model });
-        out = { ok: run.ok, mode: 'codex_protocol', run: store.saveFingerprintRun(run) };
-      } else if (mode === 'quick') {
-        if (target !== 'codex') {
-          out = { ok: false, error: `离线模式暂不支持自定义端点 target=${target}，请先启动守护进程` };
-        } else {
-          const run = await runQuickCapabilityProbes({
-            targetType: 'codex',
-            endpointConfig: model ? { model } : undefined,
-          });
-          out = { ok: run.ok, mode: 'quick', run: store.saveFingerprintRun(run) };
-        }
-      } else if (mode === 'deep') {
-        if (target !== 'codex') {
-          out = { ok: false, error: `离线模式暂不支持自定义端点 target=${target}，请先启动守护进程` };
-        } else {
-          const run = await runTokenDistributionFingerprint({
-            targetType: 'codex',
-            endpointConfig: model ? { model } : undefined,
-            sampleCount,
-            recordBaseline,
-            baselineName,
-            baselineId,
-            store,
-          });
-          out = { ok: run.ok, mode: 'deep', run: store.saveFingerprintRun(run) };
-        }
+      if (target !== 'codex' && target !== 'claude' && target !== 'codebuddy' && target !== 'cursor') {
+        out = { ok: false, error: `离线模式暂不支持自定义端点 target=${target}，请先启动守护进程` };
       } else {
-        out = { ok: false, error: `离线模式暂不支持 ${mode}` };
+        const run = await runLmfpdCheck({
+          targetType: target,
+          endpointConfig: model ? { model } : undefined,
+        });
+        out = {
+          ok: run.ok,
+          mode: 'lmfpd',
+          run: store.saveFingerprintRun(run),
+          ...(run.ok ? {} : { error: run.summary }),
+        };
       }
     } finally {
       store.close();
@@ -865,8 +949,7 @@ function cmdAppAutostart(action = 'status', flags = [], dryRun = false, jsonMode
     return fail(`Invalid app-autostart action "${parsed.action}".`);
   }
 
-  const appFlag = flags.find((a) => a.startsWith('--app='));
-  const appPath = appFlag ? appFlag.split('=')[1].trim() : null;
+  const appPath = readFlagValue(flags, '--app=')?.trim() || null;
   const appExe = appPath ? join(appPath, 'Contents', 'MacOS', 'AITurnMeter') : resolveInstalledAppExe();
 
   if (parsed.kind === 'status') {
@@ -1040,8 +1123,14 @@ async function cmdProviders(args = [], flags = [], jsonMode = false) {
 
 async function cmdDaemon(flags) {
   ensureSqliteRuntime();
-  const portFlag = flags.find((a) => a.startsWith('--port='));
-  const port = portFlag ? Number(portFlag.split('=')[1]) : PORT;
+  const onceMode = flags.includes('--once');
+  const cleanJsonMode = onceMode && flags.includes('--json');
+  const logLine = cleanJsonMode ? console.error : console.log;
+  const port = parseDaemonPortFlag(flags, PORT);
+  if (port === null) {
+    console.error(`[ai-turn-meter] invalid --port value: ${readFlagValue(flags, '--port=')}`);
+    process.exit(1);
+  }
   const ts = () => new Date().toISOString();
   const { createMeterServer } = await import('../src/server.mjs');
   const meter = createMeterServer({ port });
@@ -1069,10 +1158,10 @@ async function cmdDaemon(flags) {
   const shutdown = async (sig) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[${ts()}] [ai-turn-meter] received ${sig}, shutting down daemon (pid ${process.pid})...`);
+    logLine(`[${ts()}] [ai-turn-meter] received ${sig}, shutting down daemon (pid ${process.pid})...`);
     try {
       await meter.stop();
-      console.log(`[${ts()}] [ai-turn-meter] daemon stopped cleanly.`);
+      logLine(`[${ts()}] [ai-turn-meter] daemon stopped cleanly.`);
       process.exit(0);
     } catch (err) {
       console.error(`[${ts()}] [ai-turn-meter] error during shutdown: ${err?.message || err}`);
@@ -1092,7 +1181,13 @@ async function cmdDaemon(flags) {
     handleServerError(err);
     return;
   }
-  console.log(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
+  logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
+  if (onceMode) {
+    console.log(JSON.stringify(meter.store.getState(5), null, 2));
+    await meter.stop();
+    logLine(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
+    process.exit(0);
+  }
 }
 
 function isDirectExecution() {

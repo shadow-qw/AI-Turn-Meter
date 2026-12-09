@@ -5,21 +5,24 @@
  */
 import { TurnStore } from '../packages/daemon/src/store.mjs';
 import { CodexAdapter } from '../packages/daemon/src/adapters/codex.mjs';
+import { ClaudeCodeAdapter } from '../packages/daemon/src/adapters/claude-code.mjs';
 import { AntigravityAdapter } from '../packages/daemon/src/adapters/antigravity.mjs';
 import { CodeBuddyAdapter } from '../packages/daemon/src/adapters/codebuddy.mjs';
 
 const store = new TurnStore(':memory:');
 const codex = new CodexAdapter({ store });
+const claude = new ClaudeCodeAdapter({ store });
 const agy = new AntigravityAdapter({ store, enableRpc: true });
 const codebuddy = new CodeBuddyAdapter({ store });
 
-codex.scan({ maxRecentFiles: 10 });
+await codex.scan({ maxRecentFiles: 10 });
+claude.scan({ maxRecentFiles: 10 });
 await agy.scan({ maxRecentFiles: 10 });
 codebuddy.scan({ maxRecent: 15 });
 
 const state = store.getState(10);
 console.log('=== LOCAL READ-ONLY VERIFICATION SUMMARY ===');
-for (const tool of ['codex', 'antigravity', 'codebuddy', 'cursor']) {
+for (const tool of ['codex', 'claude', 'antigravity', 'codebuddy', 'cursor']) {
   const t = state.byTool[tool];
   if (!t) {
     console.log(`[${tool}] no completed turns found locally (expected for cursor until hook runs)`);

@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { isCodexOpenAiModel } from './adapters/codex.mjs';
 import { formatCacheRate, formatInlineSummary, formatTps, normalizeTurn, TOOL_LABELS } from './format.mjs';
-import { defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
+import { computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
 import { buildReceiptPunchlines, parseLocalDateRange } from './receipt.mjs';
 
 function currentTzSig() {
@@ -64,7 +64,7 @@ function formatZhRange(startMs, endMs) {
 }
 
 const CARD_WINDOW_TITLES = ['当前窗口', '上一窗口', '2 个窗口前', '3 个窗口前'];
-const CARD_TOOL_KEYS = ['codex', 'claude', 'cursor', 'antigravity', 'codebuddy'];
+const CARD_TOOL_KEYS = ['codex', 'claude', 'cursor', 'antigravity', 'codebuddy', 'devin'];
 const UNBOUND_WORKSPACE_LABEL = '未关联工作区';
 const ACTIVE_SESSION_WINDOW_MS = 90_000;
 const RECENT_SESSIONS_CACHE_TTL_MS = 15_000;
@@ -165,6 +165,7 @@ function addTurnToAccumulator(acc, row, customRates) {
       callCount: calls,
       explicitCostUsd: row.explicit_cost_usd,
       usageBuckets: sanitizeUsageBuckets(row.usage_buckets_json),
+      serviceTier: row.service_tier ?? null,
     },
     customRates
   );
@@ -306,6 +307,12 @@ export class TurnStore {
     }
     this.customPricingPath =
       customPricingPath !== undefined ? customPricingPath : dbPath === ':memory:' ? null : defaultCustomPricingPath();
+    this._sqlitePerf = {
+      operations: Object.create(null),
+      slowOperationCount: 0,
+      maxDurationMs: 0,
+      lastOperation: null,
+    };
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
@@ -340,6 +347,7 @@ export class TurnStore {
         reply_preview TEXT,
         explicit_cost_usd REAL,
         usage_buckets_json TEXT,
+        service_tier TEXT,
         cached_cost_usd REAL NOT NULL DEFAULT 0,
         cached_savings_usd REAL NOT NULL DEFAULT 0,
         cached_cost_priced INTEGER NOT NULL DEFAULT 0,
@@ -423,18 +431,9 @@ export class TurnStore {
         details_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_fp_runs_created ON fingerprint_runs(created_at_ms DESC);
-
-      CREATE TABLE IF NOT EXISTS fingerprint_baselines (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        model TEXT NOT NULL,
-        target_name TEXT NOT NULL,
-        sample_count INTEGER NOT NULL,
-        created_at_ms INTEGER NOT NULL,
-        distribution_json TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_fp_baselines_model ON fingerprint_baselines(model, created_at_ms DESC);
     `);
+
+    this.db.exec('DROP TABLE IF EXISTS fingerprint_baselines;');
 
     const verRow = this.db.prepare('PRAGMA user_version').get();
     const schemaVer = Number(verRow?.user_version || 0);
@@ -545,6 +544,7 @@ export class TurnStore {
       ['cached_cost_partial', 'ALTER TABLE turns ADD COLUMN cached_cost_partial INTEGER NOT NULL DEFAULT 0;'],
       ['cached_pricing_sig', "ALTER TABLE turns ADD COLUMN cached_pricing_sig TEXT NOT NULL DEFAULT '';"],
       ['local_day', "ALTER TABLE turns ADD COLUMN local_day TEXT NOT NULL DEFAULT '';"],
+      ['service_tier', 'ALTER TABLE turns ADD COLUMN service_tier TEXT;'],
     ];
     for (const [colName, sql] of rollupColumns) {
       if (!turnCols.has(colName)) {
@@ -781,7 +781,7 @@ export class TurnStore {
         cache_read_tokens, cache_write_tokens, output_tokens,
         thinking_tokens, cache_rate_pct, duration_ms, model_active_ms,
         ttft_ms, tps, tps_method, reply_preview, explicit_cost_usd, usage_buckets_json,
-        cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial,
+        service_tier, cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial,
         cached_pricing_sig, local_day
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
@@ -790,7 +790,7 @@ export class TurnStore {
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
         ?, ?
       )
       ON CONFLICT(turn_uid) DO UPDATE SET
@@ -835,6 +835,7 @@ export class TurnStore {
         reply_preview = COALESCE(excluded.reply_preview, turns.reply_preview),
         explicit_cost_usd = COALESCE(excluded.explicit_cost_usd, turns.explicit_cost_usd),
         usage_buckets_json = COALESCE(excluded.usage_buckets_json, turns.usage_buckets_json),
+        service_tier = COALESCE(excluded.service_tier, turns.service_tier),
         cached_cost_usd = excluded.cached_cost_usd,
         cached_savings_usd = excluded.cached_savings_usd,
         cached_cost_priced = excluded.cached_cost_priced,
@@ -1010,7 +1011,97 @@ export class TurnStore {
     this._stateCache.clear();
   }
 
+  _recordSqliteOperation(name, startedAt, { rows = null, error = null, work = true } = {}) {
+    const durationMs = Math.max(0, performance.now() - startedAt);
+    const ops = this._sqlitePerf.operations;
+    const op = ops[name] || (ops[name] = {
+      calls: 0,
+      errors: 0,
+      workRuns: 0,
+      slowCalls: 0,
+      totalRows: 0,
+      totalDurationMs: 0,
+      maxDurationMs: 0,
+      lastDurationMs: 0,
+      lastRows: null,
+      lastAtMs: 0,
+      lastError: null,
+    });
+    op.calls += 1;
+    if (work) op.workRuns += 1;
+    if (error) {
+      op.errors += 1;
+      op.lastError = String(error?.message || error);
+    }
+    if (typeof rows === 'number' && Number.isFinite(rows)) {
+      op.totalRows += rows;
+      op.lastRows = rows;
+    }
+    op.totalDurationMs += durationMs;
+    op.maxDurationMs = Math.max(op.maxDurationMs, durationMs);
+    op.lastDurationMs = durationMs;
+    op.lastAtMs = Date.now();
+    if (durationMs >= 100) {
+      op.slowCalls += 1;
+      this._sqlitePerf.slowOperationCount += 1;
+    }
+    this._sqlitePerf.maxDurationMs = Math.max(this._sqlitePerf.maxDurationMs, durationMs);
+    this._sqlitePerf.lastOperation = {
+      name,
+      durationMs,
+      rows,
+      atMs: op.lastAtMs,
+      error: error ? String(error?.message || error) : null,
+    };
+  }
+
+  _measureSqliteOperation(name, fn, detailsFn = null) {
+    const startedAt = performance.now();
+    try {
+      const result = fn();
+      const details = detailsFn ? detailsFn(result) : {};
+      this._recordSqliteOperation(name, startedAt, details);
+      return result;
+    } catch (err) {
+      this._recordSqliteOperation(name, startedAt, { error: err });
+      throw err;
+    }
+  }
+
+  getSqlitePerformanceStats() {
+    const operations = {};
+    for (const [name, op] of Object.entries(this._sqlitePerf.operations)) {
+      operations[name] = {
+        ...op,
+        totalDurationMs: Number(op.totalDurationMs.toFixed(2)),
+        maxDurationMs: Number(op.maxDurationMs.toFixed(2)),
+        lastDurationMs: Number(op.lastDurationMs.toFixed(2)),
+        avgDurationMs: op.calls > 0 ? Number((op.totalDurationMs / op.calls).toFixed(2)) : 0,
+      };
+    }
+    const lastOperation = this._sqlitePerf.lastOperation
+      ? {
+          ...this._sqlitePerf.lastOperation,
+          durationMs: Number(this._sqlitePerf.lastOperation.durationMs.toFixed(2)),
+        }
+      : null;
+    return {
+      operations,
+      slowOperationCount: this._sqlitePerf.slowOperationCount,
+      maxDurationMs: Number(this._sqlitePerf.maxDurationMs.toFixed(2)),
+      lastOperation,
+    };
+  }
+
   ensureRollupsReady(customRates = undefined) {
+    this._measureSqliteOperation(
+      'ensureRollupsReady',
+      () => this._ensureRollupsReadyInternal(customRates),
+      (result) => ({ rows: result?.rowsProcessed ?? null, work: result?.didWork !== false })
+    );
+  }
+
+  _ensureRollupsReadyInternal(customRates = undefined) {
     const pSig = `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
     const tzSig = currentTzSig();
     if (this._materializedPricingSig === null) {
@@ -1022,7 +1113,7 @@ export class TurnStore {
     const sigChanged = this._materializedPricingSig !== pSig || this._materializedTzSig !== tzSig;
     const hasUnmat = !sigChanged && Boolean(this.hasUnmaterializedStmt.get());
     if (!sigChanged && !hasUnmat) {
-      return;
+      return { didWork: false, rowsProcessed: 0 };
     }
 
     const effectiveCustomRates =
@@ -1032,6 +1123,7 @@ export class TurnStore {
           ? loadCustomPricing(this.customPricingPath)
           : null;
 
+    let rowsProcessed = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (sigChanged) {
@@ -1040,10 +1132,11 @@ export class TurnStore {
           .prepare(
             `SELECT turn_uid, host, model, completed_at_ms, total_input_tokens,
                     uncached_input_tokens, cache_read_tokens, cache_write_tokens,
-                    output_tokens, call_count, explicit_cost_usd, usage_buckets_json, local_day
+                    output_tokens, call_count, explicit_cost_usd, usage_buckets_json, service_tier, local_day
              FROM turns`
           )
           .all();
+        rowsProcessed = rows.length;
         for (const r of rows) {
           const buckets = sanitizeUsageBuckets(r.usage_buckets_json);
           const cc = computeCachedCostFields(
@@ -1059,6 +1152,7 @@ export class TurnStore {
               callCount: Math.max(1, Number(r.call_count) || 1),
               explicitCostUsd: r.explicit_cost_usd,
               usageBuckets: buckets,
+              serviceTier: r.service_tier ?? null,
             },
             effectiveCustomRates
           );
@@ -1082,11 +1176,12 @@ export class TurnStore {
           .prepare(
             `SELECT turn_uid, host, model, completed_at_ms, total_input_tokens,
                     uncached_input_tokens, cache_read_tokens, cache_write_tokens,
-                    output_tokens, call_count, explicit_cost_usd, usage_buckets_json
+                    output_tokens, call_count, explicit_cost_usd, usage_buckets_json, service_tier
              FROM turns
              WHERE local_day = ''`
           )
           .all();
+        rowsProcessed = rows.length;
         for (const r of rows) {
           const buckets = sanitizeUsageBuckets(r.usage_buckets_json);
           const cc = computeCachedCostFields(
@@ -1102,6 +1197,7 @@ export class TurnStore {
               callCount: Math.max(1, Number(r.call_count) || 1),
               explicitCostUsd: r.explicit_cost_usd,
               usageBuckets: buckets,
+              serviceTier: r.service_tier ?? null,
             },
             effectiveCustomRates
           );
@@ -1123,6 +1219,7 @@ export class TurnStore {
       throw err;
     }
     this._invalidateWriteCaches();
+    return { didWork: true, rowsProcessed };
   }
 
   /**
@@ -1131,6 +1228,14 @@ export class TurnStore {
    * @param {{ enrich?: boolean, customRates?: Record<string, any> | null, pricingSig?: string, inTransaction?: boolean }} [opts]
    */
   upsertTurn(rawTurn, opts = {}) {
+    return this._measureSqliteOperation(
+      'upsertTurn',
+      () => this._upsertTurnInternal(rawTurn, opts),
+      () => ({ rows: 1 })
+    );
+  }
+
+  _upsertTurnInternal(rawTurn, opts = {}) {
     const enrich = opts.enrich !== false;
     const t = normalizeTurn(rawTurn);
     const prev = this.getExistingStmt.get(t.turnUid);
@@ -1223,6 +1328,7 @@ export class TurnStore {
       (!prev.workspace_path && Boolean(t.workspacePath)) ||
       (resolvedExplicitCostUsd !== null && prev.explicit_cost_usd !== resolvedExplicitCostUsd) ||
       (effectiveUsageBucketsJson !== null && prev.usage_buckets_json !== effectiveUsageBucketsJson) ||
+      (t.serviceTier !== null && prev.service_tier !== t.serviceTier) ||
       !prev.local_day ||
       prev.cached_pricing_sig !== pSig;
 
@@ -1240,6 +1346,8 @@ export class TurnStore {
                 ? prevBuckets
                 : nextBuckets
               : prevBuckets;
+          const effectiveServiceTier =
+            t.serviceTier !== null ? t.serviceTier : prev ? (prev.service_tier ?? null) : null;
           const cc = computeCachedCostFields(
             {
               host: t.host,
@@ -1253,6 +1361,7 @@ export class TurnStore {
               callCount: t.callCount,
               explicitCostUsd: effectiveExplicitCost,
               usageBuckets: effectiveBucketsObj,
+              serviceTier: effectiveServiceTier,
             },
             customRates
           );
@@ -1284,6 +1393,7 @@ export class TurnStore {
             t.replyPreview,
             resolvedExplicitCostUsd,
             effectiveUsageBucketsJson,
+            t.serviceTier,
             cc.costUsd,
             cc.savingsUsd,
             cc.priced,
@@ -1331,7 +1441,15 @@ export class TurnStore {
    * @param {Array<object>} rawTurns
    * @param {{ enrichChanged?: boolean }} [opts]
    */
-  upsertTurnsBatch(rawTurns, { enrichChanged = false } = {}) {
+  upsertTurnsBatch(rawTurns, opts = {}) {
+    return this._measureSqliteOperation(
+      'upsertTurnsBatch',
+      () => this._upsertTurnsBatchInternal(rawTurns, opts),
+      (result) => ({ rows: result?.total ?? (Array.isArray(rawTurns) ? rawTurns.length : 0) })
+    );
+  }
+
+  _upsertTurnsBatchInternal(rawTurns, { enrichChanged = false } = {}) {
     if (!Array.isArray(rawTurns) || rawTurns.length === 0) {
       return { changedCount: 0, changedRecords: [], total: 0 };
     }
@@ -1361,7 +1479,7 @@ export class TurnStore {
     }
 
     const changedRecords =
-      enrichChanged && changedUids.length > 0 ? this.getTurnsByUid(changedUids) : [];
+      enrichChanged && changedUids.length > 0 ? this._getTurnsByUidInternal(changedUids) : [];
     return { changedCount, changedRecords, total: rawTurns.length };
   }
 
@@ -1409,12 +1527,14 @@ export class TurnStore {
           ? loadCustomPricing(this.customPricingPath)
           : null;
     const cost = estimateTurnCost(t, customRates);
+    const modelBreakdown = computeTurnModelBreakdown(t, customRates);
     return {
       ...t,
       toolLabel: TOOL_LABELS[t.tool] || t.tool,
       inlineText: formatInlineSummary(t),
       estimatedCostUsd: cost.costUsd,
       cacheSavingsUsd: cost.savingsUsd,
+      ...(modelBreakdown ? { modelBreakdown } : {}),
       sessionTotal,
     };
   }
@@ -1447,6 +1567,7 @@ export class TurnStore {
       replyPreview: row.reply_preview || null,
       explicitCostUsd: row.explicit_cost_usd ?? null,
       usageBuckets: sanitizeUsageBuckets(row.usage_buckets_json),
+      serviceTier: row.service_tier ?? null,
     });
   }
 
@@ -1577,7 +1698,15 @@ export class TurnStore {
     }
   }
 
-  deleteTurns(turnUids) {
+  deleteTurns(...args) {
+    return this._measureSqliteOperation(
+      'deleteTurns',
+      () => this._deleteTurnsInternal(...args),
+      (result) => ({ rows: Array.isArray(args[0]) ? args[0].length : 0 })
+    );
+  }
+
+  _deleteTurnsInternal(turnUids) {
     if (!Array.isArray(turnUids) || turnUids.length === 0) return 0;
     let removed = 0;
     const manageTx = !this.db.isTransaction;
@@ -1602,7 +1731,15 @@ export class TurnStore {
    * Record that filePath now produces exactly turnUids: turns it produced on an earlier parse but no
    * longer does are deleted, and each uid's source is (re)pointed at filePath.
    */
-  syncFileTurns(filePath, turnUids) {
+  syncFileTurns(...args) {
+    return this._measureSqliteOperation(
+      'syncFileTurns',
+      () => this._syncFileTurnsInternal(...args),
+      (result) => ({ rows: Array.isArray(args[1]) ? args[1].length : 0 })
+    );
+  }
+
+  _syncFileTurnsInternal(filePath, turnUids) {
     const keep = new Set(turnUids || []);
     const existingRows = this.listFileTurnsStmt.all(filePath);
     const existing = new Set(existingRows.map((r) => r.turn_uid));
@@ -1729,7 +1866,15 @@ export class TurnStore {
       .all();
   }
 
-  deleteTurnByUid(turnUid) {
+  deleteTurnByUid(...args) {
+    return this._measureSqliteOperation(
+      'deleteTurnByUid',
+      () => this._deleteTurnByUidInternal(...args),
+      (result) => ({ rows: result ? 1 : 0 })
+    );
+  }
+
+  _deleteTurnByUidInternal(turnUid) {
     if (typeof turnUid !== 'string' || !turnUid.trim()) return false;
     const cleanUid = turnUid.trim();
     const info = this.db.prepare(`DELETE FROM turns WHERE turn_uid = ?`).run(cleanUid);
@@ -1742,7 +1887,7 @@ export class TurnStore {
   }
 
   getLatestByTool() {
-    const tools = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy'];
+    const tools = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy', 'devin'];
     const rawByTool = new Map();
     const rowsToEnrich = [];
     for (const tool of tools) {
@@ -1760,7 +1905,15 @@ export class TurnStore {
     return result;
   }
 
-  getRecentTurns(limit = 20, tool = null, { excludeHosts = null, sessionId = null } = {}) {
+  getRecentTurns(...args) {
+    return this._measureSqliteOperation(
+      'getRecentTurns',
+      () => this._getRecentTurnsInternal(...args),
+      (result) => ({ rows: Array.isArray(result) ? result.length : 0 })
+    );
+  }
+
+  _getRecentTurnsInternal(limit = 20, tool = null, { excludeHosts = null, sessionId = null } = {}) {
     const excluded = Array.isArray(excludeHosts)
       ? excludeHosts.filter((h) => typeof h === 'string' && h.length > 0)
       : [];
@@ -1785,7 +1938,15 @@ export class TurnStore {
     return this.batchEnrichRows(rows);
   }
 
-  getTurnsByUid(turnUids) {
+  getTurnsByUid(...args) {
+    return this._measureSqliteOperation(
+      'getTurnsByUid',
+      () => this._getTurnsByUidInternal(...args),
+      (result) => ({ rows: Array.isArray(result) ? result.length : 0 })
+    );
+  }
+
+  _getTurnsByUidInternal(turnUids) {
     if (!Array.isArray(turnUids) || turnUids.length === 0) return [];
     const rowByUid = new Map();
     const chunkSize = 500;
@@ -1806,7 +1967,15 @@ export class TurnStore {
    * Aggregate recent sessions grouped by (tool, session_id) ordered by MAX(completed_at_ms) DESC.
    * @param {{ tool?: string | null, limit?: number, nowMs?: number, sessionTitles?: Map<string, { title?: string | null, workspacePath?: string | null, updatedAtMs?: number | null }> | null, enabledTools?: Record<string, boolean> | null }} [opts]
    */
-  getRecentSessions({
+  getRecentSessions(...args) {
+    return this._measureSqliteOperation(
+      'getRecentSessions',
+      () => this._getRecentSessionsInternal(...args),
+      (result) => ({ rows: Array.isArray(result) ? result.length : 0 })
+    );
+  }
+
+  _getRecentSessionsInternal({
     tool = null,
     limit = 5,
     nowMs = Date.now(),
@@ -1885,6 +2054,7 @@ export class TurnStore {
           modelCount: item.modelCount,
           totalTokens: item.totalTokens,
           thinkingTokens: item.thinkingTokens,
+          avgTps: item.avgTps,
           estimatedCostUsd: item.estimatedCostUsd,
           turnCount: item.turnCount,
           lastActiveAtMs: item.lastActiveAtMs,
@@ -2063,6 +2233,7 @@ export class TurnStore {
         subagentCount: subagentSet.size,
         totalTokens: fin.totalTokens,
         thinkingTokens: fin.thinkingTokens,
+        avgTps: fin.avgTps,
         estimatedCostUsd: fin.estimatedCostUsd,
         turnCount: fin.turnCount,
         lastActiveAtMs,
@@ -2077,7 +2248,15 @@ export class TurnStore {
    * Match turn for an IDE window strictly scoped by tool when `tool` is provided.
    * Only falls back across tools when `tool` is omitted.
    */
-  getMatchForIde({ tool = null, workspacePath = null, workspaceHash = null } = {}) {
+  getMatchForIde(...args) {
+    return this._measureSqliteOperation(
+      'getMatchForIde',
+      () => this._getMatchForIdeInternal(...args),
+      (result) => ({ rows: result ? 1 : 0 })
+    );
+  }
+
+  _getMatchForIdeInternal({ tool = null, workspacePath = null, workspaceHash = null } = {}) {
     if (tool) {
       if (workspacePath) {
         const r = this.matchToolWsStmt.get(tool, workspacePath);
@@ -2099,7 +2278,7 @@ export class TurnStore {
       const r = this.matchAnyHashStmt.get(workspaceHash);
       if (r) return this.rowToTurn(r);
     }
-    return this.getRecentTurns(1)[0] || null;
+    return this._getRecentTurnsInternal(1)[0] || null;
   }
 
   getTodaySummary(nowMs = Date.now(), tool = null, enabledTools = null) {
@@ -2139,7 +2318,15 @@ export class TurnStore {
    * Aggregate usage, cost, and cache savings over `days` local calendar days (0 or 'all' = all history).
    * @param {{ days?: number | string | null, tool?: string | null, nowMs?: number, quotasByTool?: Record<string, any> | null, enabledTools?: Record<string, boolean> | null, externalData?: any, sessionTitles?: Map<string, any> | null }} [opts]
    */
-  getUsageSummary({
+  getUsageSummary(...args) {
+    return this._measureSqliteOperation(
+      'getUsageSummary',
+      () => this._getUsageSummaryInternal(...args),
+      () => ({})
+    );
+  }
+
+  _getUsageSummaryInternal({
     days = 7,
     tool = null,
     nowMs = Date.now(),
@@ -2185,7 +2372,7 @@ export class TurnStore {
         const q = quotasByTool?.[k] || null;
         const recentSessions =
           k === 'all'
-            ? this.getRecentSessions({
+            ? this._getRecentSessionsInternal({
                 tool: null,
                 limit: 5,
                 nowMs,
@@ -2193,7 +2380,7 @@ export class TurnStore {
                 enabledTools,
               })
             : CARD_TOOL_KEYS.includes(k)
-              ? this.getRecentSessions({
+              ? this._getRecentSessionsInternal({
                   tool: k,
                   limit: 5,
                   nowMs,
@@ -2997,7 +3184,15 @@ export class TurnStore {
     return cards;
   }
 
-  getState(limit = 20, enabledTools = null) {
+  getState(...args) {
+    return this._measureSqliteOperation(
+      'getState',
+      () => this._getStateInternal(...args),
+      (result) => ({ rows: Array.isArray(result?.recent) ? result.recent.length : 0 })
+    );
+  }
+
+  _getStateInternal(limit = 20, enabledTools = null) {
     this.ensureRollupsReady();
     const enabledKey = buildEnabledToolsKey(enabledTools);
     const pricingVer = this.getPricingVersionTag();
@@ -3008,7 +3203,7 @@ export class TurnStore {
     if (cached) {
       return { ...cached, updatedAtMs: nowMs };
     }
-    const recent = this.getRecentTurns(limit);
+    const recent = this._getRecentTurnsInternal(limit);
     const state = {
       updatedAtMs: nowMs,
       latest: recent[0] || null,
@@ -3023,7 +3218,15 @@ export class TurnStore {
   /**
    * Build structured daily/range thermal-receipt payload ("Day Card").
    */
-  getReceiptData({
+  getReceiptData(...args) {
+    return this._measureSqliteOperation(
+      'getReceiptData',
+      () => this._getReceiptDataInternal(...args),
+      (result) => ({ rows: Array.isArray(result?.items) ? result.items.length : 0 })
+    );
+  }
+
+  _getReceiptDataInternal({
     date = null,
     scope = 'day',
     tool = null,
@@ -3437,59 +3640,6 @@ export class TurnStore {
         details,
       };
     });
-  }
-
-  saveFingerprintBaseline(baseline) {
-    const id = baseline.id || `bl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const createdAtMs = Number(baseline.createdAtMs) || Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO fingerprint_baselines (
-          id, name, model, target_name, sample_count, created_at_ms, distribution_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          name = excluded.name,
-          sample_count = excluded.sample_count,
-          created_at_ms = excluded.created_at_ms,
-          distribution_json = excluded.distribution_json`
-      )
-      .run(
-        id,
-        baseline.name || baseline.model || '基线',
-        baseline.model || 'unknown',
-        baseline.targetName || 'endpoint',
-        Number(baseline.sampleCount) || 0,
-        createdAtMs,
-        JSON.stringify(baseline.distribution || {})
-      );
-    return { ...baseline, id, createdAtMs };
-  }
-
-  listFingerprintBaselines() {
-    const rows = this.db
-      .prepare(`SELECT * FROM fingerprint_baselines ORDER BY created_at_ms DESC`)
-      .all();
-    return rows.map((r) => {
-      let distribution = {};
-      try {
-        distribution = r.distribution_json ? JSON.parse(r.distribution_json) : {};
-      } catch {}
-      return {
-        id: r.id,
-        name: r.name,
-        model: r.model,
-        targetName: r.target_name,
-        sampleCount: r.sample_count,
-        createdAtMs: r.created_at_ms,
-        distribution,
-      };
-    });
-  }
-
-  deleteFingerprintBaseline(id) {
-    if (!id) return false;
-    const res = this.db.prepare(`DELETE FROM fingerprint_baselines WHERE id = ?`).run(id);
-    return (res?.changes || 0) > 0;
   }
 
   close() {

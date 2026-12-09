@@ -50,6 +50,8 @@ if (
   const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 47831;
 
   const ts = () => new Date().toISOString();
+  const jsonMode = args.has('--once') && args.has('--json');
+  const logLine = jsonMode ? console.error : console.log;
 
   const meter = createMeterServer({ port });
 
@@ -76,10 +78,10 @@ if (
   async function shutdown(sig) {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[${ts()}] [ai-turn-meter] received ${sig}, shutting down daemon (pid ${process.pid})...`);
+    logLine(`[${ts()}] [ai-turn-meter] received ${sig}, shutting down daemon (pid ${process.pid})...`);
     try {
       await meter.stop();
-      console.log(`[${ts()}] [ai-turn-meter] daemon stopped cleanly.`);
+      logLine(`[${ts()}] [ai-turn-meter] daemon stopped cleanly.`);
       process.exit(0);
     } catch (err) {
       console.error(`[${ts()}] [ai-turn-meter] error during shutdown: ${err?.message || err}`);
@@ -99,13 +101,13 @@ if (
     handleServerError(err);
   }
 
-  console.log(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
+  logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
 
   if (args.has('--once')) {
     const state = meter.store.getState(5);
     console.log(JSON.stringify(state, null, 2));
     await meter.stop();
-    console.log(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
+    logLine(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
     process.exit(0);
   }
 }

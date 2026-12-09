@@ -30,6 +30,8 @@
     "install:all": "node scripts/install.mjs",
     "uninstall:all": "node scripts/uninstall.mjs",
     "release:tarball": "node scripts/build-release.mjs",
-    "release:dmg": "node scripts/build-dmg.mjs"
+    "release:dmg": "node scripts/build-dmg.mjs",
+    "check:static": "node scripts/check-js-syntax.mjs",
+    "check:release": "node scripts/release-preflight.mjs"
   }
 }

@@ -6,6 +6,7 @@ import { URL } from 'node:url';
 import { CodexAdapter } from './adapters/codex.mjs';
 import { AntigravityAdapter, loadAntigravitySessionTitles } from './adapters/antigravity.mjs';
 import { ClaudeCodeAdapter } from './adapters/claude-code.mjs';
+import { DevinAdapter, loadDevinSessionTitles } from './adapters/devin.mjs';
 import { CodeBuddyAdapter } from './adapters/codebuddy.mjs';
 import { drainCursorSpool, processCursorHookPayload, syncCursorHistoryEvents } from './adapters/cursor.mjs';
 import { inspectAppsStatusAsync } from './apps.mjs';
@@ -21,23 +22,21 @@ import {
   isExternalProviderKey,
 } from './external-providers.mjs';
 import {
-  analyzePassiveTelemetry,
-  buildManualProbePack,
-  inspectLocalCodexConfig,
-  probeCodexProtocol,
-  runQuickCapabilityProbes,
-  runTokenDistributionFingerprint,
+  inspectLocalFingerprintTargetsAsync,
+  readLmfpdCacheMeta,
+  runLmfpdCheck,
   sanitizeEndpoint,
-  scoreManualProbeResponse,
   validateEndpointBaseUrl,
 } from './fingerprint.mjs';
 import { CURSOR_EVENTS, getPackageMeta } from './installer.mjs';
 import { normalizeProxyUrl } from './net.mjs';
+import { getPricingDataMeta } from './pricing.mjs';
 import { fetchClaudeQuota, fetchCursorQuota, getAllQuotas, resolveClaudeProxyConfig } from './quota.mjs';
 import { renderReceiptAscii, renderReceiptSvg } from './receipt.mjs';
 import { TurnStore } from './store.mjs';
 
-const TOOL_KEYS = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy'];
+const TOOL_KEYS = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy', 'devin'];
+const FINGERPRINT_PROTOCOLS = new Set(['openai', 'responses', 'anthropic', 'gemini']);
 const CURSOR_EVENT_SET = new Set(CURSOR_EVENTS);
 const PROTECTED_ROUTES = new Set([
   'POST /v1/config',
@@ -52,7 +51,6 @@ const PROTECTED_ROUTES = new Set([
   'GET /v1/fingerprint/overview',
   'POST /v1/fingerprint/endpoints',
   'DELETE /v1/fingerprint/endpoints',
-  'DELETE /v1/fingerprint/baselines',
   'POST /v1/fingerprint/run',
   'POST /v1/ingest',
 ]);
@@ -60,9 +58,9 @@ const PROTECTED_ROUTES = new Set([
 function loadMeterConfig(configPath) {
   const defaults = {
     enabled: true,
-    tools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true },
+    tools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
     inlineEnabled: true,
-    inlineTools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true },
+    inlineTools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
     cursorCookie: null,
     claudeCookie: null,
     claudeProxyUrl: null,
@@ -103,7 +101,10 @@ function loadMeterConfig(configPath) {
           .map((ep) => ({
             id: typeof ep.id === 'string' && ep.id.trim() ? ep.id.trim() : `ep-${randomUUID().slice(0, 8)}`,
             name: typeof ep.name === 'string' && ep.name.trim() ? ep.name.trim() : ep.model || '自定义端点',
-            protocol: ep.protocol === 'anthropic' ? 'anthropic' : 'openai',
+            protocol:
+              typeof ep.protocol === 'string' && FINGERPRINT_PROTOCOLS.has(ep.protocol.trim().toLowerCase())
+                ? ep.protocol.trim().toLowerCase()
+                : 'openai',
             baseUrl: ep.baseUrl.trim(),
             model: typeof ep.model === 'string' ? ep.model.trim() : '',
             apiKey: typeof ep.apiKey === 'string' ? ep.apiKey.trim() : '',
@@ -156,6 +157,7 @@ export function createMeterServer({
   providersDir = null,
   geminiRoot = undefined,
   claudeRoot = undefined,
+  devinRoot = undefined,
   authToken = null,
   requireAuthToken = true,
   enableWatchers = true,
@@ -165,6 +167,7 @@ export function createMeterServer({
   enableExternalProviders = true,
   loadSessionTitles = loadAntigravitySessionTitles,
   syncCursorQuota = fetchCursorQuota,
+  lmfpdDetector = null,
   nowFn = () => Date.now(),
 } = {}) {
   const store = new TurnStore(dbPath);
@@ -179,10 +182,13 @@ export function createMeterServer({
   // Keychain material handed over by「读取本机」. Kept in memory only (never persisted), so a
   // one-time keychain approval keeps quota sync working until the daemon restarts.
   let claudeLocalCreds = { passwords: [], cliCredentials: [] };
+  const pricingMeta = getPricingDataMeta();
   /** @type {Map<http.ServerResponse, NodeJS.Timeout>} */
   const sseClients = new Map();
   const MAX_SSE_CLIENTS = 64;
   const MAX_SSE_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+  const fingerprintRunsInFlight = new Set();
+  const MAX_CONCURRENT_FINGERPRINT_RUNS = 2;
 
   function removeSseClient(res) {
     const timer = sseClients.get(res);
@@ -192,6 +198,7 @@ export function createMeterServer({
 
   function quotaOptions(extra = {}) {
     return {
+      stateDir: hookStateDir,
       cursorCookie: config.cursorCookie,
       claudeCookie: config.claudeCookie,
       claudeProxyUrl: config.claudeProxyUrl,
@@ -329,6 +336,9 @@ export function createMeterServer({
       }
     }
     const map = loadSessionTitles(antigravityAdapter.geminiRoot);
+    for (const [sid, entry] of loadDevinSessionTitles(devinAdapter.devinRoot)) {
+      if (!map.has(sid)) map.set(sid, entry);
+    }
     sessionTitlesCache = { atMs: now, map };
     return map;
   }
@@ -343,6 +353,98 @@ export function createMeterServer({
     ...(claudeRoot !== undefined ? { claudeRoot } : {}),
     isEnabled: () => isToolEnabled('claude'),
   });
+  const devinAdapter = new DevinAdapter({
+    store,
+    onTurns: onTurnsChanged,
+    ...(devinRoot !== undefined ? { devinRoot } : {}),
+    isEnabled: () => isToolEnabled('devin'),
+  });
+
+  const adapterScanHealth = new Map();
+  function instrumentAdapterScan(tool, adapter) {
+    if (!adapter || typeof adapter.scan !== 'function') return;
+    const originalScan = adapter.scan.bind(adapter);
+    adapterScanHealth.set(tool, {
+      tool,
+      scanCount: 0,
+      errorCount: 0,
+      running: false,
+      lastScanAtMs: null,
+      lastSuccessAtMs: null,
+      lastDurationMs: null,
+      lastChangedCount: null,
+      lastFilesDiscovered: null,
+      lastFilesConsidered: null,
+      lastFilesSkipped: null,
+      lastFilesParsed: null,
+      lastFilesFailed: null,
+      lastTurnsParsed: null,
+      lastErrorFiles: null,
+      lastError: null,
+    });
+    adapter.scan = function instrumentedScan(...args) {
+      const health = adapterScanHealth.get(tool);
+      const scanStatsBefore = adapter.lastScanStats;
+      const startedAtMs = Date.now();
+      health.scanCount += 1;
+      health.running = true;
+      health.lastScanAtMs = startedAtMs;
+      const finish = (result, error) => {
+        health.running = false;
+        health.lastDurationMs = Date.now() - startedAtMs;
+        if (error) {
+          health.errorCount += 1;
+          health.lastError = String(error?.message || error || 'scan failed').slice(0, 240);
+        } else {
+          health.lastSuccessAtMs = Date.now();
+          health.lastChangedCount = Array.isArray(result) ? result.length : null;
+          const scanStats = adapter.lastScanStats;
+          if (scanStats && scanStats !== scanStatsBefore && typeof scanStats === 'object') {
+            health.lastFilesDiscovered = Number.isFinite(scanStats.filesDiscovered) ? scanStats.filesDiscovered : null;
+            health.lastFilesConsidered = Number.isFinite(scanStats.filesConsidered) ? scanStats.filesConsidered : null;
+            health.lastFilesSkipped = Number.isFinite(scanStats.filesSkipped) ? scanStats.filesSkipped : null;
+            health.lastFilesParsed = Number.isFinite(scanStats.filesParsed) ? scanStats.filesParsed : null;
+            health.lastFilesFailed = Number.isFinite(scanStats.filesFailed) ? scanStats.filesFailed : null;
+            health.lastTurnsParsed = Number.isFinite(scanStats.turnsParsed) ? scanStats.turnsParsed : null;
+            health.lastErrorFiles = Array.isArray(scanStats.errorFiles) ? scanStats.errorFiles.slice(0, 3) : [];
+          }
+          health.lastError = null;
+        }
+      };
+      let result;
+      try {
+        result = originalScan(...args);
+      } catch (err) {
+        finish(null, err);
+        throw err;
+      }
+      if (result && typeof result.then === 'function') {
+        return result.then(
+          (value) => {
+            finish(value, null);
+            return value;
+          },
+          (err) => {
+            finish(null, err);
+            throw err;
+          }
+        );
+      }
+      finish(result, null);
+      return result;
+    };
+  }
+  instrumentAdapterScan('codex', codexAdapter);
+  instrumentAdapterScan('claude', claudeCodeAdapter);
+  instrumentAdapterScan('antigravity', antigravityAdapter);
+  instrumentAdapterScan('codebuddy', codeBuddyAdapter);
+  instrumentAdapterScan('devin', devinAdapter);
+
+  function getAdapterScanHealth() {
+    return Object.fromEntries(
+      Array.from(adapterScanHealth.values()).map((entry) => [entry.tool, { ...entry }])
+    );
+  }
 
   if (enableCdp) {
     cdpInjector = new CdpInlineInjector({
@@ -422,7 +524,16 @@ export function createMeterServer({
     if (req.method === 'GET' && url.pathname === '/health') {
       const meta = getPackageMeta();
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, pid: process.pid, port, version: meta.version, root: meta.root }));
+      res.end(JSON.stringify({
+        ok: true,
+        pid: process.pid,
+        port,
+        version: meta.version,
+        root: meta.root,
+        adapters: getAdapterScanHealth(),
+        cdp: cdpInjector ? cdpInjector.getStats() : null,
+        sqlite: typeof store.getSqlitePerformanceStats === 'function' ? store.getSqlitePerformanceStats() : null,
+      }));
       return;
     }
 
@@ -638,32 +749,30 @@ export function createMeterServer({
                 .catch(() => null)
             : Promise.resolve(null),
         ]);
-        const usageBody = JSON.stringify(
-          store.getUsageSummary({
-            days,
-            tool,
-            nowMs,
-            quotasByTool,
-            enabledTools: config.tools,
-            externalData,
-            sessionTitles,
-          })
-        );
+        const usageSummary = store.getUsageSummary({
+          days,
+          tool,
+          nowMs,
+          quotasByTool,
+          enabledTools: config.tools,
+          externalData,
+          sessionTitles,
+        });
+        const usageBody = JSON.stringify({ ...usageSummary, pricing: pricingMeta });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(usageBody);
       };
       sendUsage().catch(() => {
         if (!res.headersSent) {
           try {
-            const fallbackBody = JSON.stringify(
-              store.getUsageSummary({
-                days,
-                tool,
-                nowMs: nowFn(),
-                enabledTools: config.tools,
-                sessionTitles: getSessionTitles(false),
-              })
-            );
+            const fallbackSummary = store.getUsageSummary({
+              days,
+              tool,
+              nowMs: nowFn(),
+              enabledTools: config.tools,
+              sessionTitles: getSessionTitles(false),
+            });
+            const fallbackBody = JSON.stringify({ ...fallbackSummary, pricing: pricingMeta });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(fallbackBody);
           } catch (err) {
@@ -716,7 +825,7 @@ export function createMeterServer({
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(receipt));
+        res.end(JSON.stringify({ ...receipt, pricing: pricingMeta }));
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -727,30 +836,64 @@ export function createMeterServer({
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/fingerprint/overview') {
-      const days = Math.max(1, Math.min(90, Number(url.searchParams.get('days')) || 7));
-      const passive = analyzePassiveTelemetry(store, { days });
-      const codexRaw = inspectLocalCodexConfig();
-      const codex = {
-        configured: codexRaw.configured,
-        authMode: codexRaw.authMode,
-        model: codexRaw.model,
-        modelProvider: codexRaw.modelProvider,
-        baseUrl: codexRaw.baseUrl,
-        wireApi: codexRaw.wireApi,
-        hasAccessToken: codexRaw.hasAccessToken,
-        hasApiKey: codexRaw.hasApiKey,
-      };
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          passive,
-          codex,
-          endpoints: (config.fingerprintEndpoints || []).map(sanitizeEndpoint),
-          baselines: store.listFingerprintBaselines(),
-          runs: store.listFingerprintRuns(25),
-          manualProbe: buildManualProbePack(),
+      inspectLocalFingerprintTargetsAsync({
+        bypassCache: url.searchParams.get('fresh') === '1',
+      })
+        .then(({ codex: codexRaw, claude: claudeRaw, codebuddy: codebuddyRaw, cursor: cursorRaw }) => {
+          const codex = {
+            configured: codexRaw.configured,
+            authMode: codexRaw.authMode,
+            model: codexRaw.model,
+            modelProvider: codexRaw.modelProvider,
+            baseUrl: codexRaw.baseUrl,
+            wireApi: codexRaw.wireApi,
+            hasAccessToken: codexRaw.hasAccessToken,
+            hasApiKey: codexRaw.hasApiKey,
+          };
+          const claude = {
+            configured: claudeRaw.configured,
+            authMode: claudeRaw.authMode,
+            model: claudeRaw.model,
+            baseUrl: claudeRaw.baseUrl,
+            hasApiKey: claudeRaw.hasApiKey,
+            cliPath: claudeRaw.cliPath || null,
+          };
+          const codebuddy = {
+            configured: codebuddyRaw.configured,
+            authMode: codebuddyRaw.authMode,
+            model: codebuddyRaw.model,
+            cliPath: codebuddyRaw.cliPath,
+          };
+          const cursor = {
+            configured: cursorRaw.configured,
+            authMode: cursorRaw.authMode,
+            model: cursorRaw.model,
+            cliPath: cursorRaw.cliPath,
+          };
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              codex,
+              claude,
+              codebuddy,
+              cursor,
+              endpoints: (config.fingerprintEndpoints || []).map(sanitizeEndpoint),
+              runs: store.listFingerprintRuns(20),
+              engine: {
+                name: 'lm.ikale.io',
+                url: 'https://lm.ikale.io/',
+                roundsPerCheck: 3,
+                ...readLmfpdCacheMeta(hookStateDir),
+              },
+            })
+          );
         })
-      );
+        .catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || 'failed to inspect targets' }));
+          }
+        });
       return;
     }
 
@@ -777,26 +920,6 @@ export function createMeterServer({
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: err?.message || 'failed to delete endpoint' }));
-        }
-      }
-      return;
-    }
-
-    if (req.method === 'DELETE' && url.pathname === '/v1/fingerprint/baselines') {
-      const id = url.searchParams.get('id');
-      if (!id) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'missing id' }));
-        return;
-      }
-      try {
-        const deleted = store.deleteFingerprintBaseline(id);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, deleted, baselines: store.listFingerprintBaselines() }));
-      } catch (err) {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: err?.message || 'failed to delete baseline' }));
         }
       }
       return;
@@ -912,13 +1035,15 @@ export function createMeterServer({
                 ? payload.id.trim()
                 : `ep-${randomUUID().slice(0, 8)}`;
             const existing = (config.fingerprintEndpoints || []).find((e) => e.id === id);
+            const rawProto = typeof payload?.protocol === 'string' ? payload.protocol.trim().toLowerCase() : 'openai';
+            const allowedProto = FINGERPRINT_PROTOCOLS.has(rawProto) ? rawProto : 'openai';
             const nextEp = {
               id,
               name:
                 typeof payload?.name === 'string' && payload.name.trim()
                   ? payload.name.trim()
                   : model,
-              protocol: payload?.protocol === 'anthropic' ? 'anthropic' : 'openai',
+              protocol: allowedProto,
               baseUrl: urlCheck.url,
               model,
               apiKey:
@@ -944,191 +1069,58 @@ export function createMeterServer({
           }
 
           if (url.pathname === '/v1/fingerprint/run') {
-            const mode = String(payload?.mode || 'passive').trim();
+            const target = typeof payload?.target === 'string' && payload.target.trim() ? payload.target.trim() : 'codex';
+            const modelOverride =
+              typeof payload?.model === 'string' && payload.model.trim() ? payload.model.trim() : null;
+            const targetKey = `${target}:${modelOverride || ''}`;
+            if (fingerprintRunsInFlight.has(targetKey)) {
+              res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, mode: 'lmfpd', error: '该目标正在检测中，请稍候' }));
+              return;
+            }
+            if (fingerprintRunsInFlight.size >= MAX_CONCURRENT_FINGERPRINT_RUNS) {
+              res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, mode: 'lmfpd', error: '已有过多检测任务在运行，请稍候重试' }));
+              return;
+            }
+            fingerprintRunsInFlight.add(targetKey);
             const handleRun = async () => {
-              if (mode === 'one_click') {
-                const days = Math.max(1, Math.min(90, Number(payload?.days) || 7));
-                const passive = analyzePassiveTelemetry(store, { days });
-                const codexCfg = inspectLocalCodexConfig();
-                let codexProto = null;
-                if (codexCfg.configured) {
-                  codexProto = await probeCodexProtocol();
-                }
-
-                const issues = [];
-                if (codexProto && codexProto.ok) {
-                  if (codexProto.verdict === 'suspected_swap') {
-                    issues.push(`Codex 疑似换模（返回 ${codexProto.responseModel}）`);
-                  } else if (codexProto.verdict === 'warning') {
-                    issues.push(codexProto.summary);
-                  }
-                }
-                if (passive.anomalies.length > 0) {
-                  issues.push(`近 ${days} 天日志发现 ${passive.anomalies.length} 条波动信号`);
-                }
-
-                const verdict =
-                  codexProto?.verdict === 'suspected_swap'
-                    ? 'suspected_swap'
-                    : passive.overallStatus === 'degraded'
-                      ? 'degraded'
-                      : codexProto?.verdict === 'warning' || passive.overallStatus === 'warning'
-                        ? 'warning'
-                        : 'healthy';
-
-                const codexNote = codexProto?.ok
-                  ? `Codex 路由正常（${codexProto.responseModel || codexCfg.model}）`
-                  : codexCfg.configured
-                    ? 'Codex 路由暂不可达'
-                    : null;
-
-                const summary =
-                  issues.length > 0
-                    ? `${issues.join('；')}${codexNote && verdict !== 'suspected_swap' ? `；${codexNote}` : ''}`
-                    : `全部正常（扫描 ${passive.totalTurnsScanned} 轮${codexNote ? ` · ${codexNote}` : ''}）`;
-
-                const saved = store.saveFingerprintRun({
-                  targetType: 'one_click',
-                  targetName: '一键全面体检',
-                  requestedModel: codexCfg.configured ? codexCfg.model : null,
-                  responseModel: codexProto?.responseModel || null,
-                  mode: 'one_click',
-                  verdict,
-                  score:
-                    verdict === 'healthy'
-                      ? 100
-                      : verdict === 'warning'
-                        ? 75
-                        : verdict === 'degraded'
-                          ? 50
-                          : 20,
-                  summary,
-                  details: {
-                    days,
-                    anomalyCount: passive.anomalies.length,
-                    headers: codexProto?.details?.headers || undefined,
-                  },
-                });
-                return { ok: true, mode, passive, codexProto, run: saved };
-              }
-
-              if (mode === 'passive') {
-                const days = Math.max(1, Math.min(90, Number(payload?.days) || 7));
-                const passive = analyzePassiveTelemetry(store, { days, tool: payload?.tool || null });
-                const saved = store.saveFingerprintRun({
-                  targetType: 'passive',
-                  targetName: payload?.tool ? `被动诊断 (${payload.tool})` : '全客户端被动诊断',
-                  tool: payload?.tool || null,
-                  mode: 'passive',
-                  verdict: passive.overallStatus,
-                  score:
-                    passive.overallStatus === 'healthy'
-                      ? 100
-                      : passive.overallStatus === 'warning'
-                        ? 75
-                        : passive.overallStatus === 'degraded'
-                          ? 40
-                          : null,
-                  summary: `扫描 ${passive.totalTurnsScanned} 轮，发现 ${passive.anomalies.length} 条异常信号`,
-                  details: {
-                    days: passive.days,
-                    anomalyCount: passive.anomalies.length,
-                    anomalies: passive.anomalies.slice(0, 10),
-                  },
-                });
-                return { ok: true, mode, passive, run: saved };
-              }
-
-              if (mode === 'codex_protocol') {
-                const result = await probeCodexProtocol({
-                  modelOverride: typeof payload?.model === 'string' && payload.model.trim() ? payload.model.trim() : null,
-                });
-                const saved = store.saveFingerprintRun(result);
-                return { ok: result.ok, mode, run: saved };
-              }
-
-              if (mode === 'manual_score') {
-                const tool = typeof payload?.tool === 'string' && payload.tool.trim() ? payload.tool.trim() : 'antigravity';
-                let replyText = typeof payload?.replyText === 'string' ? payload.replyText.trim() : '';
-                let model = typeof payload?.model === 'string' && payload.model.trim() ? payload.model.trim() : 'unknown';
-                if (!replyText) {
-                  const latest = store
-                    .getRecentTurns(5, tool, { excludeHosts: ['cursor-cloud', 'antigravity-subagent'] })
-                    .find((t) => t.replyPreview);
-                  if (latest) {
-                    replyText = latest.replyPreview || '';
-                    if (model === 'unknown' && latest.model) model = latest.model;
-                  }
-                }
-                const result = scoreManualProbeResponse(replyText, { tool, model });
-                if (result.ok) {
-                  const saved = store.saveFingerprintRun(result);
-                  return { ok: true, mode, run: saved };
-                }
-                return {
-                  ok: false,
-                  mode,
-                  error: result.summary,
-                  run: {
-                    ...result,
-                    id: `unsaved-${Date.now()}`,
-                    createdAtMs: Date.now(),
-                  },
-                };
-              }
-
-              // L1 quick or L2 deep
-              const target = payload?.target || 'codex';
               let targetType = 'endpoint';
               let targetName = null;
               let endpointConfig = null;
-              if (target === 'codex') {
-                targetType = 'codex';
-                endpointConfig =
-                  typeof payload?.model === 'string' && payload.model.trim()
-                    ? { model: payload.model.trim() }
-                    : undefined;
+
+              if (target === 'codex' || target === 'claude' || target === 'codebuddy' || target === 'cursor') {
+                targetType = target;
+                endpointConfig = modelOverride ? { model: modelOverride } : undefined;
               } else {
                 const savedEp = (config.fingerprintEndpoints || []).find(
                   (e) => e.id === target || e.id === payload?.endpointId
                 );
                 if (savedEp) {
-                  endpointConfig = savedEp;
+                  endpointConfig = modelOverride ? { ...savedEp, model: modelOverride } : savedEp;
                   targetName = savedEp.name;
                 } else if (payload?.endpoint && typeof payload.endpoint === 'object') {
                   endpointConfig = payload.endpoint;
                   targetName = payload.endpoint.name || payload.endpoint.model || '临时端点';
                 } else {
-                  return { ok: false, error: '未找到指定端点配置' };
+                  return { ok: false, mode: 'lmfpd', error: '未找到指定端点配置' };
                 }
               }
 
-              if (mode === 'quick') {
-                const result = await runQuickCapabilityProbes({
-                  targetType,
-                  targetName,
-                  endpointConfig,
-                });
-                const saved = store.saveFingerprintRun(result);
-                return { ok: result.ok, mode, run: saved };
-              }
-
-              if (mode === 'deep') {
-                const result = await runTokenDistributionFingerprint({
-                  targetType,
-                  targetName,
-                  endpointConfig,
-                  sampleCount: Number(payload?.sampleCount) || 50,
-                  recordBaseline: Boolean(payload?.recordBaseline),
-                  baselineName: typeof payload?.baselineName === 'string' ? payload.baselineName.trim() : null,
-                  baselineId: typeof payload?.baselineId === 'string' ? payload.baselineId.trim() : null,
-                  store,
-                });
-                const saved = store.saveFingerprintRun(result);
-                return { ok: result.ok, mode, run: saved, baselines: store.listFingerprintBaselines() };
-              }
-
-              return { ok: false, error: `不支持的检测模式: ${mode}` };
+              const result = await runLmfpdCheck({
+                targetType,
+                targetName,
+                endpointConfig,
+                stateDir: hookStateDir,
+                detectorOverride: lmfpdDetector,
+              });
+              const saved = store.saveFingerprintRun(result);
+              return {
+                ok: result.ok,
+                mode: 'lmfpd',
+                run: saved,
+                ...(result.ok ? {} : { error: result.summary }),
+              };
             };
 
             handleRun()
@@ -1143,6 +1135,9 @@ export function createMeterServer({
                   res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
                   res.end(JSON.stringify({ ok: false, error: err?.message || '检测执行失败' }));
                 }
+              })
+              .finally(() => {
+                fingerprintRunsInFlight.delete(targetKey);
               });
             return;
           }
@@ -1498,6 +1493,9 @@ export function createMeterServer({
                 if (becameEnabled('codebuddy')) {
                   try { codeBuddyAdapter.scan({ maxRecent: 10 }); } catch {}
                 }
+                if (becameEnabled('devin')) {
+                  devinAdapter.scan({ maxRecentSessions: 20 }).catch(() => {});
+                }
               }
               if (becameEnabled('cursor')) {
                 const drained = drainCursorSpoolIfEnabled();
@@ -1597,6 +1595,7 @@ export function createMeterServer({
     if (enableWatchers) {
       codexAdapter.start();
       claudeCodeAdapter.start();
+      devinAdapter.start().catch(() => {});
       await antigravityAdapter.start();
       codeBuddyAdapter.start();
       spoolTimer = setInterval(() => {
@@ -1630,6 +1629,7 @@ export function createMeterServer({
   async function stop() {
     codexAdapter.stop();
     claudeCodeAdapter.stop();
+    devinAdapter.stop();
     antigravityAdapter.stop();
     codeBuddyAdapter.stop();
     cdpInjector?.stop();
@@ -1659,6 +1659,7 @@ export function createMeterServer({
     ]);
     server.closeIdleConnections?.();
     await new Promise((resolve) => server.close(resolve));
+    externalProviders.close?.();
     store.close();
   }
 

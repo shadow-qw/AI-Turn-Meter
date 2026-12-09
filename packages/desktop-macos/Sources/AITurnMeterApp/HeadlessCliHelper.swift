@@ -215,28 +215,30 @@ enum HeadlessCliHelper {
     return false
   }
 
-  private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-      _ session: URLSession,
-      task: URLSessionTask,
-      willPerformHTTPRedirection response: HTTPURLResponse,
-      newRequest request: URLRequest,
-      completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-      completionHandler(nil)
-    }
-  }
-
   private final class FetchResultBox: @unchecked Sendable {
     private let lock = NSLock()
     private var payload: [String: Any] = ["ok": false]
     private var completed = false
 
-    func finishFromResponse(data: Data?, resp: URLResponse?, err: Error?) -> Bool {
+    func finishFromResponse(
+      data: Data?,
+      resp: URLResponse?,
+      err: Error?,
+      encoding: String = "utf8",
+      overrideError: String? = nil
+    ) -> Bool {
       lock.lock()
       defer { lock.unlock() }
       if completed { return false }
       completed = true
+      if let overrideError = overrideError {
+        payload["error"] = overrideError
+        return true
+      }
+      if let err = err {
+        payload["error"] = err.localizedDescription
+        return true
+      }
       if let http = resp as? HTTPURLResponse {
         payload["status"] = http.statusCode
         payload["ok"] = (200...299).contains(http.statusCode)
@@ -249,11 +251,12 @@ enum HeadlessCliHelper {
         }
         payload["headers"] = respHeaders
       }
-      if let data = data, let text = String(data: data, encoding: .utf8) {
-        payload["body"] = text
-      }
-      if let err = err {
-        payload["error"] = err.localizedDescription
+      if let data = data {
+        if encoding == "base64" {
+          payload["bodyBase64"] = data.base64EncodedString()
+        } else if let text = String(data: data, encoding: .utf8) {
+          payload["body"] = text
+        }
       }
       return true
     }
@@ -275,11 +278,109 @@ enum HeadlessCliHelper {
     }
   }
 
+  private final class NetFetchSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let manualRedirect: Bool
+    private let maxBytes: Int
+    private let encoding: String
+    private let box: FetchResultBox
+    private let semaphore: DispatchSemaphore
+    private var buffer = Data()
+    private var lastResponse: URLResponse? = nil
+    private var sizeExceeded = false
+    private var redirectBlocked = false
+
+    init(
+      manualRedirect: Bool,
+      maxBytes: Int,
+      encoding: String,
+      box: FetchResultBox,
+      semaphore: DispatchSemaphore
+    ) {
+      self.manualRedirect = manualRedirect
+      self.maxBytes = maxBytes
+      self.encoding = encoding
+      self.box = box
+      self.semaphore = semaphore
+    }
+
+    func urlSession(
+      _ session: URLSession,
+      task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse,
+      newRequest request: URLRequest,
+      completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+      if manualRedirect {
+        completionHandler(nil)
+        return
+      }
+      let scheme = request.url?.scheme?.lowercased() ?? ""
+      guard scheme == "http" || scheme == "https" else {
+        lock.lock()
+        redirectBlocked = true
+        lock.unlock()
+        task.cancel()
+        completionHandler(nil)
+        return
+      }
+      completionHandler(request)
+    }
+
+    func urlSession(
+      _ session: URLSession,
+      dataTask: URLSessionDataTask,
+      didReceive response: URLResponse,
+      completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+      lock.lock()
+      lastResponse = response
+      let expected = response.expectedContentLength
+      if expected > Int64(maxBytes) {
+        sizeExceeded = true
+        lock.unlock()
+        completionHandler(.cancel)
+        return
+      }
+      lock.unlock()
+      completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+      lock.lock()
+      if sizeExceeded || buffer.count + data.count > maxBytes {
+        sizeExceeded = true
+        lock.unlock()
+        dataTask.cancel()
+        return
+      }
+      buffer.append(data)
+      lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+      lock.lock()
+      let dataCopy = buffer
+      let respCopy = lastResponse ?? task.response
+      let exceeded = sizeExceeded
+      let blocked = redirectBlocked
+      lock.unlock()
+      _ = box.finishFromResponse(
+        data: (exceeded || blocked || error != nil) ? nil : dataCopy,
+        resp: respCopy,
+        err: error,
+        encoding: encoding,
+        overrideError: exceeded ? "response body too large" : (blocked ? "unsupported redirect scheme" : nil)
+      )
+      semaphore.signal()
+    }
+  }
+
   static func hasActiveSystemProxy() -> Bool {
     guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
       return false
     }
-    let keys = ["HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
+    let keys = ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
     return keys.contains { key in
       if let n = raw[key] as? NSNumber { return n.intValue == 1 }
       if let b = raw[key] as? Bool { return b }
@@ -345,10 +446,19 @@ enum HeadlessCliHelper {
       print("{\"ok\":false,\"error\":\"invalid input\"}")
       return
     }
+    let scheme = url.scheme?.lowercased() ?? ""
+    guard scheme == "http" || scheme == "https" else {
+      print("{\"ok\":false,\"error\":\"unsupported url scheme\"}")
+      return
+    }
     let method = (obj["method"] as? String)?.uppercased() ?? "GET"
     let timeoutMs = (obj["timeoutMs"] as? Double) ?? 8000.0
     let timeoutSec = max(1.0, timeoutMs / 1000.0)
     let manualRedirect = (obj["redirect"] as? String)?.lowercased() == "manual"
+    let encoding = (obj["encoding"] as? String)?.lowercased() == "base64" ? "base64" : "utf8"
+    let defaultMaxBytes = encoding == "base64" ? 10 * 1024 * 1024 : 8 * 1024 * 1024
+    let rawMaxBytes = (obj["maxBytes"] as? NSNumber)?.intValue ?? defaultMaxBytes
+    let maxBytes = max(1024, min(12 * 1024 * 1024, rawMaxBytes))
     let proxyUrl = (obj["proxyUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let strictProxy = (obj["strictProxy"] as? Bool) ?? false
 
@@ -383,12 +493,15 @@ enum HeadlessCliHelper {
 
     let sem = DispatchSemaphore(value: 0)
     let box = FetchResultBox()
-    let delegate: URLSessionTaskDelegate? = manualRedirect ? NoRedirectDelegate() : nil
+    let delegate = NetFetchSessionDelegate(
+      manualRedirect: manualRedirect,
+      maxBytes: maxBytes,
+      encoding: encoding,
+      box: box,
+      semaphore: sem
+    )
     let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-    let task = session.dataTask(with: req) { data, resp, err in
-      _ = box.finishFromResponse(data: data, resp: resp, err: err)
-      sem.signal()
-    }
+    let task = session.dataTask(with: req)
     task.resume()
     if sem.wait(timeout: .now() + timeoutSec + 2.0) == .timedOut {
       box.markTimedOutIfPending()

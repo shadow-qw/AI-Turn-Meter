@@ -46,6 +46,27 @@ final class MeterRuntime: Sendable {
     proc.arguments = [cliScript] + args
 
     var env = ProcessInfo.processInfo.environment
+    let tempCaKeys = [
+      "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO",
+      "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "AWS_CA_BUNDLE", "PIP_CERT",
+      "REQUESTS_CA_BUNDLE", "npm_config_cafile",
+    ]
+    for key in tempCaKeys {
+      if let val = env[key] {
+        let lower = val.lowercased()
+        if lower.contains("proxy_cert_") || lower.hasPrefix("/tmp/") || lower.hasPrefix("/private/tmp/") || lower.hasPrefix("/var/folders/") || lower.hasPrefix("/private/var/folders/") {
+          env.removeValue(forKey: key)
+        }
+      }
+    }
+    if args.first == "open" {
+      for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        env.removeValue(forKey: key)
+      }
+      for key in Array(env.keys) where key.hasPrefix("ANTIGRAVITY_") {
+        env.removeValue(forKey: key)
+      }
+    }
     env["AI_TURN_METER_NODE_BIN"] = nodeBin
     env["AI_TURN_METER_STABLE_ROOT"] = runtimeDir
     let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"

@@ -232,6 +232,7 @@ test('TurnStore.getRecentSessions aggregates by (tool, session_id) with exact sc
 
     // Exact schema keys check
     const expectedKeys = [
+      'avgTps',
       'estimatedCostUsd',
       'isActive',
       'lastActiveAtMs',
