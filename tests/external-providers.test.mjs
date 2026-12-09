@@ -535,6 +535,132 @@ test('ExternalProviderRegistry normalizes remaining/limit windows, rejects dupli
     await reg.removePlugin({ fileName: specialFile });
     assert.equal(existsSync(specialPath), false);
     assert.equal(reg.hasCredentials('ext:special-gw'), false);
+
+    // 4. ctx.saveCredentials() inside fetch() preserves resultCache & lastGoodCard across repeated saves
+    const impSelfRefresh = await reg.importPluginSource({
+      fileName: 'self-refresh.mjs',
+      content: `
+        export default {
+          id: 'self-refresh',
+          name: 'Self Refresh',
+          auth: { type: 'web_cookie', loginUrl: 'https://login.example.com/', resumeWebSession: true },
+          fetch: async ({ credentials, saveCredentials }) => {
+            if (!credentials?.token && !credentials?.cookies?.sid) return { ok: false, needsAuth: true };
+            if (credentials.cookies?.sid === 'initial' && saveCredentials) {
+              const s1 = saveCredentials({ cookies: { sid: 'refreshed-1' } });
+              const s2 = saveCredentials({ cookies: { sid: 'refreshed-2' } });
+              if (!s1 || !s2) throw new Error('saveCredentials returned false');
+            }
+            return {
+              account: 'alice',
+              quotaWindows: [{ id: 'w', title: '额度', remainingPct: 80 }],
+            };
+          },
+        };
+      `,
+    });
+    assert.equal(impSelfRefresh.meta.key, 'ext:self-refresh');
+    reg.setCredentials('ext:self-refresh', {
+      cookie: 'sid=initial',
+      cookies: { sid: 'initial' },
+      storage: { local: { authToken: 'tok-keep' } },
+      token: 'tok-keep',
+    });
+    const prevSavedAt = reg.getCredentials('ext:self-refresh').savedAtMs;
+    const fetchedRefresh = await reg.fetchAll({ onlyKey: 'ext:self-refresh', forceRefresh: true });
+    assert.equal(fetchedRefresh.cards['ext:self-refresh'].quotaWindows[0].remainingPct, 80);
+    assert.equal(reg.resultCache.get('ext:self-refresh')?.lastGoodCard?.accountEmail, 'alice');
+    assert.equal(reg.getCredentials('ext:self-refresh').cookies.sid, 'refreshed-2');
+
+    // resumeWebSession accepts omitted `ok` field and preserves storage/token
+    const resumed = await reg.resumeWebSession(
+      'ext:self-refresh',
+      { cookies: { sid: 'resumed-sid' } },
+      reg.getCredentials('ext:self-refresh').savedAtMs,
+      () => true
+    );
+    assert.equal(resumed, true);
+    const afterResume = reg.getCredentials('ext:self-refresh');
+    assert.equal(afterResume.cookies.sid, 'resumed-sid');
+    assert.equal(afterResume.storage?.local?.authToken, 'tok-keep');
+    assert.equal(afterResume.token, 'tok-keep');
+    assert.ok(afterResume.savedAtMs >= prevSavedAt);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Plugin fetch runs in a worker and synchronous CPU work is terminated on timeout', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-ext-worker-'));
+  const providersDir = join(tmpDir, 'providers');
+  mkdirSync(providersDir, { recursive: true });
+  try {
+    writeFileSync(
+      join(providersDir, 'pid-check.mjs'),
+      `import { threadId } from 'node:worker_threads';
+      export default {
+        id: 'pid-check',
+        name: 'PID Check',
+        fetch: async ({ helpers }) => ({
+          account: String(threadId),
+          footnote: helpers ? helpers.formatDurationZh(90) : 'missing',
+          quotaWindows: [helpers.computeQuotaWindow({ id: 'w', title: '额度', remainingPct: 80 })],
+        }),
+      };`
+    );
+    writeFileSync(
+      join(providersDir, 'cpu-stuck.mjs'),
+      `export default {
+        id: 'cpu-stuck',
+        name: 'CPU Stuck',
+        timeoutMs: 1000,
+        fetch: () => {
+          const end = Date.now() + 1500;
+          while (Date.now() < end) {}
+          return { account: 'should-not-survive', quotaWindows: [] };
+        },
+      };`
+    );
+
+    const reg = new ExternalProviderRegistry({ providersDir });
+    const out = await reg.fetchAll({ forceRefresh: true });
+    const pidCard = out.cards['ext:pid-check'];
+    assert.equal(pidCard.quotaWindows[0].remainingPct, 80);
+    assert.ok(Number(pidCard.accountEmail) > 1);
+    assert.equal(pidCard.footnote, '1 分钟');
+
+    const stuckMeta = out.providers.find((p) => p.key === 'ext:cpu-stuck');
+    assert.equal(stuckMeta.ok, false);
+    assert.ok(stuckMeta.error.includes('超时'));
+    assert.notEqual(out.cards['ext:cpu-stuck'].accountEmail, 'should-not-survive');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Plugin worker preserves module state across fetches for the same plugin revision', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-ext-worker-state-'));
+  const providersDir = join(tmpDir, 'providers');
+  mkdirSync(providersDir, { recursive: true });
+  try {
+    writeFileSync(
+      join(providersDir, 'stateful.mjs'),
+      `let count = 0;
+      export default {
+        id: 'stateful',
+        name: 'Stateful',
+        cacheTtlMs: 5000,
+        fetch: async () => {
+          count += 1;
+          return { account: String(count), quotaWindows: [{ id: 'w', title: '额度', remainingPct: 80 }] };
+        },
+      };`
+    );
+    const reg = new ExternalProviderRegistry({ providersDir });
+    const first = await reg.fetchAll({ forceRefresh: true });
+    const second = await reg.fetchAll({ forceRefresh: true });
+    assert.equal(first.cards['ext:stateful'].accountEmail, '1');
+    assert.equal(second.cards['ext:stateful'].accountEmail, '2');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

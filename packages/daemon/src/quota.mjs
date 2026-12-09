@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import http from 'node:http';
@@ -5,6 +6,7 @@ import https from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
 import { forEachFileLine } from './zstd.mjs';
 import {
   buildLanguageServerEndpoints,
@@ -24,8 +26,11 @@ import {
   resolveClaudeProxyConfig,
   runProcessWithStdin,
 } from './net.mjs';
+import { computeQuotaWindow, formatDurationZh } from './quota-format.mjs';
 
-export { httpRequestJson, parseSystemProxyInfo, readClaudeSettingsProxyUrl, resolveClaudeProxyConfig };
+export { computeQuotaWindow, formatDurationZh, httpRequestJson, parseSystemProxyInfo, readClaudeSettingsProxyUrl, resolveClaudeProxyConfig };
+
+const execFileAsync = promisify(execFile);
 
 const CACHE_TTL_MS = 45_000;
 const CLAUDE_CACHE_TTL_MS = 180_000;
@@ -45,6 +50,7 @@ let lastGoodByTool = {
   claude: null,
   cursor: null,
   antigravity: null,
+  devin: null,
 };
 let claudeFetchCache = {
   atMs: 0,
@@ -63,123 +69,9 @@ export function resetQuotaCacheForTests() {
   inflightPromise = null;
   inflightCacheKey = '';
   quotaRequestSeq += 1;
-  lastGoodByTool = { codex: null, claude: null, cursor: null, antigravity: null };
+  lastGoodByTool = { codex: null, claude: null, cursor: null, antigravity: null, devin: null };
   claudeFetchCache = { atMs: 0, cookieKey: '', proxyKey: '', credKey: '', rateLimitUntilMs: 0, snapshot: null };
   resetNetProxyCacheForTests();
-}
-
-function clampPct(v) {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-  return Math.min(100, Math.max(0, v));
-}
-
-export function formatDurationZh(seconds) {
-  const s = Math.max(0, Math.floor(Number(seconds) || 0));
-  const days = Math.floor(s / 86400);
-  const hours = Math.floor((s % 86400) / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  if (days > 0) {
-    return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
-  }
-  if (hours > 0) {
-    return mins > 0 ? `${hours} 小时 ${mins} 分钟` : `${hours} 小时`;
-  }
-  return `${Math.max(1, mins)} 分钟`;
-}
-
-export function computeQuotaWindow({
-  id,
-  title,
-  remainingPct = null,
-  usedPct = null,
-  windowSeconds = null,
-  resetAtMs = null,
-  nowMs = Date.now(),
-  extraNote = null,
-  group = null,
-  windowKind = null,
-}) {
-  let rem = clampPct(remainingPct);
-  if (rem === null) {
-    const used = clampPct(usedPct);
-    if (used === null) return null;
-    rem = 100 - used;
-  }
-  const actualUsed = 100 - rem;
-
-  let resetText = null;
-  let timeLeftSec = null;
-  if (typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && resetAtMs > nowMs) {
-    timeLeftSec = (resetAtMs - nowMs) / 1000;
-    resetText = `${formatDurationZh(timeLeftSec)}后重置`;
-  }
-
-  let pacePct = null;
-  let subtitle = null;
-
-  if (
-    typeof windowSeconds === 'number' &&
-    windowSeconds > 0 &&
-    timeLeftSec !== null &&
-    timeLeftSec > 0 &&
-    timeLeftSec <= windowSeconds + 60
-  ) {
-    const clampedTimeLeftSec = Math.min(windowSeconds, timeLeftSec);
-    const elapsedSec = Math.max(0, windowSeconds - clampedTimeLeftSec);
-    const expectedUsed = Math.min(100, Math.max(0, (elapsedSec / windowSeconds) * 100));
-    const expectedRem = Number((100 - expectedUsed).toFixed(1));
-    pacePct = rem > 0.05 ? expectedRem : null;
-    const deltaPct = rem - expectedRem; // positive = in reserve, negative = deficit
-
-    if (elapsedSec > 60) {
-      if (rem <= 0.05) {
-        subtitle = '已用尽 · 等待重置';
-      } else if (actualUsed <= 0.05) {
-        const resRound = Math.round(deltaPct);
-        subtitle = resRound > 1 ? `余量 ${resRound}% · 持续到重置` : '进度正常 · 持续到重置';
-      } else {
-        const ratePerSec = actualUsed / elapsedSec;
-        const timeToEmptySec = rem / ratePerSec;
-        const projectedRemainingUsage = actualUsed * (timeLeftSec / elapsedSec);
-        const rawMult = projectedRemainingUsage > 0 ? rem / projectedRemainingUsage : 9.9;
-        const clampedMult = Math.min(9.9, Math.max(0.1, rawMult));
-
-        if (timeToEmptySec >= timeLeftSec) {
-          const multText = clampedMult >= 1.05 ? ` · ${clampedMult.toFixed(1)} 倍余量` : '';
-          const resRound = Math.round(deltaPct);
-          subtitle =
-            resRound > 0
-              ? `余量 ${resRound}% · 持续到重置${multText}`
-              : `进度平稳 · 持续到重置${multText}`;
-        } else {
-          const etaText = formatDurationZh(timeToEmptySec);
-          const defRound = Math.round(-deltaPct);
-          subtitle =
-            defRound > 0
-              ? `已多用 ${defRound}% · 预计 ${etaText}后耗尽`
-              : `预计 ${etaText}后耗尽`;
-        }
-      }
-    }
-  }
-
-  if (extraNote) {
-    subtitle = subtitle ? `${extraNote} · ${subtitle}` : extraNote;
-  }
-
-  const resolvedGroup = typeof group === 'string' && group.trim() ? group.trim() : null;
-  const resolvedWindowKind = typeof windowKind === 'string' && windowKind.trim() ? windowKind.trim() : null;
-
-  return {
-    id,
-    title,
-    remainingPct: Number(rem.toFixed(1)),
-    resetText,
-    pacePct,
-    subtitle,
-    ...(resolvedGroup ? { group: resolvedGroup } : {}),
-    ...(resolvedWindowKind ? { windowKind: resolvedWindowKind } : {}),
-  };
 }
 
 function decodeJwtPayload(jwt) {
@@ -303,6 +195,23 @@ function resolveCodexAuthCandidatePaths(codexHome, homeDir = homedir()) {
   return paths;
 }
 
+export function isOfficialChatGptBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol.toLowerCase() !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'chatgpt.com' ||
+      host.endsWith('.chatgpt.com') ||
+      host === 'chat.openai.com' ||
+      host === 'api.openai.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolveCodexUsageUrl(codexHome, configContents = null) {
   const defaultBase = 'https://chatgpt.com/backend-api';
   let content = configContents;
@@ -343,6 +252,7 @@ export function resolveCodexUsageUrl(codexHome, configContents = null) {
     baseUrl: normalized,
     usageUrl: `${normalized}${usagePath}`,
     resetCreditsUrl: `${normalized}/wham/rate-limit-reset-credits`,
+    isOfficialHost: isOfficialChatGptBaseUrl(normalized),
   };
 }
 
@@ -479,7 +389,10 @@ async function findNewestCodexRateLimits(codexHome, nowMs = Date.now()) {
   return null;
 }
 
-export async function fetchCodexQuota(nowMs = Date.now(), { allowNetwork = true } = {}) {
+export async function fetchCodexQuota(
+  nowMs = Date.now(),
+  { allowNetwork = true, fetchImpl = null } = {}
+) {
   const empty = {
     accountEmail: null,
     planTitle: null,
@@ -519,51 +432,55 @@ export async function fetchCodexQuota(nowMs = Date.now(), { allowNetwork = true 
     let networkErrorKind = null;
 
     if (allowNetwork && accessToken) {
-      const { usageUrl, resetCreditsUrl } = resolveCodexUsageUrl(codexHome);
-      const headers = {
-        Authorization: `Bearer ${accessToken}`,
-        ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
-        'User-Agent': 'codex-cli',
-        Accept: 'application/json',
-      };
-      const res = await httpRequestJson(usageUrl, { headers, timeoutMs: 8000 });
-      if (res.ok && res.data) {
-        const data = res.data;
-        if (data?.email) accountEmail = data.email;
-        if (data?.plan_type) planTitle = formatCodexPlan(data.plan_type);
-        if (data?.rate_limit && (data.rate_limit.primary_window || data.rate_limit.secondary_window)) {
-          rateLimit = data.rate_limit;
-        } else if (Array.isArray(data?.additional_rate_limits)) {
-          const extra = data.additional_rate_limits.find(
-            (e) => e?.rate_limit?.primary_window || e?.rate_limit?.secondary_window
-          );
-          if (extra?.rate_limit) rateLimit = extra.rate_limit;
-        }
-        const avail = data?.rate_limit_reset_credits?.available_count;
-        if (typeof avail === 'number' && avail > 0) {
-          resetCreditsText = `${avail} 次可用`;
-        } else if (data?.credits?.unlimited) {
-          resetCreditsText = '无限额度';
-        } else if (data?.credits?.has_credits && data?.credits?.balance !== undefined && data?.credits?.balance !== null) {
-          const bal = Number(data.credits.balance);
-          if (Number.isFinite(bal) && bal > 0) resetCreditsText = `余额 $${bal.toFixed(2)}`;
-        }
-        if (!resetCreditsText && rateLimit && !data?.rate_limit_reset_credits) {
-          const rcRes = await httpRequestJson(resetCreditsUrl, {
-            headers: {
-              ...headers,
-              'OpenAI-Beta': 'codex-1',
-              originator: 'Codex Desktop',
-            },
-            timeoutMs: 3000,
-          });
-          const rcAvail = rcRes?.data?.available_count;
-          if (typeof rcAvail === 'number' && rcAvail > 0) {
-            resetCreditsText = `${rcAvail} 次可用`;
+      const { usageUrl, resetCreditsUrl, isOfficialHost } = resolveCodexUsageUrl(codexHome);
+      if (isOfficialHost) {
+        const headers = {
+          Authorization: `Bearer ${accessToken}`,
+          ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
+          'User-Agent': 'codex-cli',
+          Accept: 'application/json',
+        };
+        const reqOpts = fetchImpl ? { headers, timeoutMs: 8000, fetchImpl } : { headers, timeoutMs: 8000 };
+        const res = await httpRequestJson(usageUrl, reqOpts);
+        if (res.ok && res.data) {
+          const data = res.data;
+          if (data?.email) accountEmail = data.email;
+          if (data?.plan_type) planTitle = formatCodexPlan(data.plan_type);
+          if (data?.rate_limit && (data.rate_limit.primary_window || data.rate_limit.secondary_window)) {
+            rateLimit = data.rate_limit;
+          } else if (Array.isArray(data?.additional_rate_limits)) {
+            const extra = data.additional_rate_limits.find(
+              (e) => e?.rate_limit?.primary_window || e?.rate_limit?.secondary_window
+            );
+            if (extra?.rate_limit) rateLimit = extra.rate_limit;
           }
+          const avail = data?.rate_limit_reset_credits?.available_count;
+          if (typeof avail === 'number' && avail > 0) {
+            resetCreditsText = `${avail} 次可用`;
+          } else if (data?.credits?.unlimited) {
+            resetCreditsText = '无限额度';
+          } else if (data?.credits?.has_credits && data?.credits?.balance !== undefined && data?.credits?.balance !== null) {
+            const bal = Number(data.credits.balance);
+            if (Number.isFinite(bal) && bal > 0) resetCreditsText = `余额 $${bal.toFixed(2)}`;
+          }
+          if (!resetCreditsText && rateLimit && !data?.rate_limit_reset_credits) {
+            const rcRes = await httpRequestJson(resetCreditsUrl, {
+              headers: {
+                ...headers,
+                'OpenAI-Beta': 'codex-1',
+                originator: 'Codex Desktop',
+              },
+              timeoutMs: 3000,
+              ...(fetchImpl ? { fetchImpl } : {}),
+            });
+            const rcAvail = rcRes?.data?.available_count;
+            if (typeof rcAvail === 'number' && rcAvail > 0) {
+              resetCreditsText = `${rcAvail} 次可用`;
+            }
+          }
+        } else {
+          networkErrorKind = res.errorKind;
         }
-      } else {
-        networkErrorKind = res.errorKind;
       }
     }
 
@@ -881,6 +798,251 @@ export async function fetchAntigravityQuota(
   }
 }
 
+
+function devinNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function readDevinAuthState(homeDir = homedir()) {
+  const empty = { apiKey: null, apiServerUrl: null, cachedPlans: [] };
+  const dbPath = join(homeDir, 'Library/Application Support/Devin/User/globalStorage/state.vscdb');
+  if (!existsSync(dbPath)) return empty;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const authRaw = db.prepare("SELECT value FROM ItemTable WHERE key = 'windsurfAuthStatus' LIMIT 1").get()?.value;
+    let apiKey = null;
+    let apiServerUrl = null;
+    try {
+      const auth = JSON.parse(authRaw || 'null');
+      apiKey = typeof auth?.apiKey === 'string' && auth.apiKey.trim() ? auth.apiKey.trim() : null;
+      apiServerUrl = typeof auth?.apiServerUrl === 'string' ? auth.apiServerUrl : null;
+    } catch {}
+    const cachedPlans = [];
+    for (const row of db
+      .prepare("SELECT key, value FROM ItemTable WHERE key LIKE 'windsurf.reactSettings.cachedPlanInfoData:%'")
+      .all()) {
+      try {
+        const parsed = JSON.parse(row.value);
+        if (parsed && typeof parsed === 'object') cachedPlans.push(parsed);
+      } catch {}
+    }
+    return { apiKey, apiServerUrl, cachedPlans };
+  } catch {
+    return empty;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+export async function inspectDevinLanguageServers({ uid = process.getuid?.() } = {}) {
+  try {
+    const { stdout: psOut } = await execFileAsync('ps', ['-axo', 'pid=,uid=,command='], {
+      timeout: 2000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const candidates = [];
+    for (const line of String(psOut || '').split(/\r?\n/)) {
+      const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
+      if (!m) continue;
+      if (uid !== undefined && uid !== null && Number(m[2]) !== uid) continue;
+      const pid = Number(m[1]);
+      const cmd = m[3];
+      if (!/language_server(?:_macos_(?:arm|x64))?\b/.test(cmd)) continue;
+      if (!/--ide_name(?:=|\s+)windsurf\b/.test(cmd) || !/--stdin_initial_metadata\b/.test(cmd)) continue;
+      const version = cmd.match(/--windsurf_version(?:=|\s+)"?([^\s"]+)/)?.[1] || null;
+      candidates.push({ pid, version });
+    }
+
+    const servers = [];
+    for (const c of candidates.slice(0, 4)) {
+      let csrf = null;
+      try {
+        const { stdout: envOut } = await execFileAsync('ps', ['eww', '-p', String(c.pid), '-o', 'command='], {
+          timeout: 1500,
+          maxBuffer: 1024 * 1024,
+        });
+        csrf = envOut.match(/(?:^|\s)WINDSURF_CSRF_TOKEN=([^\s]+)/)?.[1] || null;
+      } catch {}
+      if (!csrf) continue;
+      try {
+        const { stdout: lsofOut } = await execFileAsync(
+          'lsof',
+          ['-Pan', '-p', String(c.pid), '-iTCP', '-sTCP:LISTEN', '-Fn'],
+          { timeout: 1500 }
+        );
+        const ports = new Set();
+        for (const line of lsofOut.split(/\r?\n/)) {
+          const pm = line.startsWith('n') && line.match(/:(\d+)(?:\s|$)/);
+          if (pm) ports.add(Number(pm[1]));
+        }
+        if (ports.size > 0) servers.push({ ...c, csrf, ports: Array.from(ports) });
+      } catch {}
+    }
+    return servers;
+  } catch {
+    return [];
+  }
+}
+
+function postDevinLsJson(port, csrf, path, metadata) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({ metadata });
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': csrf,
+          'Content-Length': Buffer.byteLength(body),
+        },
+        timeout: 1800,
+      },
+      (res) => {
+        res.setEncoding('utf8');
+        let chunks = '';
+        res.on('data', (d) => {
+          if (chunks.length < 2 * 1024 * 1024) chunks += d;
+        });
+        res.on('end', () => resolve({ status: res.statusCode, body: chunks }));
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.write(body);
+    req.end();
+  });
+}
+
+function devinWindowsFromPlanStatus(planStatus, nowMs) {
+  const ps = planStatus && typeof planStatus === 'object' ? planStatus : {};
+  const info = ps.planInfo && typeof ps.planInfo === 'object' ? ps.planInfo : {};
+  const out = [];
+  const add = (kind) => {
+    const isDaily = kind === 'daily';
+    const remaining = devinNumber(isDaily ? ps.dailyQuotaRemainingPercent : ps.weeklyQuotaRemainingPercent);
+    if (remaining === null) return;
+    if (isDaily && info.hideDailyQuota === true) return;
+    if (!isDaily && info.hideWeeklyQuota === true) return;
+    const resetUnix = devinNumber(isDaily ? ps.dailyQuotaResetAtUnix : ps.weeklyQuotaResetAtUnix);
+    const w = computeQuotaWindow({
+      id: isDaily ? 'devin-daily' : 'devin-weekly',
+      title: isDaily ? 'Devin 每日' : 'Devin 每周',
+      remainingPct: remaining,
+      windowSeconds: isDaily ? 86400 : 604800,
+      resetAtMs: resetUnix !== null ? resetUnix * 1000 : null,
+      nowMs,
+      group: 'Devin',
+      windowKind: isDaily ? 'daily' : 'weekly',
+    });
+    if (w) out.push(w);
+  };
+  add('daily');
+  add('weekly');
+  return out;
+}
+
+function devinWindowsFromCachedPlan(plan, nowMs) {
+  const q = plan?.quota;
+  if (!q || typeof q !== 'object') return [];
+  const psLike = {
+    dailyQuotaRemainingPercent: q.dailyRemainingPercent,
+    weeklyQuotaRemainingPercent: q.weeklyRemainingPercent,
+    dailyQuotaResetAtUnix: q.dailyResetAtUnix,
+    weeklyQuotaResetAtUnix: q.weeklyResetAtUnix,
+    planInfo: { hideDailyQuota: q.hideDailyQuota, hideWeeklyQuota: q.hideWeeklyQuota },
+  };
+  return devinWindowsFromPlanStatus(psLike, nowMs);
+}
+
+export async function fetchDevinQuota(
+  nowMs = Date.now(),
+  { inspectServers = inspectDevinLanguageServers, readAuthState = readDevinAuthState } = {}
+) {
+  const empty = {
+    accountEmail: null,
+    planTitle: null,
+    quotaWindows: [],
+    resetCreditsText: null,
+    quotaHint: null,
+    _ok: false,
+    _errorKind: null,
+  };
+  const auth = readAuthState();
+  try {
+    const servers = await inspectServers();
+    if (!auth.apiKey || servers.length === 0) {
+      const cached = auth.cachedPlans.map((p) => ({ plan: p, windows: devinWindowsFromCachedPlan(p, nowMs) })).find((x) => x.windows.length > 0);
+      if (cached) {
+        return {
+          accountEmail: typeof cached.plan.accountIdentityText === 'string' ? cached.plan.accountIdentityText : null,
+          planTitle: cached.plan.planName || null,
+          quotaWindows: cached.windows,
+          resetCreditsText: null,
+          quotaHint: servers.length === 0 ? '显示 Devin 客户端缓存的额度 · 打开客户端后自动刷新' : '显示 Devin 客户端缓存的额度',
+          _ok: true,
+          _errorKind: null,
+        };
+      }
+      return {
+        ...empty,
+        quotaHint: servers.length === 0
+          ? '未检测到运行中的 Devin · 打开客户端后自动同步'
+          : '未检测到 Devin 登录态 · 登录客户端后自动同步',
+      };
+    }
+
+    for (const srv of servers.slice(0, 3)) {
+      for (const port of srv.ports || []) {
+        try {
+          const metadata = {
+            ideName: 'windsurf',
+            ideVersion: srv.version || '3.0.0',
+            extensionName: 'windsurf',
+            extensionVersion: '0.2.0',
+            locale: 'en',
+            os: 'macos',
+            hardware: process.arch,
+            apiKey: auth.apiKey,
+          };
+          const res = await postDevinLsJson(
+            port,
+            srv.csrf,
+            '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+            metadata
+          );
+          if (res.status !== 200) continue;
+          const json = JSON.parse(res.body);
+          const us = json?.userStatus;
+          if (!us) continue;
+          const quotaWindows = devinWindowsFromPlanStatus(us.planStatus, nowMs);
+          return {
+            accountEmail: us.email || null,
+            planTitle: us.planStatus?.planInfo?.planName || null,
+            quotaWindows,
+            resetCreditsText: null,
+            quotaHint: quotaWindows.length === 0 ? '暂无可用 Devin 配额窗口 · 请在客户端内查看' : null,
+            _ok: true,
+            _errorKind: null,
+          };
+        } catch {}
+      }
+    }
+    return {
+      ...empty,
+      quotaHint: '暂无法连接 Devin 本地服务 · 请点击刷新重试',
+      _errorKind: 'network',
+    };
+  } catch {
+    return { ...empty, quotaHint: '暂无法读取 Devin 额度 · 请点击刷新重试', _errorKind: 'network' };
+  }
+}
+
 function toSqliteFileUri(dbPath, query = 'immutable=1') {
   const encoded = String(dbPath || '')
     .replace(/%/g, '%25')
@@ -1070,6 +1232,7 @@ export async function resolveCursorCookieCandidates({
   safeStoragePasswords = [],
   allowSilentKeychain = false,
   homeDir = homedir(),
+  stateDir = undefined,
 } = {}) {
   const seen = new Set();
   const candidates = [];
@@ -1096,7 +1259,7 @@ export async function resolveCursorCookieCandidates({
     ) {
       const helperBin = resolveAppHelperBin();
       if (helperBin) {
-        const tok = readDaemonToken();
+        const tok = readDaemonToken(stateDir);
         const helperEnv = tok ? { ...process.env, AI_TURN_METER_HELPER_TOKEN: tok } : process.env;
         const res = await runProcessWithStdin(helperBin, ['--read-cursor-safe-storage'], '', 2000, { env: helperEnv });
         if (res.ok && res.stdout.trim()) {
@@ -1387,7 +1550,7 @@ export function parseCursorQuotaSummary(
 
 export async function fetchCursorQuota(
   nowMs = Date.now(),
-  { allowNetwork = true, cursorCookie = null, safeStoragePasswords = [] } = {}
+  { allowNetwork = true, cursorCookie = null, safeStoragePasswords = [], stateDir = undefined } = {}
 ) {
   let accountEmail = null;
   let planTitle = null;
@@ -1398,6 +1561,7 @@ export async function fetchCursorQuota(
     cursorCookie,
     safeStoragePasswords,
     allowSilentKeychain: allowNetwork,
+    stateDir,
   });
 
   if (dbMeta) {
@@ -2126,6 +2290,7 @@ export async function fetchClaudeQuota(
     safeStoragePasswords = [],
     cliCredentialsList = [],
     homeDir = homedir(),
+    stateDir = undefined,
     claudeAppSupportDir = null,
     claudeApiBaseUrl = 'https://api.anthropic.com',
     claudeWebBaseUrl = 'https://claude.ai',
@@ -2227,7 +2392,7 @@ export async function fetchClaudeQuota(
   ) {
     const helperBin = resolveAppHelperBin();
     if (helperBin) {
-      const tok = readDaemonToken();
+      const tok = readDaemonToken(stateDir);
       const helperEnv = tok ? { ...process.env, AI_TURN_METER_HELPER_TOKEN: tok } : process.env;
       const res = await runProcessWithStdin(helperBin, ['--read-claude-credentials'], '', 2000, { env: helperEnv });
       if (res.ok && res.stdout.trim()) {
@@ -2613,6 +2778,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
   const antigravity = raw?.antigravity || emptySnap;
   const cursor = raw?.cursor || emptySnap;
   const codebuddy = raw?.codebuddy || emptySnap;
+  const devin = raw?.devin || emptySnap;
 
   const overviewWindows = [];
   if (isEnabled('codex') && codex.quotaWindows.length > 0) {
@@ -2658,6 +2824,20 @@ export function assembleAllQuotas(raw, enabledTools = null) {
       subtitle: curSub || null,
     });
   }
+  if (isEnabled('devin') && devin.quotaWindows.length > 0) {
+    const dDaily = devin.quotaWindows.find((w) => w.id === 'devin-daily') || devin.quotaWindows[0];
+    const dWeekly = devin.quotaWindows.find((w) => w.id === 'devin-weekly' && w.id !== dDaily.id);
+    const { group: _dg, windowKind: _dwk, ...baseDevin } = dDaily;
+    const dSub = [dDaily.subtitle, dWeekly ? `每周 ${Math.round(dWeekly.remainingPct)}%` : null]
+      .filter(Boolean)
+      .join(' · ');
+    overviewWindows.push({
+      ...baseDevin,
+      id: 'overview-devin',
+      title: 'Devin',
+      subtitle: dSub || null,
+    });
+  }
   if (isEnabled('antigravity') && antigravity.quotaWindows.length > 0) {
     const g5h =
       antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-5h') ||
@@ -2687,6 +2867,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
     isEnabled('antigravity') ? antigravity : null,
     isEnabled('cursor') ? cursor : null,
     isEnabled('codebuddy') ? codebuddy : null,
+    isEnabled('devin') ? devin : null,
   ].filter((q) => q && q.accountEmail).length;
 
   const all = {
@@ -2696,7 +2877,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
     resetCreditsText: isEnabled('codex') ? codex.resetCreditsText : null,
   };
 
-  return { all, codex, claude, antigravity, cursor, codebuddy };
+  return { all, codex, claude, antigravity, cursor, codebuddy, devin };
 }
 
 function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
@@ -2723,8 +2904,8 @@ function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
     }
     return prev.snapshot;
   }
-  if (toolKey === 'cursor' && prev?.cookieKey === cookieKey && fresh?._errorKind === 'unauthorized') {
-    lastGoodByTool.cursor = null;
+  if ((toolKey === 'cursor' || toolKey === 'claude') && prev?.cookieKey === cookieKey && fresh?._errorKind === 'unauthorized') {
+    lastGoodByTool[toolKey] = null;
   }
   return fresh;
 }
@@ -2741,11 +2922,12 @@ export async function getAllQuotas(
     claudeSafeStoragePasswords = [],
     claudeCliCredentials = [],
     enabledTools = null,
+    stateDir = undefined,
     _fetchers = null,
   } = {}
 ) {
   const isEnabled = (k) => !enabledTools || enabledTools[k] !== false;
-  const enabledKey = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy']
+  const enabledKey = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy', 'devin']
     .map((k) => (isEnabled(k) ? '1' : '0'))
     .join('');
   const hashSecret = (v) =>
@@ -2761,7 +2943,7 @@ export async function getAllQuotas(
           .digest('hex')
           .slice(0, 16)
       : '';
-  const cacheKey = `${cookieKey}|${claudeCookieKey}|${claudeProxyKey}|${claudeQuotaKey}|${claudeCredsKey}|${enabledKey}`;
+  const cacheKey = `${allowNetwork ? '1' : '0'}|${cookieKey}|${claudeCookieKey}|${claudeProxyKey}|${claudeQuotaKey}|${claudeCredsKey}|${enabledKey}`;
 
   if (!forceRefresh && cachedResult && cachedCacheKey === cacheKey && nowMs - cachedAtMs < cachedTtlMs) {
     return assembleAllQuotas(cachedResult, enabledTools);
@@ -2791,6 +2973,7 @@ export async function getAllQuotas(
   const runAntigravity = _fetchers?.antigravity || fetchAntigravityQuota;
   const runCursor = _fetchers?.cursor || fetchCursorQuota;
   const runCodeBuddy = _fetchers?.codebuddy || fetchCodeBuddyQuota;
+  const runDevin = _fetchers?.devin || fetchDevinQuota;
 
   let p;
   p = (async () => {
@@ -2804,11 +2987,13 @@ export async function getAllQuotas(
             claudeProxyUrl,
             safeStoragePasswords: claudeSafeStoragePasswords,
             cliCredentialsList: claudeCliCredentials,
+            stateDir,
           })
         : Promise.resolve(isEnabled('claude') ? claudeOfflineSnap() : emptySnap()),
       isEnabled('antigravity') ? runAntigravity(nowMs) : Promise.resolve(emptySnap()),
-      isEnabled('cursor') ? runCursor(nowMs, { allowNetwork, cursorCookie }) : Promise.resolve(emptySnap()),
+      isEnabled('cursor') ? runCursor(nowMs, { allowNetwork, cursorCookie, stateDir }) : Promise.resolve(emptySnap()),
     ]);
+    const devinRaw = isEnabled('devin') ? await runDevin(nowMs) : emptySnap();
     const codebuddy = isEnabled('codebuddy') ? runCodeBuddy() : emptySnap();
     const codex = isEnabled('codex') ? reconcileWithStaleGrace('codex', codexRaw, nowMs) : emptySnap();
     if (!shouldProbeClaudeQuota) {
@@ -2823,15 +3008,17 @@ export async function getAllQuotas(
       ? reconcileWithStaleGrace('antigravity', antigravityRaw, nowMs)
       : emptySnap();
     const cursor = isEnabled('cursor') ? reconcileWithStaleGrace('cursor', cursorRaw, nowMs, cookieKey) : emptySnap();
+    const devin = isEnabled('devin') ? reconcileWithStaleGrace('devin', devinRaw, nowMs) : emptySnap();
 
     const anyTransientFailure = Boolean(
       (isEnabled('codex') && codexRaw?._errorKind === 'network' && !codexRaw.quotaWindows?.length) ||
         (shouldProbeClaudeQuota && claudeRaw?._errorKind === 'network' && !claudeRaw.quotaWindows?.length) ||
         (isEnabled('antigravity') && antigravityRaw?._errorKind === 'network' && !antigravityRaw.quotaWindows?.length) ||
-        (isEnabled('cursor') && (cursorRaw?._errorKind === 'network' || cursorRaw?._httpStatus >= 500) && !cursorRaw.quotaWindows?.length)
+        (isEnabled('cursor') && (cursorRaw?._errorKind === 'network' || cursorRaw?._httpStatus >= 500) && !cursorRaw.quotaWindows?.length) ||
+        (isEnabled('devin') && devinRaw?._errorKind === 'network' && !devinRaw.quotaWindows?.length)
     );
 
-    const raw = { codex, claude, antigravity, cursor, codebuddy };
+    const raw = { codex, claude, antigravity, cursor, codebuddy, devin };
     if (reqSeq === quotaRequestSeq && inflightCacheKey === reqCacheKey) {
       cachedTtlMs = anyTransientFailure ? ERROR_RETRY_TTL_MS : CACHE_TTL_MS;
       cachedResult = raw;

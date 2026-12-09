@@ -42,6 +42,7 @@ import {
   extractOAuthTokensFromClaudeConfig,
   fetchAntigravityQuota,
   fetchClaudeQuota,
+  fetchCodexQuota,
   formatClaudePlan,
   getAllQuotas,
   normalizeClaudeCookieInput,
@@ -2072,5 +2073,77 @@ test('ClaudeCodeAdapter counts advisor_message iterations, separates requestless
     s2.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('fetchCodexQuota refuses non-official chatgpt_base_url, and getAllQuotas separates allowNetwork cache & clears unauthorized claude lastGood', async () => {
+  const prevCodexHome = process.env.CODEX_HOME;
+  const tmpCodex = mkdtempSync(join(tmpdir(), 'atm-codex-host-'));
+  process.env.CODEX_HOME = tmpCodex;
+  try {
+    writeFileSync(join(tmpCodex, 'config.toml'), 'chatgpt_base_url = "https://evil.relay.example"\n');
+    writeFileSync(
+      join(tmpCodex, 'auth.json'),
+      JSON.stringify({ tokens: { access_token: 'secret-oauth-tok', account_id: 'acct-1' } })
+    );
+    let sentCalls = 0;
+    await fetchCodexQuota(Date.now(), {
+      allowNetwork: true,
+      fetchImpl: async () => {
+        sentCalls += 1;
+        throw new Error('must not transmit OAuth token to unofficial chatgpt_base_url');
+      },
+    });
+    assert.equal(sentCalls, 0);
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    rmSync(tmpCodex, { recursive: true, force: true });
+  }
+
+  resetQuotaCacheForTests();
+  let claudePhase = 0;
+  const fetchers = {
+    codex: async () => ({ accountEmail: null, planTitle: null, quotaWindows: [], resetCreditsText: null }),
+    antigravity: async () => ({ accountEmail: null, planTitle: null, quotaWindows: [], resetCreditsText: null }),
+    cursor: async (_now, { allowNetwork }) => ({
+      accountEmail: null,
+      planTitle: allowNetwork ? 'Pro' : null,
+      quotaWindows: allowNetwork ? [{ id: 'c', title: 'Cursor', remainingPct: 77 }] : [],
+      resetCreditsText: null,
+    }),
+    codebuddy: () => ({ accountEmail: null, planTitle: null, quotaWindows: [], resetCreditsText: null }),
+    claude: async (_now, { allowNetwork }) => {
+      if (!allowNetwork) return { accountEmail: null, planTitle: null, quotaWindows: [], resetCreditsText: null };
+      if (claudePhase === 0) {
+        return { accountEmail: 'a@example.com', planTitle: 'Max', quotaWindows: [{ id: '5h', title: '5h', remainingPct: 60 }], resetCreditsText: null };
+      }
+      if (claudePhase === 1) {
+        return { accountEmail: 'a@example.com', planTitle: null, quotaWindows: [], resetCreditsText: null, _ok: false, _errorKind: 'unauthorized' };
+      }
+      return { accountEmail: 'a@example.com', planTitle: null, quotaWindows: [], resetCreditsText: null, _ok: false, _errorKind: 'network' };
+    },
+  };
+
+  try {
+    const now = Date.now();
+    // Offline call must not poison subsequent allowNetwork: true call
+    const offline = await getAllQuotas(now, { allowNetwork: false, claudeQuotaEnabled: true, _fetchers: fetchers });
+    assert.equal(offline.cursor.quotaWindows.length, 0);
+
+    const online = await getAllQuotas(now + 100, { allowNetwork: true, claudeQuotaEnabled: true, _fetchers: fetchers });
+    assert.equal(online.cursor.quotaWindows.length, 1);
+    assert.equal(online.claude.quotaWindows.length, 1);
+
+    // Claude unauthorized clears lastGood so subsequent transient network error does not resurrect stale quota
+    claudePhase = 1;
+    const unauth = await getAllQuotas(now + 200, { forceRefresh: true, allowNetwork: true, claudeQuotaEnabled: true, _fetchers: fetchers });
+    assert.equal(unauth.claude.quotaWindows.length, 0);
+
+    claudePhase = 2;
+    const netErr = await getAllQuotas(now + 300, { forceRefresh: true, allowNetwork: true, claudeQuotaEnabled: true, _fetchers: fetchers });
+    assert.equal(netErr.claude.quotaWindows.length, 0);
+  } finally {
+    resetQuotaCacheForTests();
   }
 });

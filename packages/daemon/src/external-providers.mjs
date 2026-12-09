@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { promisify } from 'node:util';
 import { httpRequestJson, httpRequestRaw } from './net.mjs';
 import { computeQuotaWindow, formatDurationZh } from './quota.mjs';
@@ -623,6 +624,13 @@ function buildOverviewWindow(meta, card) {
   };
 }
 
+function serializeRpcError(err) {
+  return {
+    message: err?.message ? String(err.message) : String(err || '插件宿主回调失败'),
+    name: err?.name ? String(err.name) : 'Error',
+  };
+}
+
 async function runWithTimeout(promise, timeoutMs, label) {
   let timer = null;
   try {
@@ -637,6 +645,172 @@ async function runWithTimeout(promise, timeoutMs, label) {
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+class PluginWorkerClient {
+  constructor(filePath) {
+    this.filePath = filePath;
+    this.closed = false;
+    this.nextRequestId = 1;
+    this.pendingRequests = new Map();
+    this.worker = new Worker(new URL('./external-provider-worker.mjs', import.meta.url), {
+      workerData: {
+        fileUrl: pathToFileURL(filePath).toString(),
+      },
+    });
+    this.readyPromise = new Promise((resolve, reject) => {
+      this._resolveReady = resolve;
+      this._rejectReady = reject;
+    });
+    // Import failures are reported to the active inspect/load call; avoid treating the shared
+    // ready promise itself as an unhandled rejection before that caller attaches.
+    this.readyPromise.catch(() => {});
+    this.worker.on('message', (msg) => this._handleMessage(msg));
+    this.worker.on('error', (err) => this._failAll(err));
+    this.worker.on('exit', (code) => {
+      if (!this.closed) {
+        this._failAll(new Error(`插件 worker 异常退出 (${code})`));
+      }
+    });
+    this.worker.unref?.();
+  }
+
+  _handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'ready') {
+      if (msg.ok) {
+        this._resolveReady();
+      } else {
+        const err = new Error(msg.error?.message || '插件加载失败');
+        err.name = msg.error?.name || 'Error';
+        this._rejectReady(err);
+      }
+      return;
+    }
+    if (msg.type === 'commandResult') {
+      const req = this.pendingRequests.get(msg.requestId);
+      if (!req) return;
+      if (msg.ok) {
+        this._finishRequest(req, null, msg.result);
+      } else {
+        const err = new Error(msg.error?.message || '插件执行失败');
+        err.name = msg.error?.name || 'Error';
+        this._finishRequest(req, err);
+      }
+      return;
+    }
+    if (msg.type !== 'rpc') return;
+    const req = this.pendingRequests.get(msg.requestId);
+    if (!req) return;
+    const respond = (ok, valueOrError) => {
+      try {
+        this.worker.postMessage({
+          type: 'rpcResult',
+          id: msg.id,
+          ok,
+          ...(ok ? { value: valueOrError } : { error: valueOrError }),
+        });
+      } catch (postErr) {
+        if (ok) {
+          try {
+            this.worker.postMessage({
+              type: 'rpcResult',
+              id: msg.id,
+              ok: false,
+              error: serializeRpcError(postErr),
+            });
+          } catch {}
+        }
+      }
+    };
+    Promise.resolve()
+      .then(() => {
+        const handler = req.rpcHandlers?.[msg.method];
+        if (typeof handler !== 'function') {
+          throw new Error(`未知插件宿主回调: ${String(msg.method || '')}`);
+        }
+        const args = Array.isArray(msg.args) ? msg.args : [];
+        return handler(...args);
+      })
+      .then((value) => respond(true, value))
+      .catch((err) => respond(false, serializeRpcError(err)));
+  }
+
+  _finishRequest(req, err, value = undefined, { fatal = false } = {}) {
+    if (!this.pendingRequests.has(req.requestId)) return;
+    this.pendingRequests.delete(req.requestId);
+    clearTimeout(req.timer);
+    if (fatal) {
+      this.close();
+    }
+    if (err) req.reject(err);
+    else req.resolve(value);
+  }
+
+  _failAll(err) {
+    if (this.closed) return;
+    this.closed = true;
+    Promise.resolve(this.worker.terminate()).catch(() => {});
+    for (const req of this.pendingRequests.values()) {
+      clearTimeout(req.timer);
+      req.reject(err);
+    }
+    this.pendingRequests.clear();
+    const readyErr = err instanceof Error ? err : new Error(String(err || '插件 worker 失败'));
+    this._rejectReady(readyErr);
+  }
+
+  request(type, payload = {}, { timeoutMs = 5000, label = 'plugin', rpcHandlers = null } = {}) {
+    if (this.closed) {
+      return Promise.reject(new Error(`插件 ${label} worker 已停止`));
+    }
+    const requestId = this.nextRequestId++;
+    return new Promise((resolve, reject) => {
+      const req = {
+        requestId,
+        resolve,
+        reject,
+        rpcHandlers,
+        timer: null,
+      };
+      this.pendingRequests.set(requestId, req);
+      req.timer = setTimeout(() => {
+        const action = type === 'inspect' ? '初始化检查超时' : '响应超时';
+        this._finishRequest(req, new Error(`插件 ${label} ${action} (${timeoutMs}ms)`), undefined, { fatal: true });
+      }, timeoutMs);
+      this.readyPromise.then(
+        () => {
+          if (!this.pendingRequests.has(requestId) || this.closed) return;
+          try {
+            this.worker.postMessage({ type, requestId, ...payload });
+          } catch (err) {
+            this._finishRequest(req, err);
+          }
+        },
+        (err) => this._finishRequest(req, err)
+      );
+    });
+  }
+
+  inspect({ timeoutMs = 5000, label = 'plugin' } = {}) {
+    return this.request('inspect', {}, { timeoutMs, label });
+  }
+
+  fetch(ctx, { timeoutMs = 8000, label = 'plugin', rpcHandlers = null } = {}) {
+    return this.request('fetch', { ctx }, { timeoutMs, label, rpcHandlers });
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    Promise.resolve(this.worker.terminate()).catch(() => {});
+    const err = new Error('插件 worker 已停止');
+    for (const req of this.pendingRequests.values()) {
+      clearTimeout(req.timer);
+      req.reject(err);
+    }
+    this.pendingRequests.clear();
   }
 }
 
@@ -831,7 +1005,7 @@ export class ExternalProviderRegistry {
     }
   }
 
-  setCredentials(key, payload, { merge = false } = {}) {
+  setCredentials(key, payload, { merge = false, bumpGeneration = true, clearCache = true } = {}) {
     if (!isExternalProviderKey(key)) {
       throw new Error('无效的插件标识');
     }
@@ -872,12 +1046,41 @@ export class ExternalProviderRegistry {
     }
     this.credentialsMap[key] = sanitized;
     this.persistCredentials();
-    this._bumpKeyGeneration(key);
-    this.resultCache.delete(key);
+    if (bumpGeneration) {
+      this._bumpKeyGeneration(key);
+    }
+    if (clearCache) {
+      this.resultCache.delete(key);
+    }
     return {
       hasCredentials: true,
       savedAtMs: sanitized.savedAtMs,
     };
+  }
+
+  _hasUsefulCardData(card) {
+    return (
+      card.quotaWindows.length > 0 ||
+      card.daily30.length > 0 ||
+      card.breakdowns.length > 0 ||
+      card.billingSummary.periodCost !== null ||
+      card.billingSummary.todayCost !== null
+    );
+  }
+
+  _closeWorkerClientForPath(filePath) {
+    const entry = this.moduleCache.get(filePath);
+    if (entry?.workerClient) {
+      entry.workerClient.close();
+      entry.workerClient = null;
+    }
+  }
+
+  _workerClientForEntry(entry) {
+    if (!entry.workerClient || entry.workerClient.closed) {
+      entry.workerClient = new PluginWorkerClient(entry.meta.filePath);
+    }
+    return entry.workerClient;
   }
 
   async resumeWebSession(key, payload, savedAtMs, isEnabled) {
@@ -890,18 +1093,50 @@ export class ExternalProviderRegistry {
     // A background refresh can update only the cookies previously supplied by interactive login.
     const allowed = new Set(previous.cookie.split(';').map(pair => pair.split('=', 1)[0].trim()));
     const cookies = Object.fromEntries(Object.entries(payload?.cookies || {}).filter(([k]) => allowed.has(k)));
-    const candidate = sanitizeCredentialsInput({ cookies, userAgent: previous.userAgent, origin: previous.origin });
+    const candidate = sanitizeCredentialsInput({
+      cookies,
+      userAgent: previous.userAgent,
+      origin: previous.origin,
+      ...(previous.storage ? { storage: previous.storage } : {}),
+      ...(previous.token ? { token: previous.token } : {}),
+      ...(previous.extra ? { extra: previous.extra } : {}),
+    });
     if (!candidate?.cookie) return false;
-    const result = await runWithTimeout(Promise.resolve().then(() => entry.plugin.fetch({
-      nowMs: Date.now(), forceRefresh: true, credentials: candidate,
-      saveCredentials: () => false, clearCredentials: () => false,
-      helpers: { httpRequestJson, httpRequestRaw, computeQuotaWindow, formatDurationZh },
-    })), entry.meta.timeoutMs, entry.meta.name);
-    if (result?.ok !== true || result.needsAuth || result.error) return false;
+    const result = await this._workerClientForEntry(entry).fetch(
+      {
+        nowMs: Date.now(),
+        forceRefresh: true,
+        credentials: candidate,
+      },
+      {
+        timeoutMs: entry.meta.timeoutMs,
+        label: entry.meta.name,
+        rpcHandlers: {
+          saveCredentials: () => false,
+          clearCredentials: () => false,
+          'helper:httpRequestJson': (...args) => httpRequestJson(...args),
+          'helper:httpRequestRaw': (...args) => httpRequestRaw(...args),
+          'helper:computeQuotaWindow': (...args) => computeQuotaWindow(...args),
+          'helper:formatDurationZh': (...args) => formatDurationZh(...args),
+        },
+      }
+    );
+    if (!result || typeof result !== 'object' || result.ok === false || result.needsAuth || result.error) return false;
     const priorAccount = this.resultCache.get(key)?.lastGoodCard?.accountEmail;
     if (priorAccount && (result.account ?? result.accountEmail) !== priorAccount) return false;
     if (this.credentialsMap[key] !== previous || this.moduleCache.get(entry.meta.filePath) !== entry || !isEnabled()) return false;
     this.setCredentials(key, candidate);
+    const now = Date.now();
+    const card = buildNormalizedCard(entry.meta, result, { nowMs: now });
+    const hasUsefulData = this._hasUsefulCardData(card);
+    this.resultCache.set(key, {
+      fetchedAtMs: now,
+      card,
+      ok: true,
+      error: null,
+      lastGoodCard: hasUsefulData ? card : null,
+      lastGoodAtMs: hasUsefulData ? now : 0,
+    });
     return true;
   }
 
@@ -918,8 +1153,15 @@ export class ExternalProviderRegistry {
   }
 
   clearCaches() {
+    for (const entry of this.moduleCache.values()) {
+      entry?.workerClient?.close();
+    }
     this.moduleCache.clear();
     this.resultCache.clear();
+  }
+
+  close() {
+    this.clearCaches();
   }
 
   async importPluginSource({ fileName, content }) {
@@ -1031,6 +1273,7 @@ export class ExternalProviderRegistry {
       this._bumpKeyGeneration(prevKey);
       this.resultCache.delete(prevKey);
     }
+    this._closeWorkerClientForPath(targetPath);
     this.moduleCache.delete(targetPath);
     this.resultCache.delete(parsed.meta.key);
     return {
@@ -1070,6 +1313,7 @@ export class ExternalProviderRegistry {
       resolvedKey = cached?.meta?.key || null;
     }
 
+    this._closeWorkerClientForPath(fullPath);
     unlinkSync(fullPath);
     this.moduleCache.delete(fullPath);
     if (resolvedKey) {
@@ -1126,6 +1370,7 @@ export class ExternalProviderRegistry {
       const activePaths = new Set(files.map((f) => f.filePath));
       for (const cachedPath of this.moduleCache.keys()) {
         if (!activePaths.has(cachedPath)) {
+          this._closeWorkerClientForPath(cachedPath);
           this.moduleCache.delete(cachedPath);
         }
       }
@@ -1139,24 +1384,39 @@ export class ExternalProviderRegistry {
         let entry = cached;
 
         if (!entry || entry.mtimeMs !== f.mtimeMs || entry.sizeBytes !== f.sizeBytes) {
+          let workerClient = null;
           try {
-            const url = `${pathToFileURL(f.filePath).href}?v=${Math.round(f.mtimeMs)}-${f.sizeBytes}`;
-            const mod = await import(url);
-            const parsed = parseLoadedPluginModule(mod, {
+            if (cached?.workerClient) {
+              cached.workerClient.close();
+            }
+            workerClient = new PluginWorkerClient(f.filePath);
+            const inspected = await workerClient.inspect({ label: stem });
+            const syntheticMod = {
+              default: {
+                ...inspected,
+                fetch: inspected?.hasFetch ? () => ({}) : undefined,
+              },
+            };
+            const parsed = parseLoadedPluginModule(syntheticMod, {
               stem,
               fileName: f.fileName,
               filePath: f.filePath,
             });
+            if (parsed.plugin?.fetch) {
+              parsed.plugin.fetch.__atmWorkerPlaceholder = true;
+            }
             entry = {
               mtimeMs: f.mtimeMs,
               sizeBytes: f.sizeBytes,
               plugin: parsed.plugin,
               meta: parsed.meta,
               loadError: null,
+              workerClient,
             };
             // Invalidate previous runtime result when plugin source changed
             this.resultCache.delete(parsed.meta.key);
           } catch (err) {
+            workerClient?.close();
             const fallbackSlug = sanitizeSlug(stem, 'plugin') || `plugin-${loaded.length + 1}`;
             entry = {
               mtimeMs: f.mtimeMs,
@@ -1179,6 +1439,7 @@ export class ExternalProviderRegistry {
                 timeoutMs: DEFAULT_TIMEOUT_MS,
               },
               loadError: err?.message ? String(err.message) : '插件加载失败',
+              workerClient: null,
             };
           }
           this.moduleCache.set(f.filePath, entry);
@@ -1256,41 +1517,65 @@ export class ExternalProviderRegistry {
     let p;
     p = (async () => {
       try {
-        const ctx = {
-          nowMs,
-          forceRefresh,
-          credentials: this.getCredentials(meta.key),
-          saveCredentials: (patch) => {
-            if (!isSameGen()) return false;
-            const clean = sanitizeCredentialsInput(patch);
-            if (!clean) return false;
-            this.setCredentials(meta.key, clean, { merge: true });
-            return true;
-          },
-          clearCredentials: () => this.clearCredentials(meta.key),
-          helpers: {
-            httpRequestJson,
-            httpRequestRaw,
-            computeQuotaWindow,
-            formatDurationZh,
-          },
+        const saveCredentials = (patch) => {
+          if (!isSameGen()) return false;
+          const clean = sanitizeCredentialsInput(patch);
+          if (!clean) return false;
+          this.setCredentials(meta.key, clean, {
+            merge: true,
+            bumpGeneration: false,
+            clearCache: false,
+          });
+          return true;
         };
-        const raw = await runWithTimeout(
-          Promise.resolve().then(() => plugin.fetch(ctx)),
-          meta.timeoutMs,
-          meta.name
-        );
+        const clearCredentials = () => this.clearCredentials(meta.key);
+        const useDirectPlugin =
+          typeof plugin?.fetch === 'function' && plugin.fetch.__atmWorkerPlaceholder !== true;
+        const raw = useDirectPlugin
+          ? await runWithTimeout(
+              Promise.resolve().then(() =>
+                plugin.fetch({
+                  nowMs,
+                  forceRefresh,
+                  credentials: this.getCredentials(meta.key),
+                  saveCredentials,
+                  clearCredentials,
+                  helpers: {
+                    httpRequestJson,
+                    httpRequestRaw,
+                    computeQuotaWindow,
+                    formatDurationZh,
+                  },
+                })
+              ),
+              meta.timeoutMs,
+              meta.name
+            )
+          : await this._workerClientForEntry(entry).fetch(
+              {
+                nowMs,
+                forceRefresh,
+                credentials: this.getCredentials(meta.key),
+              },
+              {
+                timeoutMs: meta.timeoutMs,
+                label: meta.name,
+                rpcHandlers: {
+                  saveCredentials,
+                  clearCredentials,
+                  'helper:httpRequestJson': (...args) => httpRequestJson(...args),
+                  'helper:httpRequestRaw': (...args) => httpRequestRaw(...args),
+                  'helper:computeQuotaWindow': (...args) => computeQuotaWindow(...args),
+                  'helper:formatDurationZh': (...args) => formatDurationZh(...args),
+                },
+              }
+            );
         const card = buildNormalizedCard(meta, raw, { nowMs });
         const ok = raw?.ok !== false;
         const errMsg =
           typeof raw?.error === 'string' && raw.error.trim() ? raw.error.trim() : null;
         const prev = this.resultCache.get(meta.key);
-        const hasUsefulData =
-          card.quotaWindows.length > 0 ||
-          card.daily30.length > 0 ||
-          card.breakdowns.length > 0 ||
-          card.billingSummary.periodCost !== null ||
-          card.billingSummary.todayCost !== null;
+        const hasUsefulData = this._hasUsefulCardData(card);
 
         if (this.inflight.get(meta.key) === p && isSameGen()) {
           this.resultCache.set(meta.key, {
