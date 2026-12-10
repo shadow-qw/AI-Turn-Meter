@@ -80,7 +80,7 @@ if (
     logLine(`[ai-turn-meter] mem rss=${Math.round(mem.rss / 1048576)}MB heap=${Math.round(mem.heapUsed / 1048576)}MB ext=${Math.round(mem.external / 1048576)}MB`);
   }, 15 * 60 * 1000).unref();
 
-  const meter = createMeterServer({ port });
+  const meter = createMeterServer({ port, pricingFeed: true });
 
   let fatalHandled = false;
   function handleServerError(err) {
