@@ -36,6 +36,15 @@ function messageMeta(msg) {
   return msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
 }
 
+// Rows flow through several grouping passes; parse each blob at most once and let
+// extraction drop the raw string early so large sessions do not linger in memory.
+function getMsg(row) {
+  if (row._msg !== undefined) return row._msg;
+  const msg = getMsg(row);
+  row._msg = msg;
+  return msg;
+}
+
 function inferenceFromNode(row, msg) {
   const md = messageMeta(msg);
   const metrics = md.metrics && typeof md.metrics === 'object' ? md.metrics : null;
@@ -86,7 +95,7 @@ function finalizeDevinTurn(session, userNode, turnNodes, ordinal, idPrefix = 'u'
   const calls = [];
   const seenRequests = new Set();
   for (const row of turnNodes) {
-    const msg = parseJsonObject(row.chat_message);
+    const msg = getMsg(row);
     if (!msg || msg.role !== 'assistant') continue;
     const call = inferenceFromNode(row, msg);
     if (!call) continue;
@@ -97,7 +106,7 @@ function finalizeDevinTurn(session, userNode, turnNodes, ordinal, idPrefix = 'u'
   }
   if (calls.length === 0) return null;
 
-  const userMsg = parseJsonObject(userNode.chat_message) || {};
+  const userMsg = getMsg(userNode) || {};
   const userStartedAtMs = unixToMs(userNode.created_at);
   const first = calls[0];
   const last = calls[calls.length - 1];
@@ -231,7 +240,7 @@ export function parseDevinSessionRows(session, nodeRows) {
   for (const row of sorted) {
     const id = Number(row.node_id);
     byId.set(id, row);
-    const msg = parseJsonObject(row.chat_message);
+    const msg = getMsg(row);
     if (!msg) continue;
     const md = messageMeta(msg);
     if (msg.role === 'user' && (md.is_user_input === true || md.is_user_input === 1)) {
@@ -300,7 +309,7 @@ export function parseDevinSessionRows(session, nodeRows) {
       if (seg && chainIds.has(id)) seg.onChainInput = true;
       continue;
     }
-    const msg = parseJsonObject(row.chat_message);
+    const msg = getMsg(row);
     if (!msg) continue;
     if (inferenceFromNode(row, msg)) {
       const md = messageMeta(msg);
@@ -346,7 +355,7 @@ export function parseDevinSessionRows(session, nodeRows) {
   return turns;
 }
 
-export function parseDevinSessionsDatabase(db, { maxRecentSessions = Infinity } = {}) {
+export function parseDevinSessionsDatabase(db, { maxRecentSessions = Infinity, cache = null } = {}) {
   let sessionRows = db
     .prepare(
       `SELECT id, working_directory, model, main_chain_id, created_at, last_activity_at
@@ -356,17 +365,171 @@ export function parseDevinSessionsDatabase(db, { maxRecentSessions = Infinity } 
   if (Number.isFinite(maxRecentSessions)) sessionRows = sessionRows.slice(0, maxRecentSessions);
   const nodeStmt = db.prepare(
     `SELECT node_id, parent_node_id, created_at, chat_message
+     FROM message_nodes WHERE session_id = ? AND node_id = ?`
+  );
+  const metaStmt = db.prepare(
+    `SELECT node_id, parent_node_id, created_at,
+       CASE WHEN json_valid(chat_message)
+         THEN json_extract(chat_message, '$.metadata.is_user_input') END AS is_input,
+       CASE WHEN json_valid(chat_message)
+         THEN json_extract(chat_message, '$.metadata.metrics.output_tokens') END AS out_tok,
+       CASE WHEN json_valid(chat_message)
+         THEN json_extract(chat_message, '$.metadata.metrics.input_tokens') END AS in_tok
      FROM message_nodes WHERE session_id = ? ORDER BY node_id ASC`
+  );
+  const probeStmt = db.prepare(
+    'SELECT COUNT(*) AS n, MAX(node_id) AS maxId FROM message_nodes WHERE session_id = ?'
   );
   const turns = [];
   for (const session of sessionRows) {
     try {
-      turns.push(...parseDevinSessionRows(session, nodeStmt.all(session.id)));
+      // Session-level memoization: message rows are effectively immutable (re-anchored
+      // snapshots arrive as new node ids), so an unchanged row count + max id + main
+      // chain means the derived turns are still exact and the whole session can be
+      // skipped without reading a single blob.
+      let version = null;
+      if (cache) {
+        const probe = probeStmt.get(session.id);
+        version = `${probe?.n ?? 0}:${probe?.maxId ?? 0}:${session.main_chain_id}`;
+        const hit = cache.sessions.get(session.id);
+        if (hit && hit.version === version) {
+          cache.sessions.delete(session.id);
+          cache.sessions.set(session.id, hit);
+          turns.push(...hit.turns);
+          continue;
+        }
+      }
+      const rows = readCompactNodeRows(metaStmt, nodeStmt, session.id, cache?.rows ?? null);
+      const sessionTurns = parseDevinSessionRows(session, rows);
+      if (cache) {
+        cache.sessions.set(session.id, { version, turns: sessionTurns });
+        if (cache.sessions.size > 1000) {
+          const excess = cache.sessions.size - 1000;
+          let i = 0;
+          for (const key of cache.sessions.keys()) {
+            if (i >= excess) break;
+            cache.sessions.delete(key);
+            i += 1;
+          }
+        }
+      }
+      turns.push(...sessionTurns);
     } catch {
       // Ignore malformed sessions; a single corrupt JSON blob must not block ingestion.
     }
   }
   return turns;
+}
+
+export function createDevinParseCache() {
+  return { sessions: new Map(), rows: new Map() };
+}
+
+// Stream rows instead of materializing the whole session at once: a busy sessions.db
+// easily reaches hundreds of MB, and V8 does not return transient scan garbage to the
+// OS on macOS. Rows that can never influence grouping (no user-input marker, no metrics)
+// keep only their structural fields; relevant rows are parsed exactly once and oversized
+// assistant content is truncated well beyond what reply previews can consume.
+const CONTENT_KEEP_CHARS = 600;
+const ROW_CACHE_CAP = 25000;
+
+function cachePut(rowsCache, key, value) {
+  rowsCache.set(key, value);
+  if (rowsCache.size > ROW_CACHE_CAP) {
+    const excess = rowsCache.size - ROW_CACHE_CAP;
+    let i = 0;
+    for (const k of rowsCache.keys()) {
+      if (i >= excess) break;
+      rowsCache.delete(k);
+      i += 1;
+    }
+  }
+}
+
+// Keep only the fields the grouping/usage logic reads. A full JSON.parse of an 11 KB
+// blob easily triples in heap object overhead, and devin metadata carries telemetry and
+// extension payloads this parser never looks at; retaining them per-row would defeat
+// the cache entirely.
+function compactMessage(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const md = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : null;
+  const metrics = md?.metrics && typeof md.metrics === 'object' ? md.metrics : null;
+  let content = typeof msg.content === 'string' ? msg.content : null;
+  if (content !== null && content.length > CONTENT_KEEP_CHARS) {
+    content = content.slice(0, CONTENT_KEEP_CHARS);
+  }
+  return {
+    role: typeof msg.role === 'string' ? msg.role : null,
+    message_id: typeof msg.message_id === 'string' ? msg.message_id : null,
+    content,
+    metadata: {
+      is_user_input: md?.is_user_input ?? null,
+      request_id: typeof md?.request_id === 'string' ? md.request_id : null,
+      started_generation_at: md?.started_generation_at ?? null,
+      created_at: md?.created_at ?? null,
+      generation_model: typeof md?.generation_model === 'string' ? md.generation_model : null,
+      finish_reason: typeof md?.finish_reason === 'string' ? md.finish_reason : null,
+      metrics: metrics
+        ? {
+            output_tokens: metrics.output_tokens ?? null,
+            input_tokens: metrics.input_tokens ?? null,
+            cache_read_tokens: metrics.cache_read_tokens ?? null,
+            cache_creation_tokens: metrics.cache_creation_tokens ?? null,
+            total_time_ms: metrics.total_time_ms ?? null,
+            ttft_ms: metrics.ttft_ms ?? null,
+          }
+        : null,
+    },
+  };
+}
+
+// Stream only structural columns first; blobs are fetched row-by-row solely for cache
+// misses. Blob bytes dominate scan memory (a busy sessions.db holds hundreds of MB) and
+// V8 does not return transient scan garbage to the OS on macOS, so unchanged rows must
+// never re-enter the JS heap. Cached entries are compact parses (or null for rows that
+// cannot influence grouping); fresh blobs are parsed exactly once, truncated far beyond
+// what reply previews consume, and the raw string is dropped immediately.
+function readCompactNodeRows(metaStmt, nodeStmt, sessionId, rowsCache = null) {
+  const rows = [];
+  const metaRows =
+    typeof metaStmt.iterate === 'function'
+      ? metaStmt.iterate(sessionId)
+      : metaStmt.all(sessionId);
+  for (const meta of metaRows) {
+    const row = {
+      node_id: meta.node_id,
+      parent_node_id: meta.parent_node_id,
+      created_at: meta.created_at,
+      chat_message: null,
+      _msg: null,
+    };
+    const cacheKey = `${sessionId}:${meta.node_id}`;
+    const hit = rowsCache?.get(cacheKey);
+    if (hit !== undefined) {
+      row._msg = hit.msg;
+      if (rowsCache) {
+        rowsCache.delete(cacheKey);
+        rowsCache.set(cacheKey, hit);
+      }
+      rows.push(row);
+      continue;
+    }
+    // Classification happens inside SQLite (exact json_extract semantics, never a
+    // substring guess): rows that are neither user inputs nor usage-carrying inference
+    // messages cannot influence grouping, so their blobs never enter the JS heap at all.
+    const relevant =
+      meta.is_input === 1 || meta.is_input === true || meta.out_tok !== null || meta.in_tok !== null;
+    let msg = null;
+    if (relevant) {
+      const full = nodeStmt.get(sessionId, meta.node_id);
+      const blob = typeof full?.chat_message === 'string' ? full.chat_message : '';
+      if (blob !== '') msg = compactMessage(parseJsonObject(blob));
+    }
+    row._msg = msg;
+    if (rowsCache) cachePut(rowsCache, cacheKey, { msg });
+    rows.push(row);
+  }
+  return rows;
 }
 
 export function defaultDevinCliRoot() {
@@ -417,6 +580,7 @@ export class DevinAdapter {
     this._scanning = false;
     this._scanPromise = null;
     this._stopped = false;
+    this._parseCache = createDevinParseCache();
   }
 
   waitIdle() {
@@ -457,7 +621,7 @@ export class DevinAdapter {
         let turns = [];
         try {
           db = new DatabaseSync(this.dbPath, { readOnly: true });
-          turns = parseDevinSessionsDatabase(db, { maxRecentSessions });
+          turns = parseDevinSessionsDatabase(db, { maxRecentSessions, cache: this._parseCache });
         } catch (err) {
           this.lastScanError = err?.message || String(err);
           scanStats.filesFailed = 1;
