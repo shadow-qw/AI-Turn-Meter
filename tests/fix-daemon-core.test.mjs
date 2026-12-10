@@ -1141,12 +1141,12 @@ test('server: caches getSessionTitles (15s TTL / 3s forceRefresh guard), normali
     const sessionsAll = await (await fetch(`${base}/v1/sessions?tool=all&limit=20`)).json();
     assert.equal(sessionsAll.sessions.length, 2);
     const usageAll = await (await fetch(`${base}/v1/usage?days=7&tool=all`)).json();
-    assert.equal(usageAll.totals.turnCount, 3);
+    assert.equal(usageAll.totals.turnCount, 2); // grok-bot-default cloud turn excluded from statistics
     assert.equal(usageAll.tool, null);
     assert.equal(usageAll.pricing.version, getPricingDataMeta().version);
     assert.equal(usageAll.pricing.builtInModelCount, getPricingDataMeta().builtInModelCount);
     const receiptAll = await (await fetch(`${base}/v1/receipt?scope=day&date=2026-11-23&tool=all`)).json();
-    assert.equal(receiptAll.totals.turnCount, 3);
+    assert.equal(receiptAll.totals.turnCount, 2); // grok-bot automation excluded from receipt stats
     assert.equal(receiptAll.toolFilter, 'all');
     assert.equal(receiptAll.pricing.version, getPricingDataMeta().version);
 

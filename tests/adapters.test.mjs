@@ -2361,12 +2361,17 @@ test('CodexAdapter decompresses historical .jsonl.zst archives and syncCursorHis
     assert.equal(store.getMeta('cursor_history_sync_error_kind'), '');
 
     const usageAll = store.getUsageSummary({ days: 0, nowMs: hookTimeMs + 120_000 });
-    assert.equal(usageAll.cards.cursor.today.turnCount, 2); // hook + ev-grok (ev-dup skipped!)
-    assert.equal(usageAll.cards.cursor.days30.turnCount, 3); // + ev-hist
+    // grok-bot automation turns are excluded from statistics (raw history keeps them)
+    assert.equal(usageAll.cards.cursor.today.turnCount, 1); // hook only (ev-dup skipped, ev-grok stats-excluded)
+    assert.equal(usageAll.cards.cursor.days30.turnCount, 2); // + ev-hist
     assert.equal(usageAll.cards.cursor.latestTpsText, '50 tok/s'); // cloud event without TPS preserves hook TPS
     assert.equal(store.getMatchForIde({ tool: 'cursor' })?.turnUid, 'cursor:conv-hook:gen-1');
-    const histCost = usageAll.byModel.find((m) => m.model === 'grok-bot-default');
-    assert.equal(histCost?.estimatedCostUsd, 0.42);
+    assert.equal(usageAll.byModel.some((m) => m.model === 'grok-bot-default'), false);
+    // Raw ingestion is unaffected: the cloud event and its explicit cost survive in history search
+    const rawEv = store.searchTurns({ q: 'conv-bg', limit: 5 }).turns;
+    assert.equal(rawEv.length, 1);
+    assert.equal(rawEv[0].model, 'grok-bot-default');
+    assert.equal(Math.abs((rawEv[0].costUsd ?? rawEv[0].estimatedCostUsd ?? 0) - 0.42) < 1e-9, true);
   } finally {
     store.close();
   }

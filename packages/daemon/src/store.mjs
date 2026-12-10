@@ -112,6 +112,15 @@ function bucketsHaveNamedModel(buckets) {
   );
 }
 
+// Cursor Grok Bot automation traffic (grok-bot-default/cua/automation) is machine-generated
+// background churn rather than user-initiated usage; statistics exclude it while raw history
+// and search keep the full record.
+function isStatsExcludedModel(model) {
+  return typeof model === 'string' && model.toLowerCase().startsWith('grok-bot');
+}
+
+const STATS_MODEL_SQL = "(model IS NULL OR model NOT LIKE 'grok-bot%')";
+
 function createUsageAccumulator() {
   return {
     turnCount: 0,
@@ -2001,7 +2010,7 @@ export class TurnStore {
     const rows = this.db
       .prepare(
         `SELECT local_day, COALESCE(SUM(cost_usd_sum), 0) AS cost
-         FROM daily_rollup WHERE local_day >= ? GROUP BY local_day`
+         FROM daily_rollup WHERE local_day >= ? AND model NOT LIKE 'grok-bot%' GROUP BY local_day`
       )
       .all(weekStartKey);
     let todayCostUsd = 0;
@@ -2272,6 +2281,7 @@ export class TurnStore {
       clauses.push(`tool NOT IN (${disabledTools.map(() => '?').join(', ')})`);
       params.push(...disabledTools);
     }
+    clauses.push(STATS_MODEL_SQL);
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
 
     const scanLimit = parentEdgeCount > 0 ? Math.max(resolvedLimit * 40, 200) : resolvedLimit;
@@ -2352,7 +2362,7 @@ export class TurnStore {
             thinking_tokens, tps, reply_preview,
             cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
            FROM turns
-           WHERE ${pairClauses}
+           WHERE (${pairClauses}) AND (model IS NULL OR model NOT LIKE 'grok-bot%')
            ORDER BY completed_at_ms ASC, rowid ASC`
         )
         .all(...pairParams);
@@ -2477,7 +2487,7 @@ export class TurnStore {
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
              FROM daily_rollup
-             WHERE tool = ? AND local_day = ?`
+             WHERE tool = ? AND local_day = ? AND model NOT LIKE 'grok-bot%'`
           )
           .all(tool, todayKey)
       : this.db
@@ -2487,7 +2497,7 @@ export class TurnStore {
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
              FROM daily_rollup
-             WHERE local_day = ?`
+             WHERE local_day = ? AND model NOT LIKE 'grok-bot%'`
           )
           .all(todayKey);
     const rows =
@@ -2668,8 +2678,9 @@ export class TurnStore {
             .prepare(`SELECT * FROM daily_rollup WHERE local_day >= ? ORDER BY local_day ASC`)
             .all(sinceDayKey)
         : this.db.prepare(`SELECT * FROM daily_rollup ORDER BY local_day ASC`).all();
+    const statsRows = rollupRows.filter((r) => !isStatsExcludedModel(r.model));
     const rows =
-      !tool && enabledTools ? rollupRows.filter((r) => enabledTools[r.tool] !== false) : rollupRows;
+      !tool && enabledTools ? statsRows.filter((r) => enabledTools[r.tool] !== false) : statsRows;
 
     const totalsAcc = createUsageAccumulator();
     const todayAcc = createUsageAccumulator();
@@ -3261,9 +3272,10 @@ export class TurnStore {
       .prepare(`SELECT * FROM daily_rollup WHERE local_day >= ? ORDER BY local_day ASC`)
       .all(days30StartKey);
 
+    const statsRollupRows = rollupRows.filter((r) => !isStatsExcludedModel(r.model));
     const rollupsByTool = new Map(CARD_TOOL_KEYS.map((k) => [k, []]));
     const enabledRollups = [];
-    for (const r of rollupRows) {
+    for (const r of statsRollupRows) {
       if (rollupsByTool.has(r.tool)) rollupsByTool.get(r.tool).push(r);
       if (!enabledTools || enabledTools[r.tool] !== false) enabledRollups.push(r);
     }
@@ -3289,6 +3301,7 @@ export class TurnStore {
           COALESCE(SUM(CASE WHEN cached_cost_priced = 0 OR cached_cost_partial = 1 THEN 1 ELSE 0 END), 0) AS unpriced_turn_count
         FROM turns
         WHERE completed_at_ms >= ? AND completed_at_ms <= ?
+          AND (model IS NULL OR model NOT LIKE 'grok-bot%')
         GROUP BY tool, win_idx
         HAVING win_idx >= 0 AND win_idx < 4`
       )
@@ -3315,16 +3328,19 @@ export class TurnStore {
     const latestTpsStmt = this.db.prepare(
       `SELECT tool, host, completed_at_ms, tps, cache_read_tokens, total_input_tokens, rowid AS _rid
        FROM turns WHERE tool = ? AND completed_at_ms >= ? AND tps > 0
+         AND (model IS NULL OR model NOT LIKE 'grok-bot%')
        ORDER BY completed_at_ms DESC, rowid DESC LIMIT 1`
     );
     const latestLocalStmt = this.db.prepare(
       `SELECT tool, host, completed_at_ms, tps, cache_read_tokens, total_input_tokens, rowid AS _rid
        FROM turns WHERE tool = ? AND completed_at_ms >= ? AND host != 'cursor-cloud'
+         AND (model IS NULL OR model NOT LIKE 'grok-bot%')
        ORDER BY completed_at_ms DESC, rowid DESC LIMIT 1`
     );
     const latestFallbackStmt = this.db.prepare(
       `SELECT tool, host, completed_at_ms, tps, cache_read_tokens, total_input_tokens, rowid AS _rid
        FROM turns WHERE tool = ? AND completed_at_ms >= ?
+         AND (model IS NULL OR model NOT LIKE 'grok-bot%')
        ORDER BY completed_at_ms DESC, rowid DESC LIMIT 1`
     );
 
@@ -3448,6 +3464,7 @@ export class TurnStore {
                     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
              FROM turns
              WHERE tool = ? AND completed_at_ms >= ? AND completed_at_ms < ?
+               AND (model IS NULL OR model NOT LIKE 'grok-bot%')
              ORDER BY completed_at_ms ASC`
           )
           .all(tool, range.startMs, range.endMs)
@@ -3459,6 +3476,7 @@ export class TurnStore {
                     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
              FROM turns
              WHERE completed_at_ms >= ? AND completed_at_ms < ?
+               AND (model IS NULL OR model NOT LIKE 'grok-bot%')
              ORDER BY completed_at_ms ASC`
           )
           .all(range.startMs, range.endMs);
@@ -3600,7 +3618,7 @@ export class TurnStore {
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
              FROM daily_rollup
-             WHERE tool = ? AND local_day >= ?
+             WHERE tool = ? AND local_day >= ? AND model NOT LIKE 'grok-bot%'
              ORDER BY local_day DESC`
           )
           .all(tool, since90DayKey)
@@ -3611,7 +3629,7 @@ export class TurnStore {
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
              FROM daily_rollup
-             WHERE local_day >= ?
+             WHERE local_day >= ? AND model NOT LIKE 'grok-bot%'
              ORDER BY local_day DESC`
           )
           .all(since90DayKey);
@@ -3681,12 +3699,12 @@ export class TurnStore {
     const streakRows = tool
       ? this.db
           .prepare(
-            `SELECT DISTINCT local_day, tool FROM daily_rollup WHERE tool = ? AND local_day >= ? AND local_day <= ?`
+            `SELECT DISTINCT local_day, tool FROM daily_rollup WHERE tool = ? AND local_day >= ? AND local_day <= ? AND model NOT LIKE 'grok-bot%'`
           )
           .all(tool, streakStartDayKey, range.date)
       : this.db
           .prepare(
-            `SELECT DISTINCT local_day, tool FROM daily_rollup WHERE local_day >= ? AND local_day <= ?`
+            `SELECT DISTINCT local_day, tool FROM daily_rollup WHERE local_day >= ? AND local_day <= ? AND model NOT LIKE 'grok-bot%'`
           )
           .all(streakStartDayKey, range.date);
     const filteredStreakRows =
