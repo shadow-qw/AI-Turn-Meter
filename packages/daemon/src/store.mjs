@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -323,6 +323,14 @@ export class TurnStore {
       for (const suffix of ['-wal', '-shm']) {
         try { chmodSync(`${dbPath}${suffix}`, 0o600); } catch {}
       }
+      // Legacy migration backups (meter.db.pre-*.bak) hold the same turn data.
+      try {
+        for (const entry of readdirSync(dirname(dbPath))) {
+          if (entry.startsWith('meter.db') && (entry.endsWith('.bak') || entry.includes('.pre-'))) {
+            try { chmodSync(join(dirname(dbPath), entry), 0o600); } catch {}
+          }
+        }
+      } catch {}
     }
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');

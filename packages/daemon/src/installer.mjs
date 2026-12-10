@@ -584,6 +584,32 @@ function validateSshHost(host) {
   return cleanHost;
 }
 
+// Remote Cursor hooks fire-and-forget over the forwarded loopback port; whenever the
+// SSH session drops, every event in the gap is lost. The spooling hook stores failed
+// payloads as newline-delimited JSON and flushes oldest-first (bounded per invocation)
+// once the daemon is reachable again. The spool is size-capped so a permanently
+// unreachable daemon cannot grow it without bound.
+export function buildSpoolingHookCommand(port, { token = null } = {}) {
+  const safePort = validateSshPort(port);
+  const auth = typeof token === 'string' && /^[0-9a-f]+$/i.test(token.trim())
+    ? ` -H "X-ATM-Token: ${token.trim()}"`
+    : '';
+  const url = `http://127.0.0.1:${safePort}/v1/ingest/cursor-hook`;
+  const send = `printf %s "$l"|curl -fsS -m 1 -X POST -H "Content-Type: application/json"${auth} --data-binary @- "${url}" >/dev/null 2>&1`;
+  const sendCur = send.replace(/\$l/g, '$p');
+  return (
+    `sh -c 'p=$(cat);D="$HOME/.aitm-spool";S="$D/spool.ndjson";mkdir -p "$D" 2>/dev/null;` +
+    // A non-empty spool means earlier events are still pending: queue behind them so
+    // event ordering survives outages, then flush oldest-first in one pass.
+    `if [ -s "$S" ]; then printf "%s\\n" "$p">>"$S";` +
+    `T="$S.t";: >"$T";n=0;f=0;` +
+    `while IFS= read -r l;do if [ $f = 0 ]&&[ $n -lt 12 ]&&${send}; then n=$((n+1)); else printf "%s\\n" "$l">>"$T";f=1;fi;done<"$S";mv "$T" "$S";` +
+    ` elif ${sendCur}; then :;` +
+    ` else printf "%s\\n" "$p">>"$S";fi;` +
+    `[ -f "$S" ]&&[ "$(wc -c <"$S" 2>/dev/null||echo 0)" -gt 262144 ]&&tail -c 131072 "$S">"$S.t"&&mv "$S.t" "$S"'`
+  );
+}
+
 function validateSshPort(port) {
   const n = Number(port);
   if (!Number.isInteger(n) || n < 1 || n > 65535) {
@@ -594,9 +620,7 @@ function validateSshPort(port) {
 
 export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT, { token = null } = {}) {
   const safePort = validateSshPort(port);
-  const authPart = typeof token === 'string' && /^[0-9a-f]+$/i.test(token.trim())
-    ? ` -H "X-ATM-Token: ${token.trim()}"`
-    : '';
+  const command = buildSpoolingHookCommand(safePort, { token });
   return {
     version: 1,
     hooks: Object.fromEntries(
@@ -604,7 +628,7 @@ export function buildRemoteHooksConfig(port = DEFAULT_DAEMON_PORT, { token = nul
         ev,
         [
           {
-            command: `curl -fsS -m 1 -X POST -H "Content-Type: application/json"${authPart} --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true`,
+            command,
           },
         ],
       ])
@@ -687,21 +711,21 @@ export function applyLocalSshConfig(
 
 export function buildRemoteHookInstallCommand(port = DEFAULT_DAEMON_PORT, { token = null } = {}) {
   const safePort = validateSshPort(port);
-  const authPartPy = typeof token === 'string' && /^[0-9a-f]+$/i.test(token.trim())
-    ? ` -H \\"X-ATM-Token: ${token.trim()}\\"`
-    : '';
+  // The spooling one-liner mixes shell quote styles; base64 spares a escaping layer.
+  const hookCmd = buildSpoolingHookCommand(safePort, { token });
+  const cmdB64 = Buffer.from(hookCmd, 'utf8').toString('base64');
   const py = [
-    'import json,os',
+    'import json,os,base64',
     'p=os.path.expanduser("~/.cursor/hooks.json")',
     'os.makedirs(os.path.dirname(p),exist_ok=True)',
     'd=json.load(open(p)) if os.path.exists(p) else {}',
     'if not isinstance(d.get("version"),int): d["version"]=1',
     'h=d.setdefault("hooks",{})',
-    `cmd="curl -fsS -m 1 -X POST -H \\"Content-Type: application/json\\"${authPartPy} --data-binary @- http://127.0.0.1:${safePort}/v1/ingest/cursor-hook >/dev/null 2>&1 || true"`,
+    `cmd=base64.b64decode("${cmdB64}").decode()`,
     `evs=${JSON.stringify(CURSOR_EVENTS)}`,
     'for e in evs:',
     ' arr=h.get(e) if isinstance(h.get(e),list) else []',
-    ' arr=[x for x in arr if "cursor-hook" not in str((x or {}).get("command",""))]',
+    ' arr=[x for x in arr if "cursor-hook" not in str((x or {}).get("command","")) and "aitm-spool" not in str((x or {}).get("command",""))]',
     ' arr.append({"command":cmd})',
     ' h[e]=arr',
     'open(p,"w").write(json.dumps(d,indent=2)+"\\n")',
