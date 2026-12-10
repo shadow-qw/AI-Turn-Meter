@@ -2034,7 +2034,7 @@ export class TurnStore {
     );
   }
 
-  _getRecentTurnsInternal(limit = 20, tool = null, { excludeHosts = null, sessionId = null } = {}) {
+  _getRecentTurnsInternal(limit = 20, tool = null, { excludeHosts = null, sessionId = null, includeAutomation = false } = {}) {
     const excluded = Array.isArray(excludeHosts)
       ? excludeHosts.filter((h) => typeof h === 'string' && h.length > 0)
       : [];
@@ -2051,6 +2051,9 @@ export class TurnStore {
     if (excluded.length > 0) {
       clauses.push(`host NOT IN (${excluded.map(() => '?').join(', ')})`);
       params.push(...excluded);
+    }
+    if (includeAutomation !== true) {
+      clauses.push(STATS_MODEL_SQL);
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
@@ -2080,6 +2083,7 @@ export class TurnStore {
     toMs = null,
     limit = 50,
     cursor = null,
+    includeAutomation = false,
   } = {}) {
     const clauses = [];
     const params = [];
@@ -2116,6 +2120,9 @@ export class TurnStore {
         clauses.push('(completed_at_ms < ? OR (completed_at_ms = ? AND turn_uid < ?))');
         params.push(Math.trunc(cursorMs), Math.trunc(cursorMs), cursorUid);
       }
+    }
+    if (includeAutomation !== true) {
+      clauses.push(STATS_MODEL_SQL);
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const pageLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));

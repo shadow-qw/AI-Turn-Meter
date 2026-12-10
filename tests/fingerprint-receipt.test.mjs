@@ -680,8 +680,13 @@ test('getRecentTurns(excludeHosts) & CdpInlineInjector prevent cursor-cloud bill
       });
     }
 
-    const unfiltered = store.getRecentTurns(60, 'cursor');
+    const unfiltered = store.getRecentTurns(60, 'cursor', { includeAutomation: true });
     assert.equal(unfiltered.every((t) => t.host === 'cursor-cloud'), true);
+
+    // grok-bot automation turns are hidden by default even without host exclusion
+    const defaultFiltered = store.getRecentTurns(60, 'cursor');
+    assert.equal(defaultFiltered.length, 1);
+    assert.equal(defaultFiltered[0].host, 'cursor-ide');
 
     const ideOnly = store.getRecentTurns(60, 'cursor', { excludeHosts: ['cursor-cloud'] });
     assert.equal(ideOnly.length, 1);

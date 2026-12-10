@@ -2368,7 +2368,8 @@ test('CodexAdapter decompresses historical .jsonl.zst archives and syncCursorHis
     assert.equal(store.getMatchForIde({ tool: 'cursor' })?.turnUid, 'cursor:conv-hook:gen-1');
     assert.equal(usageAll.byModel.some((m) => m.model === 'grok-bot-default'), false);
     // Raw ingestion is unaffected: the cloud event and its explicit cost survive in history search
-    const rawEv = store.searchTurns({ q: 'conv-bg', limit: 5 }).turns;
+    const rawEv = store.searchTurns({ q: 'conv-bg', limit: 5, includeAutomation: true }).turns;
+    assert.equal(store.searchTurns({ q: 'conv-bg', limit: 5 }).turns.length, 0); // hidden by default
     assert.equal(rawEv.length, 1);
     assert.equal(rawEv[0].model, 'grok-bot-default');
     assert.equal(Math.abs((rawEv[0].costUsd ?? rawEv[0].estimatedCostUsd ?? 0) - 0.42) < 1e-9, true);

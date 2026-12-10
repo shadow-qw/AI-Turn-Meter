@@ -757,10 +757,15 @@ export function createMeterServer({
       const tool = normalizeToolParam(url.searchParams.get('tool'));
       const rawExcludeCloud = (url.searchParams.get('excludeCloud') || '').trim().toLowerCase();
       const excludeCloud = rawExcludeCloud === '1' || rawExcludeCloud === 'true';
+      const rawIncAuto = (url.searchParams.get('includeAutomation') || '').trim().toLowerCase();
+      const includeAutomation = rawIncAuto === '1' || rawIncAuto === 'true';
       const turns = store.getRecentTurns(
         limit,
         tool,
-        excludeCloud ? { excludeHosts: ['cursor-cloud'] } : undefined
+        {
+          ...(excludeCloud ? { excludeHosts: ['cursor-cloud'] } : {}),
+          includeAutomation,
+        }
       );
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ turns }));
@@ -785,6 +790,9 @@ export function createMeterServer({
         toMs: parseMs(url.searchParams.get('to')),
         limit: Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(200, parsedLimit) : 50,
         cursor: url.searchParams.get('cursor'),
+        includeAutomation: ['1', 'true'].includes(
+          (url.searchParams.get('includeAutomation') || '').trim().toLowerCase()
+        ),
       });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));

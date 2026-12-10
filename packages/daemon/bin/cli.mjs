@@ -804,6 +804,8 @@ async function cmdSearch(flags, jsonMode = false) {
     if (v) qs.set(key, v);
   }
   qs.set('limit', getVal('--limit=') || '30');
+  const includeAutomation = flags.includes('--include-automation');
+  if (includeAutomation) qs.set('includeAutomation', '1');
   let body = null;
   try {
     const res = await fetch(`http://127.0.0.1:${PORT}/v1/turns/search?${qs.toString()}`, {
@@ -824,6 +826,7 @@ async function cmdSearch(flags, jsonMode = false) {
         workspace: getVal('--workspace=') || null,
         limit: Number(qs.get('limit')) || 30,
         cursor: getVal('--cursor=') || null,
+        includeAutomation,
       });
     } finally {
       store.close();

@@ -1137,7 +1137,7 @@ test('server: caches getSessionTitles (15s TTL / 3s forceRefresh guard), normali
 
     // 2. tool=all normalized consistently across /v1/turns, /v1/sessions, /v1/usage, /v1/receipt
     const turnsAll = await (await fetch(`${base}/v1/turns?tool=all&limit=20`)).json();
-    assert.equal(turnsAll.turns.length, 3);
+    assert.equal(turnsAll.turns.length, 2); // grok-bot-default cloud turn hidden from default feed
     const sessionsAll = await (await fetch(`${base}/v1/sessions?tool=all&limit=20`)).json();
     assert.equal(sessionsAll.sessions.length, 2);
     const usageAll = await (await fetch(`${base}/v1/usage?days=7&tool=all`)).json();
