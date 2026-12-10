@@ -15,8 +15,7 @@ import {
   loadOrCreateDaemonToken,
   loadOrCreateIngestToken,
   validateLocalRequest,
-  verifyDaemonToken,
-} from './auth.mjs';
+  verifyDaemonToken, defaultStateDir } from './auth.mjs';
 import { CdpInlineInjector } from './cdp-injector.mjs';
 import {
   defaultExternalProvidersDir,
@@ -191,7 +190,10 @@ export function createMeterServer({
 } = {}) {
   if (pricingFeed === true) {
     initPricingFeed({
-      stateDir: stateDir || (dbPath && dbPath !== ':memory:' ? dirname(dbPath) : undefined),
+      stateDir:
+        stateDir ||
+        (dbPath && dbPath !== ':memory:' ? dirname(dbPath) : undefined) ||
+        defaultStateDir(),
     });
   }
   const store = new TurnStore(dbPath);

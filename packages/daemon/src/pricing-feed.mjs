@@ -126,6 +126,9 @@ async function fetchAndCache(stateDir) {
   try { chmodSync(file, 0o600); } catch {}
   feedTable = table;
   feedMeta = meta;
+  try {
+    console.log(`[ai-turn-meter] pricing feed refreshed: ${meta.modelCount} models tag=${meta.versionTag}`);
+  } catch {}
   return meta;
 }
 
