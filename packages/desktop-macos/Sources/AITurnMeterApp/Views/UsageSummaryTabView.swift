@@ -116,7 +116,6 @@ struct UsageSummaryTabView: View {
       }
 
       UsageHeatmapView(points: vm.heatmapDaily)
-        .onAppear { vm.fetchHeatmapIfNeeded() }
 
       if let data = vm.usageData {
         ScrollView {
@@ -514,6 +513,7 @@ struct UsageSummaryTabView: View {
     return Button(label) {
       vm.usageToolFilter = key
       vm.fetchUsageSummary()
+      vm.fetchHeatmapIfNeeded()
       if vm.usageGroupMode == "daily" {
         vm.fetchReceipt(silent: true)
       }
