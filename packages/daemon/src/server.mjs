@@ -36,6 +36,7 @@ import { getPricingDataMeta } from './pricing.mjs';
 import { fetchClaudeQuota, fetchCursorQuota, getAllQuotas, resolveClaudeProxyConfig } from './quota.mjs';
 import { renderReceiptAscii, renderReceiptSvg } from './receipt.mjs';
 import { TurnStore } from './store.mjs';
+import { initPricingFeed } from './pricing-feed.mjs';
 
 const TOOL_KEYS = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy', 'devin'];
 const FINGERPRINT_PROTOCOLS = new Set(['openai', 'responses', 'anthropic', 'gemini']);
@@ -186,7 +187,13 @@ export function createMeterServer({
   syncCursorQuota = fetchCursorQuota,
   lmfpdDetector = null,
   nowFn = () => Date.now(),
+  pricingFeed = false,
 } = {}) {
+  if (pricingFeed === true) {
+    initPricingFeed({
+      stateDir: stateDir || (dbPath && dbPath !== ':memory:' ? dirname(dbPath) : undefined),
+    });
+  }
   const store = new TurnStore(dbPath);
   const effectiveDbPath = dbPath !== undefined ? dbPath : store.dbPath;
   const hookStateDir =

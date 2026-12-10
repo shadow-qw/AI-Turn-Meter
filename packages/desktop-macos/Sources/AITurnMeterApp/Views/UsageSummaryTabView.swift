@@ -115,6 +115,9 @@ struct UsageSummaryTabView: View {
         .disabled(!vm.canExportUsageCsv)
       }
 
+      UsageHeatmapView(points: vm.heatmapDaily)
+        .onAppear { vm.fetchHeatmapIfNeeded() }
+
       if let data = vm.usageData {
         ScrollView {
           VStack(alignment: .leading, spacing: 14) {
@@ -683,3 +686,132 @@ struct UsageSummaryTabView: View {
       .padding(.vertical, 18)
   }
 }
+
+// GitHub-style activity heatmap: 18 weeks x 7 rows, Monday-first, intensity by cost
+// (falling back to tokens for unpriced days). Each cell tooltip carries the exact
+// date, cost, tokens and turn count so the strip stays readable without a legend.
+private struct UsageHeatmapView: View {
+  let points: [UsageDailyPoint]
+
+  private struct DayCell: Identifiable {
+    let id: String
+    let date: Date
+    let key: String
+    let tokens: Int
+    let costUsd: Double?
+    let turns: Int
+  }
+
+  private static let weeks = 18
+  private static let cellSize: CGFloat = 10
+  private static let cellGap: CGFloat = 2.5
+
+  private var cells: [[DayCell?]] {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.firstWeekday = 2
+    let today = calendar.startOfDay(for: Date())
+    guard let thisWeekStart = calendar.dateInterval(of: .weekOfYear, for: today)?.start else { return [] }
+    let firstWeekStart = calendar.date(byAdding: .weekOfYear, value: -(Self.weeks - 1), to: thisWeekStart) ?? thisWeekStart
+
+    var byKey: [String: UsageDailyPoint] = [:]
+    for pt in points { byKey[pt.date] = pt }
+
+    let fmt = DateFormatter()
+    fmt.calendar = calendar
+    fmt.dateFormat = "yyyy-MM-dd"
+
+    var weeksOut: [[DayCell?]] = []
+    for w in 0..<Self.weeks {
+      var col: [DayCell?] = []
+      for d in 0..<7 {
+        guard let day = calendar.date(byAdding: .day, value: w * 7 + d, to: firstWeekStart) else {
+          col.append(nil)
+          continue
+        }
+        if day > today {
+          col.append(nil)
+          continue
+        }
+        let key = fmt.string(from: day)
+        let pt = byKey[key]
+        col.append(DayCell(
+          id: key,
+          date: day,
+          key: key,
+          tokens: pt?.totalTokens ?? 0,
+          costUsd: pt?.estimatedCostUsd ?? nil,
+          turns: pt?.turnCount ?? 0
+        ))
+      }
+      weeksOut.append(col)
+    }
+    return weeksOut
+  }
+
+  private func metric(_ cell: DayCell) -> Double {
+    if let c = cell.costUsd, c > 0 { return c }
+    return Double(cell.tokens) / 100_000.0
+  }
+
+  private func color(for cell: DayCell?, maxVal: Double) -> Color {
+    guard let cell = cell else { return Color.primary.opacity(0.03) }
+    let v = metric(cell)
+    if v <= 0 { return Color.primary.opacity(0.07) }
+    let scaled = min(1.0, v / max(0.000001, maxVal))
+    let level = sqrt(scaled)
+    return CodexBarPalette.accentBlue.opacity(0.22 + 0.78 * level)
+  }
+
+  var body: some View {
+    let grid = cells
+    let maxVal = grid.flatMap { $0.compactMap { $0 } }.map { metric($0) }.max() ?? 0
+    if maxVal > 0 {
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: Self.cellGap) {
+          ForEach(0..<Self.weeks, id: \.self) { w in
+            VStack(spacing: Self.cellGap) {
+              ForEach(0..<7, id: \.self) { d in
+                let cell = w < grid.count ? grid[w][d] : nil
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                  .fill(color(for: cell, maxVal: maxVal))
+                  .frame(width: Self.cellSize, height: Self.cellSize)
+                  .help(cell.map { tip(for: $0) } ?? "")
+              }
+            }
+          }
+          Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("近\(Self.weeks)周使用热力图")
+
+        HStack(spacing: 4) {
+          Text("近 \(Self.weeks) 周")
+            .font(.system(size: 9.5))
+            .foregroundColor(.secondary)
+          Spacer()
+          Text("少")
+            .font(.system(size: 9))
+            .foregroundColor(.secondary)
+          ForEach([0.07, 0.22, 0.5, 0.78, 1.0], id: \.self) { lv in
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+              .fill(lv <= 0.07 ? Color.primary.opacity(0.07) : CodexBarPalette.accentBlue.opacity(0.22 + 0.78 * lv))
+              .frame(width: 8, height: 8)
+          }
+          Text("多")
+            .font(.system(size: 9))
+            .foregroundColor(.secondary)
+        }
+      }
+    }
+  }
+
+  private func tip(for cell: DayCell) -> String {
+    var parts = [cell.key]
+    if cell.turns > 0 { parts.append("\(cell.turns) 轮") }
+    if cell.tokens > 0 { parts.append(MeterFormat.tokens(cell.tokens)) }
+    if let c = cell.costUsd, c > 0 { parts.append(MeterFormat.usd(c)) }
+    if parts.count == 1 { parts.append("无使用") }
+    return parts.joined(separator: " · ")
+  }
+}
+

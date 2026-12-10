@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { isCodexOpenAiModel } from './adapters/codex.mjs';
+import { getFeedMeta as getFeedPricingMeta } from './pricing-feed.mjs';
 import { normalizeFsPath } from './auth.mjs';
 import { formatCacheRate, formatInlineSummary, formatTps, normalizeTurn, TOOL_LABELS } from './format.mjs';
 import { computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_DATA_VERSION, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
@@ -1543,12 +1544,15 @@ export class TurnStore {
   }
 
   getPricingVersionTag() {
-    if (!this.customPricingPath || !existsSync(this.customPricingPath)) return PRICING_DATA_VERSION;
+    let base = PRICING_DATA_VERSION;
+    const feedTag = getFeedPricingMeta()?.versionTag;
+    if (feedTag) base = `${base}+feed:${feedTag}`;
+    if (!this.customPricingPath || !existsSync(this.customPricingPath)) return base;
     try {
       const st = statSync(this.customPricingPath);
-      return `${PRICING_DATA_VERSION}+custom:${st.mtimeMs || 0}:${st.size || 0}`;
+      return `${base}+custom:${st.mtimeMs || 0}:${st.size || 0}`;
     } catch {
-      return PRICING_DATA_VERSION;
+      return base;
     }
   }
 

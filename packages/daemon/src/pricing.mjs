@@ -2,17 +2,22 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { MODEL_PRICING_PER_M, PRICING_DATA_SOURCE, PRICING_DATA_VERSION } from './pricing-data.mjs';
+import { getFeedPricingTable, getFeedMeta } from './pricing-feed.mjs';
 
 
 export { PRICING_DATA_SOURCE, PRICING_DATA_VERSION };
 
 export function getPricingDataMeta(customRates = null) {
   const customModelCount = customRates && typeof customRates === 'object' ? Object.keys(customRates).length : 0;
+  const feed = getFeedMeta();
   return {
     version: PRICING_DATA_VERSION,
     source: PRICING_DATA_SOURCE,
     builtInModelCount: Object.keys(MODEL_PRICING_PER_M).length,
     customModelCount,
+    feed: feed
+      ? { versionTag: feed.versionTag, modelCount: feed.modelCount, fetchedAtMs: feed.fetchedAtMs, source: 'models.dev' }
+      : null,
   };
 }
 
@@ -370,7 +375,15 @@ function resolveModelPricingMetaUncached(model, customRates = null) {
   const entries = normalizeModelCandidateEntries(model);
   if (entries.length === 0) return null;
 
-  for (const table of [customRates && typeof customRates === 'object' ? customRates : null, MODEL_PRICING_PER_M]) {
+  // Lookup precedence: user custom rates, then the curated built-in table (richest tier
+  // data), then the models.dev live feed — the feed only ever wins for models the
+  // curated table does not know, which is exactly the new-model coverage gap it exists
+  // to close.
+  for (const table of [
+    customRates && typeof customRates === 'object' ? customRates : null,
+    MODEL_PRICING_PER_M,
+    getFeedPricingTable(),
+  ]) {
     if (!table) continue;
     for (const { candidate, inferredServiceTier } of entries) {
       const rate = Object.hasOwn(table, candidate) ? table[candidate] : null;
@@ -386,14 +399,16 @@ function resolveModelPricingMeta(model, customRates = null) {
   if (typeof model !== 'string' || !model) return null;
   const hasCustom = Boolean(customRates && typeof customRates === 'object');
   if (!hasCustom) {
-    if (DEFAULT_RATE_META_CACHE.has(model)) {
-      return DEFAULT_RATE_META_CACHE.get(model);
+    const feedTag = getFeedMeta()?.versionTag || 'nofeed';
+    const cacheKey = `${model}|${feedTag}`;
+    if (DEFAULT_RATE_META_CACHE.has(cacheKey)) {
+      return DEFAULT_RATE_META_CACHE.get(cacheKey);
     }
     const res = resolveModelPricingMetaUncached(model, null);
     if (DEFAULT_RATE_META_CACHE.size >= 4096) {
       DEFAULT_RATE_META_CACHE.clear();
     }
-    DEFAULT_RATE_META_CACHE.set(model, res);
+    DEFAULT_RATE_META_CACHE.set(cacheKey, res);
     return res;
   }
   let customMap = CUSTOM_RATE_META_CACHE.get(customRates);

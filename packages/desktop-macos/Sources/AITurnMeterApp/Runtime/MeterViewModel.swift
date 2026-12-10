@@ -268,6 +268,7 @@ final class MeterViewModel: ObservableObject {
   @Published var usageToolFilter: String = "all"
   @Published var usageGroupMode: String = "model"
   @Published var usageData: UsageSummaryResponse? = nil
+  @Published var heatmapDaily: [UsageDailyPoint] = []
   @Published var usageLoading: Bool = false
 
   // Daily Receipt (Day Card) state
@@ -1751,6 +1752,23 @@ export default {
       self.apps = nextApps
     }
     self.evaluateAlerts()
+  }
+
+  private var heatmapFetched = false
+
+  // The heatmap always covers 18 weeks regardless of the range picker; fetch its own
+  // 130-day slice once per session so a 7-day filter does not blank most cells.
+  func fetchHeatmapIfNeeded() {
+    if heatmapFetched { return }
+    heatmapFetched = true
+    Task {
+      guard let url = daemonUrl("/v1/usage", query: [("days", "130")]) else { return }
+      let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 10)
+      if let (data, _) = try? await URLSession.shared.data(for: req),
+         let decoded = try? JSONDecoder().decode(UsageSummaryResponse.self, from: data) {
+        await MainActor.run { self.heatmapDaily = decoded.daily }
+      }
+    }
   }
 
   func fetchUsageSummary(silent: Bool = false, forceRefresh: Bool = false) {

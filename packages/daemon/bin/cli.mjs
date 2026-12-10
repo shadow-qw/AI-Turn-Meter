@@ -1235,7 +1235,8 @@ async function cmdDaemon(flags) {
   }
   const ts = () => new Date().toISOString();
   const { createMeterServer } = await import('../src/server.mjs');
-  const meter = createMeterServer({ port });
+  const meter = createMeterServer({
+    pricingFeed: true, port });
 
   let fatalHandled = false;
   const handleServerError = (err) => {
