@@ -153,6 +153,36 @@ function findInflightEntry(state, convId, inflightKey, genId) {
   return fallback.generationId === undefined || fallback.generationId === genId ? fallback : null;
 }
 
+const TOOL_START_EVENTS = new Set(['preToolUse', 'beforeShellExecution', 'beforeMCPExecution']);
+const TOOL_END_EVENTS = new Set(['postToolUse', 'postToolUseFailure', 'afterShellExecution', 'afterMCPExecution']);
+
+function toolEventKey(eventName, payload) {
+  const rawId = typeof payload?.tool_use_id === 'string' ? payload.tool_use_id.trim() : '';
+  if (rawId) return `id:${rawId}`;
+  if (eventName === 'beforeShellExecution' || eventName === 'afterShellExecution') return 'shell';
+  if (eventName === 'beforeMCPExecution' || eventName === 'afterMCPExecution') return 'mcp';
+  return 'tool';
+}
+
+function parseOptionalNonNegInt(val) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+}
+
+function parseEstimatedCostUsd(estimatedCost) {
+  if (!estimatedCost || typeof estimatedCost !== 'object') return null;
+  const cents =
+    typeof estimatedCost.charged_cents === 'number' &&
+    Number.isFinite(estimatedCost.charged_cents) &&
+    estimatedCost.charged_cents >= 0
+      ? estimatedCost.charged_cents
+      : typeof estimatedCost.raw_cost_cents === 'number' &&
+          Number.isFinite(estimatedCost.raw_cost_cents) &&
+          estimatedCost.raw_cost_cents >= 0
+        ? estimatedCost.raw_cost_cents
+        : null;
+  return cents !== null ? cents / 100 : null;
+}
+
 /**
  * Process a single Cursor lifecycle hook JSON event into either updated inflight state
  * or a completed normalized turn payload ready for TurnStore.upsertTurn().
@@ -196,6 +226,7 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
         updatedAtMs: nowMs,
         toolWaitMs: 0,
         toolActiveStartMs: null,
+        activeTools: {},
         workspacePath,
       };
       state.inflight[inflightKey] = entry;
@@ -204,23 +235,43 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
       return null;
     }
 
-    if (eventName === 'beforeShellExecution' || eventName === 'beforeMCPExecution') {
+    if (TOOL_START_EVENTS.has(eventName)) {
       const entry = findInflightEntry(state, convId, inflightKey, genId);
-      if (entry && entry.toolActiveStartMs === null) {
-        entry.toolActiveStartMs = nowMs;
+      if (entry) {
+        if (!entry.activeTools || typeof entry.activeTools !== 'object') {
+          entry.activeTools = {};
+        }
+        const key = toolEventKey(eventName, payload);
+        if (entry.activeTools[key] === undefined) {
+          entry.activeTools[key] = nowMs;
+        }
+        if (entry.toolActiveStartMs === null) {
+          entry.toolActiveStartMs = nowMs;
+        }
         entry.updatedAtMs = nowMs;
         saveState(stateFile, state);
       }
       return null;
     }
 
-    if (eventName === 'afterShellExecution' || eventName === 'afterMCPExecution') {
+    if (TOOL_END_EVENTS.has(eventName)) {
       const entry = findInflightEntry(state, convId, inflightKey, genId);
       if (entry) {
-        if (entry.toolActiveStartMs !== null && nowMs >= entry.toolActiveStartMs) {
-          entry.toolWaitMs += nowMs - entry.toolActiveStartMs;
+        const key = toolEventKey(eventName, payload);
+        if (entry.activeTools && typeof entry.activeTools === 'object') {
+          delete entry.activeTools[key];
+          if (Object.keys(entry.activeTools).length === 0) {
+            if (entry.toolActiveStartMs !== null && nowMs >= entry.toolActiveStartMs) {
+              entry.toolWaitMs += nowMs - entry.toolActiveStartMs;
+            }
+            entry.toolActiveStartMs = null;
+          }
+        } else {
+          if (entry.toolActiveStartMs !== null && nowMs >= entry.toolActiveStartMs) {
+            entry.toolWaitMs += nowMs - entry.toolActiveStartMs;
+          }
+          entry.toolActiveStartMs = null;
         }
-        entry.toolActiveStartMs = null;
         entry.updatedAtMs = nowMs;
         saveState(stateFile, state);
       }
@@ -251,6 +302,7 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
             entry.toolWaitMs += nowMs - entry.toolActiveStartMs;
           }
           entry.toolActiveStartMs = null;
+          entry.activeTools = {};
         }
         entry.updatedAtMs = nowMs;
         saveState(stateFile, state);
@@ -270,6 +322,8 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
       const cacheReadTokens = Number(payload.cache_read_tokens) || 0;
       const cacheWriteTokens = Number(payload.cache_write_tokens) || 0;
       const outputTokens = Number(payload.output_tokens) || 0;
+      const thinkingTokens = parseOptionalNonNegInt(payload.reasoning_tokens);
+      const explicitCostUsd = parseEstimatedCostUsd(payload.estimated_cost);
 
       let durationMs = null;
       let modelActiveMs = null;
@@ -306,12 +360,13 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
         cacheReadTokens,
         cacheWriteTokens,
         outputTokens,
-        thinkingTokens: null,
+        thinkingTokens,
         durationMs,
         modelActiveMs,
         ttftMs: null,
         tpsMethod,
         replyPreview: msgText || entry?.replyPreview || null,
+        explicitCostUsd,
       };
     }
 

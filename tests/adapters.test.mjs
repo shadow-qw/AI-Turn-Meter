@@ -473,6 +473,80 @@ test('Cursor hook lifecycle deduplicates stop and subtracts Shell/MCP time', () 
   }
 });
 
+test('Cursor preToolUse/postToolUse/postToolUseFailure merges overlapping intervals and captures reasoning_tokens & estimated_cost', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'cursor-hook-tools-'));
+  try {
+    processCursorHookPayload(
+      {
+        hook_event_name: 'beforeSubmitPrompt',
+        conversation_id: 'c-tools',
+        generation_id: 'g-tools',
+        workspace_roots: ['/data/workspace'],
+      },
+      { stateDir, nowMs: 10000 }
+    );
+    // Nested preToolUse + beforeShellExecution for same tool_use_id must not double-count
+    processCursorHookPayload(
+      { hook_event_name: 'preToolUse', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u1', tool_name: 'Shell' },
+      { stateDir, nowMs: 11000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'beforeShellExecution', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u1' },
+      { stateDir, nowMs: 11020 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'afterShellExecution', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u1' },
+      { stateDir, nowMs: 13000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'postToolUse', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u1', tool_name: 'Shell' },
+      { stateDir, nowMs: 13010 }
+    );
+
+    // Parallel non-shell tools (Read + Grep where Grep fails) subtract wall-clock union [14000, 17000] = 3000ms
+    processCursorHookPayload(
+      { hook_event_name: 'preToolUse', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u2', tool_name: 'Read' },
+      { stateDir, nowMs: 14000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'preToolUse', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u3', tool_name: 'Grep' },
+      { stateDir, nowMs: 14500 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'postToolUseFailure', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u3', tool_name: 'Grep' },
+      { stateDir, nowMs: 15500 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'postToolUse', conversation_id: 'c-tools', generation_id: 'g-tools', tool_use_id: 'u2', tool_name: 'Read' },
+      { stateDir, nowMs: 17000 }
+    );
+
+    const turn = processCursorHookPayload(
+      {
+        hook_event_name: 'afterAgentResponse',
+        conversation_id: 'c-tools',
+        generation_id: 'g-tools',
+        model_id: 'gemini-4-neon',
+        input_tokens: 50000,
+        cache_read_tokens: 40000,
+        cache_write_tokens: 0,
+        output_tokens: 1500,
+        reasoning_tokens: 420,
+        estimated_cost: { raw_cost_cents: 12.5, charged_cents: 10.0, source: 'usage' },
+      },
+      { stateDir, nowMs: 20000 }
+    );
+    assert.ok(turn);
+    assert.equal(turn.durationMs, 10000);
+    assert.equal(turn.modelActiveMs, 5000); // 10000 - (2000 + 3000)
+    assert.equal(turn.tpsMethod, 'e2e_minus_tools');
+    assert.equal(turn.thinkingTokens, 420);
+    assert.equal(turn.explicitCostUsd, 0.1);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test('TurnStore & HTTP server separate per-turn from sessionTotal and match workspace', async () => {
   const serverStateDir = mkdtempSync(join(tmpdir(), 'meter-srv-'));
   const meter = createMeterServer({ requireAuthToken: false,

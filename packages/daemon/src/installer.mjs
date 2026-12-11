@@ -34,6 +34,9 @@ const CLAUDE_PLUGIN_MARKER = '.ai-turn-meter.json';
 
 export const CURSOR_EVENTS = [
   'beforeSubmitPrompt',
+  'preToolUse',
+  'postToolUse',
+  'postToolUseFailure',
   'beforeShellExecution',
   'afterShellExecution',
   'beforeMCPExecution',
@@ -41,6 +44,84 @@ export const CURSOR_EVENTS = [
   'afterAgentResponse',
   'stop',
 ];
+
+const VSIX_EXTENSION_DIRS = {
+  cursor: ['.cursor/extensions'],
+  codebuddy: ['.codebuddycn/extensions', '.codebuddy/extensions'],
+};
+
+function compareSemverStrings(a, b) {
+  const pa = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return String(a || '').localeCompare(String(b || ''));
+}
+
+export function readInstalledVsixVersion(key, { homeDir = homedir(), extId = VSIX_EXT_ID } = {}) {
+  const relDirs = VSIX_EXTENSION_DIRS[key];
+  if (!relDirs) return null;
+  const targetId = String(extId || '').toLowerCase();
+
+  for (const relDir of relDirs) {
+    const extDir = join(homeDir, relDir);
+    if (!existsSync(extDir)) continue;
+
+    const manifestPath = join(extDir, 'extensions.json');
+    if (existsSync(manifestPath)) {
+      try {
+        const list = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (Array.isArray(list)) {
+          const matches = list
+            .filter((item) => String(item?.identifier?.id || '').toLowerCase() === targetId)
+            .filter((item) => {
+              const loc =
+                typeof item?.relativeLocation === 'string' && item.relativeLocation
+                  ? join(extDir, item.relativeLocation)
+                  : typeof item?.location?.fsPath === 'string' && item.location.fsPath
+                    ? item.location.fsPath
+                    : null;
+              return !loc || existsSync(loc);
+            });
+          if (matches.length > 0) {
+            matches.sort((a, b) => compareSemverStrings(b?.version, a?.version));
+            const ver = matches[0]?.version;
+            return typeof ver === 'string' && ver.trim() ? ver.trim() : 'installed';
+          }
+          continue;
+        }
+      } catch {}
+    }
+
+    try {
+      const prefix = `${targetId}-`;
+      const versions = [];
+      for (const name of readdirSync(extDir)) {
+        if (!name.toLowerCase().startsWith(prefix)) continue;
+        const pkgPath = join(extDir, name, 'package.json');
+        let ver = name.slice(prefix.length) || 'installed';
+        if (existsSync(pkgPath)) {
+          try {
+            const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+            if (typeof pkg?.version === 'string' && pkg.version.trim()) {
+              ver = pkg.version.trim();
+            }
+          } catch {}
+        }
+        versions.push(ver);
+      }
+      if (versions.length > 0) {
+        versions.sort((a, b) => compareSemverStrings(b, a));
+        return versions[0];
+      }
+    } catch {}
+  }
+
+  return null;
+}
 
 const LEGACY_APPS = [
   'AI Turn Meter.app',
@@ -1236,23 +1317,12 @@ export async function runDoctor({
 
   const appStatus = await inspectAppsStatusAsync({ homeDir });
   const apps = {};
-  for (const [key, spec] of Object.entries(APP_SPECS)) {
+  for (const [key] of Object.entries(APP_SPECS)) {
     const info = appStatus[key];
-    const cliPath = info.appPath && spec.cliRelPath ? join(info.appPath, spec.cliRelPath) : null;
-    let vsixVersion = null;
-    if (cliPath && existsSync(cliPath)) {
-      try {
-        const listOut = execFileSync(cliPath, ['--list-extensions', '--show-versions'], {
-          encoding: 'utf8',
-          timeout: 3000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        });
-        const line = listOut
-          .split(/\r?\n/)
-          .find((l) => l.startsWith(`${VSIX_EXT_ID}@`));
-        if (line) vsixVersion = line.split('@')[1] || 'installed';
-      } catch {}
-    }
+    const vsixVersion =
+      info.installed && (key === 'cursor' || key === 'codebuddy')
+        ? readInstalledVsixVersion(key, { homeDir })
+        : null;
     const appVsixMismatch = Boolean(
       info.installed &&
         (key === 'cursor' || key === 'codebuddy') &&

@@ -12,11 +12,14 @@ import { createDockLauncher } from '../packages/daemon/src/dock-launcher.mjs';
 import {
   APP_LAUNCH_AGENT_LABEL,
   buildLaunchAgentPlist,
+  CURSOR_EVENTS,
   installAll,
   installVsix,
   LAUNCH_AGENT_LABEL,
   needsExperimentalSqliteFlag,
+  readInstalledVsixVersion,
   runDoctor,
+  VSIX_EXT_ID,
 } from '../packages/daemon/src/installer.mjs';
 import {
   buildCleanLaunchEnv,
@@ -1178,4 +1181,46 @@ test('cli readFlagValue preserves "=" inside values and parseDaemonPortFlag reje
   const badDaemon = await runSubprocessAsync(process.execPath, [CLI_BIN, 'daemon', '--port=notanumber']);
   assert.notEqual(badDaemon.code, 0);
   assert.match(badDaemon.stderr, /invalid --port/);
+});
+
+test('readInstalledVsixVersion reads extensions.json/folders without spawning CLIs and CURSOR_EVENTS includes tool hooks', () => {
+  assert.ok(CURSOR_EVENTS.includes('preToolUse'));
+  assert.ok(CURSOR_EVENTS.includes('postToolUse'));
+  assert.ok(CURSOR_EVENTS.includes('postToolUseFailure'));
+
+  const tmpHome = mkdtempSync(join(tmpdir(), 'atm-vsix-read-'));
+  try {
+    // Missing extensions return null; non-VSIX tools like devin always return null
+    assert.equal(readInstalledVsixVersion('cursor', { homeDir: tmpHome }), null);
+    assert.equal(readInstalledVsixVersion('codebuddy', { homeDir: tmpHome }), null);
+    assert.equal(readInstalledVsixVersion('devin', { homeDir: tmpHome }), null);
+
+    // Cursor manifest with existing extension directory
+    const cursorExtDir = join(tmpHome, '.cursor', 'extensions');
+    const cursorPkgDir = join(cursorExtDir, `${VSIX_EXT_ID}-0.2.42`);
+    mkdirSync(cursorPkgDir, { recursive: true });
+    writeFileSync(
+      join(cursorExtDir, 'extensions.json'),
+      JSON.stringify([
+        {
+          identifier: { id: VSIX_EXT_ID },
+          version: '0.2.42',
+          relativeLocation: `${VSIX_EXT_ID}-0.2.42`,
+        },
+      ])
+    );
+    assert.equal(readInstalledVsixVersion('cursor', { homeDir: tmpHome }), '0.2.42');
+
+    // Stale manifest entry whose folder was removed returns null
+    rmSync(cursorPkgDir, { recursive: true, force: true });
+    assert.equal(readInstalledVsixVersion('cursor', { homeDir: tmpHome }), null);
+
+    // CodeBuddy CN fallback to directory scan when extensions.json is absent
+    const cbExtDir = join(tmpHome, '.codebuddycn', 'extensions', `${VSIX_EXT_ID}-0.2.41`);
+    mkdirSync(cbExtDir, { recursive: true });
+    writeFileSync(join(cbExtDir, 'package.json'), JSON.stringify({ version: '0.2.41' }));
+    assert.equal(readInstalledVsixVersion('codebuddy', { homeDir: tmpHome }), '0.2.41');
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
 });
