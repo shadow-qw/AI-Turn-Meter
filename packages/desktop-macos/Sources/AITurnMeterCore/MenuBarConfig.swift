@@ -190,17 +190,36 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
   public var showRecentWindows: Bool
   public var showRecentSessions: Bool
   public var showFooterModelInfo: Bool
+  public var providerTabVisibility: [String: Bool]
 
   public init(
     showMiniChart: Bool = true,
     showRecentWindows: Bool = false,
     showRecentSessions: Bool = true,
-    showFooterModelInfo: Bool = true
+    showFooterModelInfo: Bool = true,
+    providerTabVisibility: [String: Bool] = [:]
   ) {
     self.showMiniChart = showMiniChart
     self.showRecentWindows = showRecentWindows
     self.showRecentSessions = showRecentSessions
     self.showFooterModelInfo = showFooterModelInfo
+    self.providerTabVisibility = providerTabVisibility
+  }
+
+  public func showsPopoverTab(for key: String, isExternal: Bool) -> Bool {
+    if let explicit = providerTabVisibility[key] {
+      return explicit
+    }
+    return !isExternal
+  }
+
+  public mutating func setShowsPopoverTab(_ show: Bool, for key: String, isExternal: Bool) {
+    guard !key.isEmpty else { return }
+    if show == !isExternal {
+      providerTabVisibility.removeValue(forKey: key)
+    } else {
+      providerTabVisibility[key] = show
+    }
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -208,6 +227,7 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
     case showRecentWindows
     case showRecentSessions
     case showFooterModelInfo
+    case providerTabVisibility
   }
 
   public init(from decoder: Decoder) throws {
@@ -216,6 +236,7 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
     self.showRecentWindows = try c.decodeIfPresent(Bool.self, forKey: .showRecentWindows) ?? false
     self.showRecentSessions = try c.decodeIfPresent(Bool.self, forKey: .showRecentSessions) ?? true
     self.showFooterModelInfo = try c.decodeIfPresent(Bool.self, forKey: .showFooterModelInfo) ?? true
+    self.providerTabVisibility = try c.decodeIfPresent([String: Bool].self, forKey: .providerTabVisibility) ?? [:]
   }
 }
 

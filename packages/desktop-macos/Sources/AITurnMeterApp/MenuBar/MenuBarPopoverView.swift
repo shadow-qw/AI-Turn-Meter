@@ -439,6 +439,25 @@ private struct CodexBarStyleCardView: View {
     let windows = isAll
       ? ProviderOrder.sortOverviewWindows(rawWindows, by: vm.orderedAllProviderKeys)
       : rawWindows
+    let overviewOnlyExternalAlerts: [(key: String, meta: ExternalProviderMeta, card: CodexBarCardSnapshot?)] = {
+      guard isAll, vm.isActiveOverall else { return [] }
+      let presentIds = Set(windows.map(\.id))
+      return vm.orderedAllProviderKeys.compactMap { key in
+        guard vm.isExternalProvider(key),
+              vm.isToolEnabled(key),
+              !vm.showsPopoverTab(for: key),
+              !presentIds.contains("overview-\(key)"),
+              let meta = vm.externalProviderMeta(for: key) else {
+          return nil
+        }
+        let extCard = vm.usageData?.cards?[key]
+        let isResuming = vm.resumingProviders.contains(key)
+        let needsAuth = extCard?.needsAuth == true
+        let hasError = meta.ok == false || (extCard?.quotaHint?.isEmpty == false)
+        guard isResuming || needsAuth || hasError else { return nil }
+        return (key: key, meta: meta, card: extCard)
+      }
+    }()
     let showModeToggle = !windows.isEmpty || isBillingOnlyExternal
     let displayEmail = (selection == "claude" && !vm.claudeQuotaEnabled) ? nil : card.accountEmail
     let displayPlan = (selection == "claude" && !vm.claudeQuotaEnabled) ? nil : card.planTitle
@@ -500,19 +519,24 @@ private struct CodexBarStyleCardView: View {
       dividerLine
 
       // Primary Quota Windows (Remaining % + Reset countdown + Pace marker)
-      if !windows.isEmpty {
-        let items = groupedQuotaItems(from: windows)
+      if !windows.isEmpty || !overviewOnlyExternalAlerts.isEmpty {
         VStack(alignment: .leading, spacing: 7.5) {
-          ForEach(items) { item in
-            switch item {
-            case .paired(let group, let primary, let secondary):
-              pairedQuotaBlock(group: group, primary: primary, secondary: secondary)
-            case .single(let win):
-              quotaBlock(
-                win: win,
-                isPrimaryBillingWindow: windows.count == 1 || win.id == windows.first?.id
-              )
+          if !windows.isEmpty {
+            let items = groupedQuotaItems(from: windows)
+            ForEach(items) { item in
+              switch item {
+              case .paired(let group, let primary, let secondary):
+                pairedQuotaBlock(group: group, primary: primary, secondary: secondary)
+              case .single(let win):
+                quotaBlock(
+                  win: win,
+                  isPrimaryBillingWindow: windows.count == 1 || win.id == windows.first?.id
+                )
+              }
             }
+          }
+          ForEach(overviewOnlyExternalAlerts, id: \.key) { item in
+            overviewExternalStatusRow(key: item.key, meta: item.meta, card: item.card)
           }
         }
       } else {
@@ -1040,6 +1064,19 @@ private struct CodexBarStyleCardView: View {
            let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
           return "已用 \(MeterFormat.money(used, symbol: curSym)) / 限额 \(MeterFormat.money(limit, symbol: curSym))"
         }
+        if isAll,
+           vm.quotaDisplayMode == .used,
+           win.id.hasPrefix("overview-ext:"),
+           !(win.subtitle?.contains("已用") ?? false) {
+          let extKey = String(win.id.dropFirst("overview-".count))
+          if let extCard = vm.usageData?.cards?[extKey],
+             let b = extCard.billingSummary,
+             let limit = b.periodLimit, limit > 0,
+             let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
+            let extSym = extCard.resolvedCurrencySymbol
+            return "已用 \(MeterFormat.money(used, symbol: extSym)) / 限额 \(MeterFormat.money(limit, symbol: extSym))"
+          }
+        }
         return win.subtitle
       }()
       if let sub = resolvedSub, !sub.isEmpty {
@@ -1049,6 +1086,63 @@ private struct CodexBarStyleCardView: View {
           .foregroundColor(secondaryText)
           .lineLimit(1)
           .minimumScaleFactor(0.85)
+      }
+    }
+  }
+
+  private func overviewExternalStatusRow(
+    key: String,
+    meta: ExternalProviderMeta,
+    card: CodexBarCardSnapshot?
+  ) -> some View {
+    let isResuming = vm.resumingProviders.contains(key)
+    let hintText: String = isResuming
+      ? "正在恢复登录态…"
+      : (card?.quotaHint ?? meta.error ?? card?.statusText ?? "等待配额数据")
+
+    return HStack(spacing: 6) {
+      VStack(alignment: .leading, spacing: 1.5) {
+        Text(meta.shortName)
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundColor(primaryText)
+          .lineLimit(1)
+        Text(hintText)
+          .font(.system(size: 10))
+          .foregroundColor(secondaryText)
+          .lineLimit(1)
+          .truncationMode(.tail)
+      }
+      Spacer(minLength: 4)
+      if card?.needsAuth == true, !isResuming,
+         let auth = meta.auth, auth.isWebCookie {
+        if isCardHovered {
+          Button {
+            onLoginRequested(key)
+          } label: {
+            Text(auth.displayLabel)
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundColor(CodexBarPalette.cardBottom)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                  .fill(Color.white.opacity(0.95))
+              )
+          }
+          .buttonStyle(.plain)
+        } else {
+          Button(auth.displayLabel) {
+            onLoginRequested(key)
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.mini)
+          .tint(CodexBarPalette.accentBlue)
+        }
+      } else {
+        Text(card?.statusText ?? "同步异常")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundColor(isCardHovered ? .white.opacity(0.88) : .secondary)
+          .lineLimit(1)
       }
     }
   }
@@ -1286,7 +1380,7 @@ struct MenuBarPopoverView: View {
     let useFallback = vm.apps.isEmpty
     let ordered = vm.orderedAllProviderKeys.filter { key in
       let available = useFallback ? true : isSwitcherToolAvailable(key)
-      return available && vm.isToolEnabled(key)
+      return available && vm.isToolEnabled(key) && vm.showsPopoverTab(for: key)
     }
     return ["all"] + ordered
   }
@@ -1294,6 +1388,7 @@ struct MenuBarPopoverView: View {
   private var effectiveSelection: String {
     let candidate = vm.popoverSelection
     if candidate == "all" { return "all" }
+    guard vm.showsPopoverTab(for: candidate) else { return "all" }
     if vm.isExternalProvider(candidate) {
       let exists = vm.externalProviderMeta(for: candidate) != nil || vm.usageData?.cards?[candidate] != nil
       return (exists && vm.isToolEnabled(candidate)) ? candidate : "all"

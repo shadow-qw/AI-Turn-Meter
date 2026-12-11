@@ -696,6 +696,24 @@ struct ExternalProviderDetailView: View {
             .opacity(isDimmed ? 0.55 : 1.0)
             .disabled(isDimmed)
 
+            Divider().padding(.leading, 14)
+            settingsControlRow(title: "在弹窗顶部显示独立栏目") {
+              HStack(spacing: 8) {
+                Text(vm.showsPopoverTab(for: key) ? "独立栏目 + 概览" : "仅在概览显示")
+                  .font(.system(size: 11.5))
+                  .foregroundColor(.secondary)
+                Toggle("", isOn: Binding(
+                  get: { vm.showsPopoverTab(for: key) },
+                  set: { vm.setShowsPopoverTab($0, for: key) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+              }
+            }
+            .opacity(isDimmed ? 0.55 : 1.0)
+            .disabled(isDimmed)
+
             if let auth = meta?.auth, auth.isWebCookie {
               Divider().padding(.leading, 14)
               HStack(spacing: 8) {

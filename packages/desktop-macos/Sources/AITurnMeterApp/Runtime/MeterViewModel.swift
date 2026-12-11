@@ -426,6 +426,20 @@ final class MeterViewModel: ObservableObject {
     key.hasPrefix("ext:")
   }
 
+  func showsPopoverTab(for key: String) -> Bool {
+    menuBarConfig.popoverSections.showsPopoverTab(for: key, isExternal: isExternalProvider(key))
+  }
+
+  func setShowsPopoverTab(_ show: Bool, for key: String) {
+    let external = isExternalProvider(key)
+    updateMenuBarConfig { cfg in
+      cfg.popoverSections.setShowsPopoverTab(show, for: key, isExternal: external)
+    }
+    if !show && popoverSelection == key {
+      popoverSelection = "all"
+    }
+  }
+
   var externalProviderKeys: [String] {
     externalProviders.map(\.key)
   }
@@ -976,7 +990,8 @@ export default {
         self.toolToggles[p.key] = true
       }
     }
-    if isExternalProvider(popoverSelection) && !list.contains(where: { $0.key == popoverSelection && isToolEnabled($0.key) }) {
+    if isExternalProvider(popoverSelection) &&
+       (!showsPopoverTab(for: popoverSelection) || !list.contains(where: { $0.key == popoverSelection && isToolEnabled($0.key) })) {
       popoverSelection = "all"
     }
     if (isExternalProvider(menuBarProvider) && !list.contains(where: { $0.key == menuBarProvider })) ||

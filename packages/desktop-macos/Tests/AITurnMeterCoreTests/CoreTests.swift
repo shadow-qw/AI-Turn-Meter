@@ -1401,4 +1401,32 @@ struct AITurnMeterCoreTests {
     #expect(MeterFormat.pct(80.0) == "80%")
     #expect(MeterFormat.pct(80.4) == "80.4%")
   }
+
+  @Test("PopoverSectionsConfig defaults external providers to overview-only and persists explicit tab overrides")
+  func popoverTabVisibilityDefaultsAndPersistence() throws {
+    var sections = PopoverSectionsConfig()
+    #expect(sections.showsPopoverTab(for: "antigravity", isExternal: false) == true)
+    #expect(sections.showsPopoverTab(for: "ext:corp-token", isExternal: true) == false)
+
+    sections.setShowsPopoverTab(true, for: "ext:corp-token", isExternal: true)
+    #expect(sections.showsPopoverTab(for: "ext:corp-token", isExternal: true) == true)
+    #expect(sections.providerTabVisibility["ext:corp-token"] == true)
+
+    sections.setShowsPopoverTab(false, for: "ext:corp-token", isExternal: true)
+    #expect(sections.showsPopoverTab(for: "ext:corp-token", isExternal: true) == false)
+    #expect(sections.providerTabVisibility["ext:corp-token"] == nil)
+
+    sections.setShowsPopoverTab(false, for: "antigravity", isExternal: false)
+    #expect(sections.showsPopoverTab(for: "antigravity", isExternal: false) == false)
+    let encoded = try JSONEncoder().encode(sections)
+    let decoded = try JSONDecoder().decode(PopoverSectionsConfig.self, from: encoded)
+    #expect(decoded == sections)
+
+    // Legacy JSON without providerTabVisibility still decodes cleanly
+    let legacyJson = #"{"showMiniChart":true,"showRecentWindows":false,"showRecentSessions":true,"showFooterModelInfo":true}"#
+    let legacyDecoded = try JSONDecoder().decode(PopoverSectionsConfig.self, from: Data(legacyJson.utf8))
+    #expect(legacyDecoded.providerTabVisibility.isEmpty)
+    #expect(legacyDecoded.showsPopoverTab(for: "ext:corp-token", isExternal: true) == false)
+    #expect(legacyDecoded.showsPopoverTab(for: "cursor", isExternal: false) == true)
+  }
 }
