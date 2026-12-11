@@ -90,7 +90,7 @@ function rollUpTurn(turnSteps: StepMetrics[], finalText: string, source: 'live' 
     outputTokens += s.outputTokens
     inputTokens += s.inputTokens
     cacheReadTokens += s.cacheReadTokens
-    if (s.decodeMs !== null) {
+    if (s.decodeMs !== null && s.outputTokens > 0) {
       decodeMs += s.decodeMs
       timedOutputTokens += s.outputTokens
       hasDecode = true

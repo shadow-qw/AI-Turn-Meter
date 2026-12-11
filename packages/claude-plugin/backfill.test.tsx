@@ -13,11 +13,12 @@ const usage = {
   output_tokens: 1200,
 }
 
-function assistantLine(id: string, abi: number, ts: string, blocks: unknown[]) {
+function assistantLine(id: string, abi: number, ts: string, blocks: unknown[], extra: Record<string, unknown> = {}) {
   return line({
     type: 'assistant',
     apiBlockIndex: abi,
     timestamp: ts,
+    ...extra,
     message: { id, role: 'assistant', content: blocks, usage },
   })
 }
@@ -100,6 +101,59 @@ test('turns without a final text produce no rollup', async () => {
   ].join('\n')
 
   expect(rollupsFromBackfill(parseTranscriptEvents(transcript)).length).toBe(0)
+})
+
+test('zero-usage fragments neither replace real usage nor dilute measured decode time', async () => {
+  const zeroUsage = { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 }
+  const finalUsage = { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 900, output_tokens: 100 }
+  const transcript = [
+    userLine('2026-12-10T08:00:00.000Z', 'hi'),
+    line({
+      type: 'assistant',
+      requestRef: 'req-zero',
+      apiBlockIndex: 0,
+      timestamp: '2026-12-10T08:00:10.000Z',
+      message: {
+        id: 'msg_zero',
+        role: 'assistant',
+        content: [{ type: 'tool_use', name: 'Read' }],
+        usage: zeroUsage,
+      },
+    }),
+    userLine('2026-12-10T08:00:20.000Z', [{ type: 'tool_result', content: 'ok' }]),
+    line({
+      type: 'assistant',
+      requestRef: 'req-final',
+      apiBlockIndex: 0,
+      timestamp: '2026-12-10T08:00:29.000Z',
+      message: {
+        id: 'msg_final',
+        role: 'assistant',
+        content: [{ type: 'thinking', thinking: 'done' }],
+        usage: finalUsage,
+      },
+    }),
+    line({
+      type: 'assistant',
+      requestRef: 'req-final',
+      apiBlockIndex: 1,
+      timestamp: '2026-12-10T08:00:30.000Z',
+      message: {
+        id: 'msg_final',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'finished' }],
+        usage: zeroUsage,
+      },
+    }),
+  ].join('\n')
+
+  const rollups = rollupsFromBackfill(parseTranscriptEvents(transcript))
+  expect(rollups.length).toBe(1)
+  expect(rollups[0]!.steps).toBe(1)
+  expect(rollups[0]!.inputTokens).toBe(1000)
+  expect(rollups[0]!.outputTokens).toBe(100)
+  expect(rollups[0]!.decodeMs).toBe(10000)
+  expect(rollups[0]!.tps).toBe(10)
 })
 
 test('session start backfills the transcript and the final reply draws one badge', async ($, on) => {

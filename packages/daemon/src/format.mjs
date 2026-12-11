@@ -141,6 +141,8 @@ export function normalizeTurn(raw) {
   const resolvedUncached = Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens);
 
   const outputTokens = toNonNegInt(raw.outputTokens) ?? 0;
+  const rawTimedOutputTokens = toNonNegInt(raw.timedOutputTokens);
+  const timedOutputTokens = Math.min(outputTokens, rawTimedOutputTokens ?? outputTokens);
   const thinkingTokens = toNonNegInt(raw.thinkingTokens);
   const callCount = Math.max(1, toNonNegInt(raw.callCount) ?? 1);
 
@@ -155,11 +157,11 @@ export function normalizeTurn(raw) {
   }
   const minMsForTps = 150;
   let usedE2eFallback = false;
-  if (tps === null && outputTokens > 0) {
+  if (tps === null && timedOutputTokens > 0) {
     const useActive = modelActiveMs !== null && modelActiveMs >= minMsForTps;
     const denomMs = useActive ? modelActiveMs : durationMs;
     if (denomMs !== null && denomMs >= minMsForTps) {
-      const computed = Number((outputTokens / (denomMs / 1000)).toFixed(1));
+      const computed = Number((timedOutputTokens / (denomMs / 1000)).toFixed(1));
       if (computed > 0) {
         tps = computed;
         if (!useActive && modelActiveMs !== null) {
@@ -192,6 +194,7 @@ export function normalizeTurn(raw) {
     cacheReadTokens,
     cacheWriteTokens,
     outputTokens,
+    timedOutputTokens,
     thinkingTokens,
     cacheRatePct,
     durationMs: durationMs !== null ? Math.round(durationMs) : null,

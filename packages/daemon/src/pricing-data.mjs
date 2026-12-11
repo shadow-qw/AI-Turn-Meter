@@ -5,7 +5,7 @@
  * Rates are USD per 1M tokens and mirror public API list prices / CodexBar CostUsagePricing.
  * `thresholdTokens` indicates per-request input size above which long-context rates apply.
  */
-export const PRICING_DATA_VERSION = '2026-12-09.2';
+export const PRICING_DATA_VERSION = '2026-12-11.1';
 export const PRICING_DATA_SOURCE = 'built-in-static-table';
 
 export const MODEL_PRICING_PER_M = {
@@ -432,6 +432,8 @@ export const MODEL_PRICING_PER_M = {
   'composer-2.5-fast': { input: 3.0, cacheRead: 0.5, output: 15.0 },
 
   // Other coding models
+  'minimax-m4': { input: 0.8, cacheRead: 0.05, cacheWrite: 0.8, output: 3.1 },
+  'muse-ember-1.1': { input: 0.07, cacheRead: 0.002, cacheWrite: 0, output: 0.35 },
   'kimi-k3.1-pro': { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },
   'kimi-k3': { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },
   k3: { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },

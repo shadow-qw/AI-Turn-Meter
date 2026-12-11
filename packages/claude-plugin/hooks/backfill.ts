@@ -12,6 +12,27 @@ export function totalInput(usage: {
   )
 }
 
+function mergeTranscriptUsage(
+  previous: TranscriptUsage | null,
+  next: TranscriptUsage
+): TranscriptUsage {
+  if (!previous) return next
+  if (totalInput(next) + (next.output_tokens || 0) <= 0) return previous
+  if (totalInput(previous) + (previous.output_tokens || 0) <= 0) return next
+  return {
+    input_tokens: Math.max(previous.input_tokens || 0, next.input_tokens || 0),
+    cache_creation_input_tokens: Math.max(
+      previous.cache_creation_input_tokens || 0,
+      next.cache_creation_input_tokens || 0
+    ),
+    cache_read_input_tokens: Math.max(
+      previous.cache_read_input_tokens || 0,
+      next.cache_read_input_tokens || 0
+    ),
+    output_tokens: Math.max(previous.output_tokens || 0, next.output_tokens || 0),
+  }
+}
+
 export function tpsOf(outputTokens: number, decodeMs: number | null): number | null {
   return decodeMs !== null && decodeMs >= 150 && outputTokens > 0
     ? Math.round((outputTokens / (decodeMs / 1000)) * 10) / 10
@@ -38,6 +59,7 @@ export type TranscriptLine = {
   isApiErrorMessage?: boolean
   isCompactSummary?: boolean
   timestamp?: string
+  requestRef?: string
   message?: {
     id?: string
     role?: string
@@ -146,7 +168,9 @@ export function parseTranscriptEvents(text: string): TranscriptEvent[] {
       continue
     }
     if (line.type !== 'assistant' || line.isSidechain || line.isApiErrorMessage) continue
-    const id = typeof line.message?.id === 'string' ? line.message.id : null
+    const id =
+      (typeof line.requestRef === 'string' && line.requestRef) ||
+      (typeof line.message?.id === 'string' ? line.message.id : null)
     if (!id) continue
     let group = groups.get(id)
     if (!group) {
@@ -167,7 +191,9 @@ export function parseTranscriptEvents(text: string): TranscriptEvent[] {
       if (group.lastBlockMs === null || ms > group.lastBlockMs) group.lastBlockMs = ms
     }
     const usage = line.message?.usage
-    if (usage && typeof usage.output_tokens === 'number') group.usage = usage
+    if (usage && typeof usage.output_tokens === 'number') {
+      group.usage = mergeTranscriptUsage(group.usage, usage)
+    }
     const content = line.message?.content
     if (!Array.isArray(content)) continue
     for (const block of content) {
@@ -248,7 +274,7 @@ export function rollupsFromBackfill(events: TranscriptEvent[]): TurnRollup[] {
       outputTokens += s.outputTokens
       inputTokens += s.inputTokens
       cacheReadTokens += s.cacheReadTokens
-      if (s.decodeMs !== null) {
+      if (s.decodeMs !== null && s.outputTokens > 0) {
         decodeMs += s.decodeMs
         timedOutputTokens += s.outputTokens
         hasDecode = true

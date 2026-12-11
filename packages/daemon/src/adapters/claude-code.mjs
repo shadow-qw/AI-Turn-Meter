@@ -61,6 +61,131 @@ function extractClaudeUsageMetrics(u) {
   };
 }
 
+function usageMetricsAreZero(u) {
+  return Boolean(
+    u &&
+      u.uncachedInput === 0 &&
+      u.cacheRead === 0 &&
+      u.cacheWrite === 0 &&
+      u.output === 0
+  );
+}
+
+function usageInputProfileMatches(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.uncachedInput === b.uncachedInput &&
+    a.cacheRead === b.cacheRead &&
+    a.cacheWrite === b.cacheWrite
+  );
+}
+
+function entryUsageIsZero(entry) {
+  return Boolean(
+    entry &&
+      entry.uncachedInput === 0 &&
+      entry.cacheRead === 0 &&
+      entry.cacheWrite === 0 &&
+      entry.output === 0
+  );
+}
+
+function callActiveMs(entry) {
+  if (
+    !entry ||
+    typeof entry.requestStartMs !== 'number' ||
+    !Number.isFinite(entry.requestStartMs) ||
+    typeof entry.lastTsMs !== 'number' ||
+    !Number.isFinite(entry.lastTsMs) ||
+    entry.lastTsMs <= entry.requestStartMs
+  ) {
+    return null;
+  }
+  return Math.round(entry.lastTsMs - entry.requestStartMs);
+}
+
+function callMetricWithBackfill(entry, field) {
+  const base = Number(entry?.[field]) || 0;
+  if (field === 'cacheWrite') {
+    return base + (Number(entry?.backfillCacheWrite5m) || 0) + (Number(entry?.backfillCacheWrite1h) || 0);
+  }
+  const backfillField = `backfill${field[0].toUpperCase()}${field.slice(1)}`;
+  return base + (Number(entry?.[backfillField]) || 0);
+}
+
+function stripModelContextSuffix(model) {
+  return typeof model === 'string' ? model.trim().replace(/(?:[-@](?:1m|200k)|\[(?:1m|200k)\])$/i, '') : '';
+}
+
+function nonNegInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function extractCostStateUsageRows(obj) {
+  const modelUsage = obj?.modelUsage;
+  if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return [];
+  const rows = [];
+  for (const [key, raw] of Object.entries(modelUsage)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const cacheWrite5m = nonNegInt(raw.cacheCreationEphemeral5mInputTokens);
+    const cacheWrite1h = nonNegInt(raw.cacheCreationEphemeral1hInputTokens);
+    const explicitCacheWrite = nonNegInt(raw.cacheCreationInputTokens);
+    const cacheWrite = Math.max(explicitCacheWrite, cacheWrite5m + cacheWrite1h);
+    rows.push({
+      key,
+      uncachedInput: nonNegInt(raw.inputTokens),
+      cacheRead: nonNegInt(raw.cacheReadInputTokens),
+      cacheWrite,
+      cacheWrite5m: cacheWrite5m || Math.max(0, cacheWrite - cacheWrite1h),
+      cacheWrite1h,
+      output: nonNegInt(raw.outputTokens),
+      thinking: nonNegInt(raw.thinkingTokens),
+    });
+  }
+  return rows;
+}
+
+function visibleEntryMetrics(entry) {
+  return {
+    uncachedInput: nonNegInt(entry?.uncachedInput),
+    cacheRead: nonNegInt(entry?.cacheRead),
+    cacheWrite5m: nonNegInt(entry?.cacheWrite5m),
+    cacheWrite1h: nonNegInt(entry?.cacheWrite1h),
+    output: nonNegInt(entry?.output),
+    thinking: nonNegInt(entry?.thinking),
+  };
+}
+
+function visibleEntryTokenTotal(entry) {
+  const u = visibleEntryMetrics(entry);
+  return u.uncachedInput + u.cacheRead + u.cacheWrite5m + u.cacheWrite1h + u.output;
+}
+
+function distributeInteger(total, weights) {
+  const amount = Math.max(0, Math.round(Number(total) || 0));
+  const count = Array.isArray(weights) ? weights.length : 0;
+  const out = Array(count).fill(0);
+  if (amount === 0 || count === 0) return out;
+  const weightSum = weights.reduce((sum, w) => sum + (Number.isFinite(w) && w > 0 ? w : 0), 0);
+  const effective = weightSum > 0 ? weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0)) : weights.map(() => 1);
+  const effectiveSum = weightSum > 0 ? weightSum : count;
+  const parts = effective.map((w, index) => {
+    const exact = (amount * w) / effectiveSum;
+    const base = Math.floor(exact);
+    out[index] = base;
+    return { index, fraction: exact - base };
+  });
+  let remainder = amount - out.reduce((sum, v) => sum + v, 0);
+  parts.sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  for (const part of parts) {
+    if (remainder <= 0) break;
+    out[part.index] += 1;
+    remainder -= 1;
+  }
+  return out;
+}
+
 function mergeIntervalsMs(intervals) {
   const valid = intervals
     .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e > s)
@@ -229,6 +354,8 @@ export class ClaudeSessionStreamParser {
     this.finalizedCount = 0;
     this.finalizedTurnUids = new Set();
     this.currentTurnUid = null;
+    this.apiRequests = new Map();
+    this.hasSeenTranscriptEntries = false;
   }
 
   _finalSessionId() {
@@ -249,6 +376,208 @@ export class ClaudeSessionStreamParser {
         ? this._finalSessionId()
         : `${this.resolvedHost}:${this._finalSessionId()}`;
     return `${this.resolvedTool}:${sessionScope}:${turnId}`;
+  }
+
+  _applyCostStateSnapshot(snapshot, rawTurns, foreignCalls) {
+    const rows = extractCostStateUsageRows(snapshot);
+    if (rows.length === 0 || !Array.isArray(rawTurns) || rawTurns.length === 0) return;
+
+    const allItems = [];
+    for (const rt of rawTurns) {
+      if (!rt || !Array.isArray(rt.callOrder)) continue;
+      for (const entry of rt.callOrder) {
+        if (!entry || !entry.model) continue;
+        allItems.push({ entry, rt, foreign: false });
+      }
+    }
+    if (foreignCalls instanceof Map) {
+      for (const entry of foreignCalls.values()) {
+        if (!entry || !entry.model) continue;
+        allItems.push({ entry, rt: null, foreign: true });
+      }
+    }
+    if (allItems.length === 0) return;
+
+    const weightOf = (item) => Math.max(1, callActiveMs(item.entry) || 1);
+    let totalCallCount = 0;
+    let ownedCallCount = 0;
+    for (const item of allItems) {
+      item.weight = weightOf(item);
+      totalCallCount += 1;
+      if (!item.foreign) ownedCallCount += 1;
+    }
+
+    const aliasToModel = new Map();
+    const addAlias = (alias, model) => {
+      if (typeof alias !== 'string' || typeof model !== 'string' || !model.trim()) return;
+      const clean = alias.trim();
+      if (!clean) return;
+      for (const candidate of [clean, stripModelContextSuffix(clean)]) {
+        const key = candidate.trim().toLowerCase();
+        if (key && !aliasToModel.has(key)) aliasToModel.set(key, model.trim());
+      }
+    };
+    for (const item of allItems) {
+      addAlias(item.entry.requestedModel, item.entry.model);
+      addAlias(item.entry.apiRequestModel, item.entry.model);
+    }
+
+    const resolveActualModel = (key) => {
+      const clean = typeof key === 'string' ? key.trim() : '';
+      if (!clean) return null;
+      const stripped = stripModelContextSuffix(clean);
+      const mapped =
+        aliasToModel.get(clean.toLowerCase()) || aliasToModel.get(stripped.toLowerCase()) || null;
+      if (mapped) return mapped;
+      if (!stripped || stripped.toLowerCase().startsWith('mythos-magpie-')) return null;
+      return stripped;
+    };
+
+    const metricFields = ['uncachedInput', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h', 'output', 'thinking'];
+    const hiddenRows = [];
+    for (const row of rows) {
+      const actualModel = resolveActualModel(row.key);
+      if (!actualModel) continue;
+      const candidates = allItems.filter((item) => item.entry.model === actualModel);
+      const visible = Object.fromEntries(metricFields.map((field) => [field, 0]));
+      for (const item of candidates) {
+        const metrics = visibleEntryMetrics(item.entry);
+        for (const field of metricFields) visible[field] += metrics[field];
+      }
+
+      let targetCacheWrite5m = row.cacheWrite5m;
+      let targetCacheWrite1h = row.cacheWrite1h;
+      if (targetCacheWrite5m + targetCacheWrite1h < row.cacheWrite) {
+        targetCacheWrite5m += row.cacheWrite - targetCacheWrite5m - targetCacheWrite1h;
+      }
+      const deficit = {
+        uncachedInput: Math.max(0, row.uncachedInput - visible.uncachedInput),
+        cacheRead: Math.max(0, row.cacheRead - visible.cacheRead),
+        cacheWrite5m: Math.max(0, targetCacheWrite5m - visible.cacheWrite5m),
+        cacheWrite1h: Math.max(0, targetCacheWrite1h - visible.cacheWrite1h),
+        output: Math.max(0, row.output - visible.output),
+        thinking: Math.max(0, row.thinking - visible.thinking),
+      };
+      if (!metricFields.some((field) => deficit[field] > 0)) continue;
+
+      if (candidates.length === 0) {
+        hiddenRows.push({ model: actualModel, deficit });
+        continue;
+      }
+
+      const zeroUsageCandidates = candidates.filter((item) => visibleEntryTokenTotal(item.entry) === 0);
+      const allocationPool = zeroUsageCandidates.length > 0 ? zeroUsageCandidates : candidates;
+      const weights = allocationPool.map((item) => item.weight || weightOf(item));
+      const allocations = Object.fromEntries(
+        metricFields.map((field) => [field, distributeInteger(deficit[field], weights)])
+      );
+      for (let i = 0; i < allocationPool.length; i += 1) {
+        const item = allocationPool[i];
+        if (item.foreign) continue;
+        let added = 0;
+        for (const field of metricFields) {
+          const amount = allocations[field][i] || 0;
+          if (amount <= 0) continue;
+          const backfillField = `backfill${field[0].toUpperCase()}${field.slice(1)}`;
+          item.entry[backfillField] = (Number(item.entry[backfillField]) || 0) + amount;
+          added += amount;
+        }
+        if (added > 0) item.entry.hasUsage = true;
+      }
+    }
+
+    if (hiddenRows.length === 0) return;
+    const foreignSharePresent = foreignCalls instanceof Map && foreignCalls.size > 0;
+    const ownershipScale = foreignSharePresent && totalCallCount > 0 ? ownedCallCount / totalCallCount : 1;
+    if (ownershipScale <= 0) return;
+    const targetTurns = rawTurns.filter((rt) => rt && Array.isArray(rt.callOrder) && rt.callOrder.length > 0);
+    if (targetTurns.length === 0) return;
+    const turnWeights = targetTurns.map((rt) =>
+      rt.callOrder.reduce((sum, entry) => sum + Math.max(1, callActiveMs(entry) || 1), 0)
+    );
+
+    for (const hidden of hiddenRows) {
+      const scaledDeficit = Object.fromEntries(
+        metricFields.map((field) => [field, Math.round(hidden.deficit[field] * ownershipScale)])
+      );
+      const allocations = Object.fromEntries(
+        metricFields.map((field) => [field, distributeInteger(scaledDeficit[field], turnWeights)])
+      );
+      for (let i = 0; i < targetTurns.length; i += 1) {
+        const rt = targetTurns[i];
+        let supplemental = (rt.supplementalUsage || []).find((s) => s.model === hidden.model);
+        if (!supplemental) {
+          supplemental = {
+            model: hidden.model,
+            uncachedInput: 0,
+            cacheRead: 0,
+            cacheWrite5m: 0,
+            cacheWrite1h: 0,
+            output: 0,
+            thinking: 0,
+            serviceTier: null,
+            inferenceGeo: null,
+          };
+          rt.supplementalUsage.push(supplemental);
+        }
+        for (const field of metricFields) {
+          supplemental[field] = (Number(supplemental[field]) || 0) + (allocations[field][i] || 0);
+        }
+      }
+    }
+  }
+
+  _trackForeignCall(foreignCalls, callKey, { obj, tsMs, metrics, model }) {
+    if (!(foreignCalls instanceof Map) || !callKey) return;
+    const requestRef = typeof obj.requestRef === 'string' ? obj.requestRef.trim() : '';
+    const apiRequest = requestRef ? this.apiRequests.get(requestRef) : null;
+    let entry = foreignCalls.get(callKey);
+    if (!entry) {
+      entry = {
+        id: callKey,
+        model: null,
+        requestedModel: null,
+        apiRequestModel: null,
+        requestStartMs: typeof apiRequest?.tsMs === 'number' ? apiRequest.tsMs : null,
+        firstTsMs: null,
+        lastTsMs: null,
+        uncachedInput: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        output: 0,
+        thinking: null,
+      };
+      foreignCalls.set(callKey, entry);
+    }
+    const requestedModel =
+      (typeof obj.requestedModel === 'string' && obj.requestedModel.trim()) ||
+      (typeof apiRequest?.model === 'string' && apiRequest.model.trim()) ||
+      '';
+    if (model && model.toLowerCase() !== 'unknown') entry.model = model;
+    if (!entry.requestedModel && requestedModel) entry.requestedModel = requestedModel;
+    if (!entry.apiRequestModel && apiRequest?.model) entry.apiRequestModel = apiRequest.model.trim();
+    if (typeof apiRequest?.tsMs === 'number' && Number.isFinite(apiRequest.tsMs)) {
+      if (entry.requestStartMs === null || apiRequest.tsMs < entry.requestStartMs) {
+        entry.requestStartMs = apiRequest.tsMs;
+      }
+    }
+    if (tsMs !== null) {
+      if (entry.firstTsMs === null || tsMs < entry.firstTsMs) entry.firstTsMs = tsMs;
+      if (entry.lastTsMs === null || tsMs > entry.lastTsMs) entry.lastTsMs = tsMs;
+    }
+    if (metrics) {
+      entry.uncachedInput = Math.max(entry.uncachedInput, metrics.uncachedInput);
+      entry.cacheRead = Math.max(entry.cacheRead, metrics.cacheRead);
+      entry.cacheWrite1h = Math.max(entry.cacheWrite1h, metrics.cacheWrite1h);
+      entry.cacheWrite = Math.max(entry.cacheWrite, metrics.cacheWrite);
+      entry.cacheWrite5m = Math.max(0, entry.cacheWrite - entry.cacheWrite1h);
+      entry.output = Math.max(entry.output, metrics.output);
+      if (metrics.thinking !== null) {
+        entry.thinking = entry.thinking === null ? metrics.thinking : Math.max(entry.thinking, metrics.thinking);
+      }
+    }
   }
 
   _finalizeRawTurn(rt, droppedTurnUids = null) {
@@ -275,24 +604,42 @@ export class ClaudeSessionStreamParser {
     let advisorCallCount = 0;
     const bucketMap = new Map();
 
+    let measuredActiveMs = 0;
+    let measuredOutputTokens = 0;
+    let visibleOutputTokens = 0;
     for (const c of usageCalls) {
-      uncachedInputTokens += c.uncachedInput;
-      cacheReadTokens += c.cacheRead;
-      cacheWriteTokens += c.cacheWrite;
-      outputTokens += c.output;
-      if (c.thinking !== null) {
-        thinkingTokens += c.thinking;
+      const uncachedInput = callMetricWithBackfill(c, 'uncachedInput');
+      const cacheRead = callMetricWithBackfill(c, 'cacheRead');
+      const cacheWrite5m = callMetricWithBackfill(c, 'cacheWrite5m');
+      const cacheWrite1h = callMetricWithBackfill(c, 'cacheWrite1h');
+      const cacheWrite = cacheWrite5m + cacheWrite1h;
+      const output = callMetricWithBackfill(c, 'output');
+      const activeMs = callActiveMs(c);
+      uncachedInputTokens += uncachedInput;
+      cacheReadTokens += cacheRead;
+      cacheWriteTokens += cacheWrite;
+      outputTokens += output;
+      visibleOutputTokens += c.output;
+      if (activeMs !== null && c.output > 0) {
+        measuredActiveMs += activeMs;
+        measuredOutputTokens += c.output;
+      }
+      const backfilledThinking = Number(c.backfillThinking) || 0;
+      if (c.thinking !== null || backfilledThinking > 0) {
+        thinkingTokens += (c.thinking || 0) + backfilledThinking;
         hasThinking = true;
       }
       accumulateUsageBucket(bucketMap, {
         model: c.model || rt.model,
         serviceTier: c.serviceTier,
         inferenceGeo: c.inferenceGeo,
-        uncachedInput: c.uncachedInput,
-        cacheRead: c.cacheRead,
-        cacheWrite5m: c.cacheWrite5m,
-        cacheWrite1h: c.cacheWrite1h,
-        output: c.output,
+        uncachedInput,
+        cacheRead,
+        cacheWrite5m,
+        cacheWrite1h,
+        output,
+        activeMs,
+        timedOutput: c.output,
       });
 
       if (c.advisorIterations && c.advisorIterations.size > 0) {
@@ -310,6 +657,7 @@ export class ClaudeSessionStreamParser {
           cacheReadTokens += adv.cacheRead;
           cacheWriteTokens += adv.cacheWrite;
           outputTokens += adv.output;
+          visibleOutputTokens += adv.output;
           if (adv.thinking !== null) {
             thinkingTokens += adv.thinking;
             hasThinking = true;
@@ -326,6 +674,36 @@ export class ClaudeSessionStreamParser {
           });
         }
       }
+    }
+
+    for (const supplemental of rt.supplementalUsage || []) {
+      const uncachedInput = Number(supplemental.uncachedInput) || 0;
+      const cacheRead = Number(supplemental.cacheRead) || 0;
+      const cacheWrite5m = Number(supplemental.cacheWrite5m) || 0;
+      const cacheWrite1h = Number(supplemental.cacheWrite1h) || 0;
+      const output = Number(supplemental.output) || 0;
+      const thinking = Number(supplemental.thinking) || 0;
+      if (uncachedInput === 0 && cacheRead === 0 && cacheWrite5m === 0 && cacheWrite1h === 0 && output === 0) {
+        continue;
+      }
+      uncachedInputTokens += uncachedInput;
+      cacheReadTokens += cacheRead;
+      cacheWriteTokens += cacheWrite5m + cacheWrite1h;
+      outputTokens += output;
+      if (thinking > 0) {
+        thinkingTokens += thinking;
+        hasThinking = true;
+      }
+      accumulateUsageBucket(bucketMap, {
+        model: supplemental.model,
+        serviceTier: supplemental.serviceTier,
+        inferenceGeo: supplemental.inferenceGeo,
+        uncachedInput,
+        cacheRead,
+        cacheWrite5m,
+        cacheWrite1h,
+        output,
+      });
     }
 
     const totalInputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
@@ -359,7 +737,12 @@ export class ClaudeSessionStreamParser {
 
     let modelActiveMs = null;
     let tpsMethod = 'unavailable';
-    if (durationMs !== null) {
+    let tps = null;
+    if (measuredActiveMs >= 150 && measuredOutputTokens > 0) {
+      modelActiveMs = Math.round(measuredActiveMs);
+      tpsMethod = 'active_model';
+      tps = Number((measuredOutputTokens / (modelActiveMs / 1000)).toFixed(1));
+    } else if (durationMs !== null) {
       const withoutTools = Math.max(0, durationMs - toolWaitMs);
       if (toolWaitMs > 0 && withoutTools >= 150) {
         modelActiveMs = withoutTools;
@@ -371,16 +754,17 @@ export class ClaudeSessionStreamParser {
         modelActiveMs = durationMs;
         tpsMethod = 'unavailable';
       }
-    }
 
-    const denomMs = modelActiveMs !== null && modelActiveMs >= 150 ? modelActiveMs : null;
-    const tps =
-      denomMs !== null && outputTokens > 0
-        ? Number((outputTokens / (denomMs / 1000)).toFixed(1))
-        : null;
+      const denomMs = modelActiveMs !== null && modelActiveMs >= 150 ? modelActiveMs : null;
+      tps =
+        denomMs !== null && visibleOutputTokens > 0
+          ? Number((visibleOutputTokens / (denomMs / 1000)).toFixed(1))
+          : null;
+    }
     if (tps === null) {
       tpsMethod = 'unavailable';
     }
+    const timedOutputTokens = measuredOutputTokens > 0 ? measuredOutputTokens : visibleOutputTokens;
 
     return {
       turnUid,
@@ -398,6 +782,7 @@ export class ClaudeSessionStreamParser {
       cacheReadTokens,
       cacheWriteTokens,
       outputTokens,
+      timedOutputTokens,
       thinkingTokens: hasThinking ? thinkingTokens : null,
       durationMs,
       modelActiveMs,
@@ -425,6 +810,12 @@ export class ClaudeSessionStreamParser {
     };
 
     const dirtyTurns = [];
+    const costStates = [];
+    const foreignCalls = new Map();
+    const finalizedHistories = [];
+    const hadPriorTranscriptState = Boolean(
+      this.hasSeenTranscriptEntries || this.current || this.finalizedCount > 0
+    );
     let currentDirty = false;
     let addedNewTurnUid = false;
     let needsFullReparse = false;
@@ -436,6 +827,8 @@ export class ClaudeSessionStreamParser {
       currentDirty = false;
       this.finalizedCount += 1;
       const record = this._finalizeRawTurn(closed, droppedTurnUids);
+      const history = { rt: closed, recordIndex: record ? dirtyTurns.length : -1 };
+      finalizedHistories.push(history);
       if (record) {
         dirtyTurns.push(record);
         if (!this.finalizedTurnUids.has(record.turnUid)) {
@@ -468,6 +861,7 @@ export class ClaudeSessionStreamParser {
         callRound: 0,
         needsNextCallRound: false,
         anonSeq: 0,
+        supplementalUsage: [],
       };
       currentDirty = true;
       return this.current;
@@ -517,7 +911,30 @@ export class ClaudeSessionStreamParser {
 
       const tsMs = parseTimestampMs(obj.timestamp);
 
+      if (obj.type === 'api-request') {
+        const requestId = typeof obj.id === 'string' ? obj.id.trim() : '';
+        if (requestId) {
+          setBoundedParserCache(
+            this.apiRequests,
+            requestId,
+            {
+              tsMs,
+              model: typeof obj.params?.model === 'string' ? obj.params.model.trim() : '',
+            },
+            4096
+          );
+        }
+        this.hasSeenTranscriptEntries = true;
+        continue;
+      }
+
+      if (obj.type === 'cost-state') {
+        costStates.push(obj);
+        continue;
+      }
+
       if (obj.type === 'user') {
+        this.hasSeenTranscriptEntries = true;
         const kind = classifyUserEntry(obj);
         if (kind === 'user_prompt') {
           startTurn(tsMs, lineCwd);
@@ -542,35 +959,16 @@ export class ClaudeSessionStreamParser {
       const msg = obj.message;
       if (!msg || typeof msg !== 'object') continue;
 
+      this.hasSeenTranscriptEntries = true;
       const rawMsgId = typeof msg.id === 'string' ? msg.id.trim() : '';
       const rawReqId = typeof obj.requestId === 'string' ? obj.requestId.trim() : '';
+      const rawRequestRef = typeof obj.requestRef === 'string' ? obj.requestRef.trim() : '';
       const tsKey =
         typeof obj.timestamp === 'string' && obj.timestamp.trim()
           ? obj.timestamp.trim()
           : tsMs !== null
             ? String(tsMs)
             : '';
-
-      if (rawMsgId) {
-        const rawUuid = typeof obj.uuid === 'string' ? obj.uuid.trim() : '';
-        const scopeSessionId =
-          (typeof obj.sessionId === 'string' && obj.sessionId.trim()) || this._finalSessionId();
-        const callKey = rawReqId
-          ? `${rawMsgId}|${rawReqId}`
-          : rawUuid
-            ? `${rawMsgId}||${rawUuid}|${tsKey}`
-            : tsKey
-              ? `${rawMsgId}||${tsKey}`
-              : `${rawMsgId}||${scopeSessionId}`;
-        seenCallKeys?.add(callKey);
-        if (callIsForeign(callKey)) {
-          if (this.current) {
-            this.current.hadForeignCall = true;
-            currentDirty = true;
-          }
-          continue;
-        }
-      }
 
       const rawModel = typeof msg.model === 'string' ? msg.model.trim() : '';
       if (rawModel === '<synthetic>') continue;
@@ -582,6 +980,43 @@ export class ClaudeSessionStreamParser {
 
       if (!hasUsage && textParts.length === 0 && !hasToolUse) continue;
 
+      const nextMetrics = hasUsage ? extractClaudeUsageMetrics(usage) : null;
+      let primaryCallKey = null;
+      if (rawMsgId) {
+        const rawUuid = typeof obj.uuid === 'string' ? obj.uuid.trim() : '';
+        const scopeSessionId =
+          (typeof obj.sessionId === 'string' && obj.sessionId.trim()) || this._finalSessionId();
+        const lineCallKey = rawReqId
+          ? `${rawMsgId}|${rawReqId}`
+          : rawUuid
+            ? `${rawMsgId}||${rawUuid}|${tsKey}`
+            : tsKey
+              ? `${rawMsgId}||${tsKey}`
+              : `${rawMsgId}||${scopeSessionId}`;
+        primaryCallKey = rawReqId
+          ? `${rawMsgId}|${rawReqId}`
+          : rawRequestRef
+            ? `${rawMsgId}|ref:${rawRequestRef}`
+            : lineCallKey;
+        const ownershipKeys = new Set([primaryCallKey, lineCallKey]);
+        for (const key of ownershipKeys) seenCallKeys?.add(key);
+        const foreign = Array.from(ownershipKeys).some((key) => callIsForeign(key));
+        if (foreign) {
+          this._trackForeignCall(foreignCalls, primaryCallKey, {
+            obj,
+            msg,
+            tsMs,
+            metrics: nextMetrics,
+            model: rawModel,
+          });
+          if (this.current) {
+            this.current.hadForeignCall = true;
+            currentDirty = true;
+          }
+          continue;
+        }
+      }
+
       if (!this.current) {
         startTurn(tsMs, lineCwd);
       }
@@ -591,23 +1026,30 @@ export class ClaudeSessionStreamParser {
       }
       currentDirty = true;
 
-      const nextMetrics = hasUsage ? extractClaudeUsageMetrics(usage) : null;
       let callMapKey;
       if (rawMsgId && rawReqId) {
         callMapKey = `${rawMsgId}|${rawReqId}`;
+      } else if (rawMsgId && rawRequestRef) {
+        callMapKey = `${rawMsgId}|ref:${rawRequestRef}`;
       } else if (rawMsgId) {
         const prevKey = this.current.latestRequestlessKeyByMsgId.get(rawMsgId);
         const prevEntry = prevKey ? this.current.calls.get(prevKey) : null;
+        const hasApiBlockIndex = typeof obj.apiBlockIndex === 'number' && Number.isFinite(obj.apiBlockIndex);
+        const usageCompatible = Boolean(
+          !nextMetrics ||
+            !prevEntry?.hasUsage ||
+            usageInputProfileMatches(prevEntry, nextMetrics) ||
+            usageMetricsAreZero(nextMetrics) ||
+            entryUsageIsZero(prevEntry)
+        );
         const canReuseStreaming =
           Boolean(prevEntry) &&
           prevEntry.callRound === this.current.callRound &&
+          usageCompatible &&
           (prevEntry.lastTsKey === tsKey ||
-            (prevEntry.stopReason === null &&
-              (!nextMetrics ||
-                !prevEntry.hasUsage ||
-                (prevEntry.uncachedInput === nextMetrics.uncachedInput &&
-                  prevEntry.cacheRead === nextMetrics.cacheRead &&
-                  prevEntry.cacheWrite === nextMetrics.cacheWrite))));
+            prevEntry.stopReason === null ||
+            hasApiBlockIndex ||
+            prevEntry.hasApiBlockIndex === true);
         if (canReuseStreaming) {
           callMapKey = prevKey;
         } else {
@@ -640,6 +1082,11 @@ export class ClaudeSessionStreamParser {
         this.current.pendingToolStartMs = tsMs;
       }
 
+      const apiRequest = rawRequestRef ? this.apiRequests.get(rawRequestRef) : null;
+      const requestedModel =
+        (typeof obj.requestedModel === 'string' && obj.requestedModel.trim()) ||
+        (typeof apiRequest?.model === 'string' && apiRequest.model.trim()) ||
+        '';
       let entry = this.current.calls.get(callMapKey);
       if (!entry) {
         entry = {
@@ -658,6 +1105,19 @@ export class ClaudeSessionStreamParser {
           thinking: null,
           serviceTier: null,
           inferenceGeo: null,
+          requestRef: rawRequestRef || null,
+          requestedModel: requestedModel || null,
+          apiRequestModel: typeof apiRequest?.model === 'string' ? apiRequest.model.trim() : null,
+          requestStartMs: typeof apiRequest?.tsMs === 'number' ? apiRequest.tsMs : null,
+          firstTsMs: null,
+          lastTsMs: null,
+          hasApiBlockIndex: false,
+          backfillUncachedInput: 0,
+          backfillCacheRead: 0,
+          backfillCacheWrite5m: 0,
+          backfillCacheWrite1h: 0,
+          backfillOutput: 0,
+          backfillThinking: 0,
           advisorIterations: new Map(),
           textParts: [],
           seenTexts: new Set(),
@@ -666,6 +1126,21 @@ export class ClaudeSessionStreamParser {
         this.current.callOrder.push(entry);
       }
       entry.lastTsKey = tsKey;
+      if (!entry.requestRef && rawRequestRef) entry.requestRef = rawRequestRef;
+      if (!entry.requestedModel && requestedModel) entry.requestedModel = requestedModel;
+      if (!entry.apiRequestModel && apiRequest?.model) entry.apiRequestModel = apiRequest.model.trim();
+      if (typeof apiRequest?.tsMs === 'number' && Number.isFinite(apiRequest.tsMs)) {
+        if (entry.requestStartMs === null || apiRequest.tsMs < entry.requestStartMs) {
+          entry.requestStartMs = apiRequest.tsMs;
+        }
+      }
+      if (tsMs !== null) {
+        if (entry.firstTsMs === null || tsMs < entry.firstTsMs) entry.firstTsMs = tsMs;
+        if (entry.lastTsMs === null || tsMs > entry.lastTsMs) entry.lastTsMs = tsMs;
+      }
+      if (typeof obj.apiBlockIndex === 'number' && Number.isFinite(obj.apiBlockIndex)) {
+        entry.hasApiBlockIndex = true;
+      }
       if (typeof msg.stop_reason === 'string' && msg.stop_reason.trim()) {
         entry.stopReason = msg.stop_reason.trim();
       }
@@ -738,6 +1213,33 @@ export class ClaudeSessionStreamParser {
         if (!entry.seenTexts.has(part)) {
           entry.seenTexts.add(part);
           entry.textParts.push(part);
+        }
+      }
+    }
+
+    if (costStates.length > 0) {
+      if (hadPriorTranscriptState) {
+        needsFullReparse = true;
+      } else {
+        const rawTurns = finalizedHistories.map((history) => history.rt);
+        if (this.current) rawTurns.push(this.current);
+        this._applyCostStateSnapshot(costStates[costStates.length - 1], rawTurns, foreignCalls);
+        for (const history of finalizedHistories) {
+          const adjusted = this._finalizeRawTurn(history.rt, null);
+          if (!adjusted) continue;
+          if (history.recordIndex >= 0) {
+            dirtyTurns[history.recordIndex] = adjusted;
+          } else {
+            dirtyTurns.push(adjusted);
+          }
+          if (Array.isArray(droppedTurnUids)) {
+            const droppedIndex = droppedTurnUids.indexOf(adjusted.turnUid);
+            if (droppedIndex >= 0) droppedTurnUids.splice(droppedIndex, 1);
+          }
+          if (!this.finalizedTurnUids.has(adjusted.turnUid)) {
+            this.finalizedTurnUids.add(adjusted.turnUid);
+            addedNewTurnUid = true;
+          }
         }
       }
     }

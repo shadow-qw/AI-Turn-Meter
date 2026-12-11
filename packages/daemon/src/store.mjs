@@ -76,7 +76,7 @@ const RECENT_SESSIONS_CACHE_TTL_MS = 15_000;
  * producing data that historical files must be re-parsed for (e.g. usage buckets); every file
  * ingested under an older revision is then re-parsed once on the next scan.
  */
-export const INGEST_PARSER_REV = 4;
+export const INGEST_PARSER_REV = 5;
 
 function normalizeWorkspacePath(raw) {
   if (typeof raw !== 'string') return '';
@@ -149,6 +149,8 @@ function addTurnToAccumulator(acc, row, customRates) {
   const thinking = Number(row.thinking_tokens) || 0;
   const calls = Math.max(1, Number(row.call_count) || 1);
   const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
+  const rawTimedOut = Number(row.timed_output_tokens);
+  const timedOut = Number.isFinite(rawTimedOut) && rawTimedOut >= 0 ? Math.min(out, rawTimedOut) : out;
 
   acc.turnCount += 1;
   acc.callCount += calls;
@@ -158,9 +160,9 @@ function addTurnToAccumulator(acc, row, customRates) {
   acc.cacheWriteTokens += cacheWrite;
   acc.outputTokens += out;
   acc.thinkingTokens += thinking;
-  if (tps !== null && out > 0) {
-    acc.tpsOutputSum += out;
-    acc.tpsDurationSecSum += out / tps;
+  if (tps !== null && timedOut > 0) {
+    acc.tpsOutputSum += timedOut;
+    acc.tpsDurationSecSum += timedOut / tps;
   }
 
   const cost = estimateTurnCost(
@@ -200,6 +202,8 @@ function addCachedRowToAccumulator(acc, row) {
   const thinking = Number(row.thinking_tokens) || 0;
   const calls = Math.max(1, Number(row.call_count) || 1);
   const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
+  const rawTimedOut = Number(row.timed_output_tokens);
+  const timedOut = Number.isFinite(rawTimedOut) && rawTimedOut >= 0 ? Math.min(out, rawTimedOut) : out;
 
   acc.turnCount += 1;
   acc.callCount += calls;
@@ -209,9 +213,9 @@ function addCachedRowToAccumulator(acc, row) {
   acc.cacheWriteTokens += cacheWrite;
   acc.outputTokens += out;
   acc.thinkingTokens += thinking;
-  if (tps !== null && out > 0) {
-    acc.tpsOutputSum += out;
-    acc.tpsDurationSecSum += out / tps;
+  if (tps !== null && timedOut > 0) {
+    acc.tpsOutputSum += timedOut;
+    acc.tpsDurationSecSum += timedOut / tps;
   }
 
   if (Number(row.cached_cost_priced) === 1) {
@@ -365,6 +369,7 @@ export class TurnStore {
         cache_read_tokens INTEGER NOT NULL,
         cache_write_tokens INTEGER NOT NULL,
         output_tokens INTEGER NOT NULL,
+        timed_output_tokens INTEGER,
         thinking_tokens INTEGER,
         cache_rate_pct REAL,
         duration_ms INTEGER,
@@ -573,6 +578,7 @@ export class TurnStore {
       ['cached_pricing_sig', "ALTER TABLE turns ADD COLUMN cached_pricing_sig TEXT NOT NULL DEFAULT '';"],
       ['local_day', "ALTER TABLE turns ADD COLUMN local_day TEXT NOT NULL DEFAULT '';"],
       ['service_tier', 'ALTER TABLE turns ADD COLUMN service_tier TEXT;'],
+      ['timed_output_tokens', 'ALTER TABLE turns ADD COLUMN timed_output_tokens INTEGER;'],
     ];
     for (const [colName, sql] of rollupColumns) {
       if (!turnCols.has(colName)) {
@@ -622,7 +628,8 @@ export class TurnStore {
       CREATE INDEX IF NOT EXISTS idx_daily_rollup_tool_day
         ON daily_rollup(tool, local_day);
 
-      CREATE TRIGGER IF NOT EXISTS tr_turns_rollup_ai
+      DROP TRIGGER IF EXISTS tr_turns_rollup_ai;
+      CREATE TRIGGER tr_turns_rollup_ai
       AFTER INSERT ON turns
       WHEN NEW.local_day != ''
       BEGIN
@@ -645,8 +652,8 @@ export class TurnStore {
           COALESCE(NEW.cache_write_tokens, 0),
           COALESCE(NEW.output_tokens, 0),
           COALESCE(NEW.thinking_tokens, 0),
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) ELSE 0.0 END,
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) / NEW.tps ELSE 0.0 END,
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) ELSE 0.0 END,
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) / NEW.tps ELSE 0.0 END,
           CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_cost_usd, 0.0) ELSE 0.0 END,
           CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_savings_usd, 0.0) ELSE 0.0 END,
           CASE WHEN NEW.cached_cost_priced = 1 THEN 1 ELSE 0 END,
@@ -669,7 +676,8 @@ export class TurnStore {
           unpriced_turn_count = daily_rollup.unpriced_turn_count + excluded.unpriced_turn_count;
       END;
 
-      CREATE TRIGGER IF NOT EXISTS tr_turns_rollup_ad
+      DROP TRIGGER IF EXISTS tr_turns_rollup_ad;
+      CREATE TRIGGER tr_turns_rollup_ad
       AFTER DELETE ON turns
       WHEN OLD.local_day != ''
       BEGIN
@@ -682,8 +690,8 @@ export class TurnStore {
           cache_write_tokens = cache_write_tokens - COALESCE(OLD.cache_write_tokens, 0),
           output_tokens = output_tokens - COALESCE(OLD.output_tokens, 0),
           thinking_tokens = thinking_tokens - COALESCE(OLD.thinking_tokens, 0),
-          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) ELSE 0.0 END),
-          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) / OLD.tps ELSE 0.0 END),
+          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) ELSE 0.0 END),
+          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) / OLD.tps ELSE 0.0 END),
           cost_usd_sum = cost_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_cost_usd, 0.0) ELSE 0.0 END),
           savings_usd_sum = savings_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_savings_usd, 0.0) ELSE 0.0 END),
           priced_turn_count = priced_turn_count - (CASE WHEN OLD.cached_cost_priced = 1 THEN 1 ELSE 0 END),
@@ -707,7 +715,7 @@ export class TurnStore {
       CREATE TRIGGER tr_turns_rollup_au
       AFTER UPDATE OF
         tool, model, workspace_path, call_count, total_input_tokens, uncached_input_tokens,
-        cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, tps,
+        cache_read_tokens, cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
         cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial, local_day
       ON turns
       BEGIN
@@ -720,8 +728,8 @@ export class TurnStore {
           cache_write_tokens = cache_write_tokens - COALESCE(OLD.cache_write_tokens, 0),
           output_tokens = output_tokens - COALESCE(OLD.output_tokens, 0),
           thinking_tokens = thinking_tokens - COALESCE(OLD.thinking_tokens, 0),
-          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) ELSE 0.0 END),
-          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND OLD.output_tokens > 0 THEN CAST(OLD.output_tokens AS REAL) / OLD.tps ELSE 0.0 END),
+          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) ELSE 0.0 END),
+          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) / OLD.tps ELSE 0.0 END),
           cost_usd_sum = cost_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_cost_usd, 0.0) ELSE 0.0 END),
           savings_usd_sum = savings_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_savings_usd, 0.0) ELSE 0.0 END),
           priced_turn_count = priced_turn_count - (CASE WHEN OLD.cached_cost_priced = 1 THEN 1 ELSE 0 END),
@@ -758,8 +766,8 @@ export class TurnStore {
           COALESCE(NEW.cache_write_tokens, 0),
           COALESCE(NEW.output_tokens, 0),
           COALESCE(NEW.thinking_tokens, 0),
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) ELSE 0.0 END,
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND NEW.output_tokens > 0 THEN CAST(NEW.output_tokens AS REAL) / NEW.tps ELSE 0.0 END,
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) ELSE 0.0 END,
+          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) / NEW.tps ELSE 0.0 END,
           CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_cost_usd, 0.0) ELSE 0.0 END,
           CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_savings_usd, 0.0) ELSE 0.0 END,
           CASE WHEN NEW.cached_cost_priced = 1 THEN 1 ELSE 0 END,
@@ -806,7 +814,7 @@ export class TurnStore {
         turn_uid, tool, host, session_id, turn_id, model,
         workspace_path, workspace_hash, started_at_ms, completed_at_ms,
         call_count, total_input_tokens, uncached_input_tokens,
-        cache_read_tokens, cache_write_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, output_tokens, timed_output_tokens,
         thinking_tokens, cache_rate_pct, duration_ms, model_active_ms,
         ttft_ms, tps, tps_method, reply_preview, explicit_cost_usd, usage_buckets_json,
         service_tier, cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial,
@@ -815,7 +823,7 @@ export class TurnStore {
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
@@ -834,6 +842,7 @@ export class TurnStore {
         cache_read_tokens = excluded.cache_read_tokens,
         cache_write_tokens = excluded.cache_write_tokens,
         output_tokens = excluded.output_tokens,
+        timed_output_tokens = excluded.timed_output_tokens,
         thinking_tokens = COALESCE(excluded.thinking_tokens, turns.thinking_tokens),
         cache_rate_pct = excluded.cache_rate_pct,
         duration_ms = excluded.duration_ms,
@@ -1270,8 +1279,8 @@ export class TurnStore {
             COALESCE(SUM(cache_write_tokens), 0),
             COALESCE(SUM(output_tokens), 0),
             COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0),
-            COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) ELSE 0.0 END), 0.0),
-            COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) / tps ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0 THEN CAST(COALESCE(timed_output_tokens, output_tokens) AS REAL) ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0 THEN CAST(COALESCE(timed_output_tokens, output_tokens) AS REAL) / tps ELSE 0.0 END), 0.0),
             COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd ELSE 0.0 END), 0.0),
             COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_savings_usd ELSE 0.0 END), 0.0),
             COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN 1 ELSE 0 END), 0),
@@ -1388,6 +1397,7 @@ export class TurnStore {
       prev.cache_read_tokens !== t.cacheReadTokens ||
       prev.cache_write_tokens !== t.cacheWriteTokens ||
       prev.output_tokens !== t.outputTokens ||
+      prev.timed_output_tokens !== t.timedOutputTokens ||
       (t.thinkingTokens !== null && prev.thinking_tokens !== t.thinkingTokens) ||
       (!preserveStreaming && (prev.tps !== t.tps || (t.tps !== null && prev.tps_method !== t.tpsMethod))) ||
       prev.call_count !== t.callCount ||
@@ -1452,6 +1462,7 @@ export class TurnStore {
             t.cacheReadTokens,
             t.cacheWriteTokens,
             t.outputTokens,
+            t.timedOutputTokens,
             t.thinkingTokens,
             t.cacheRatePct,
             t.durationMs,
@@ -1640,6 +1651,7 @@ export class TurnStore {
       cacheReadTokens: row.cache_read_tokens,
       cacheWriteTokens: row.cache_write_tokens,
       outputTokens: row.output_tokens,
+      timedOutputTokens: row.timed_output_tokens,
       thinkingTokens: row.thinking_tokens,
       durationMs: row.duration_ms,
       modelActiveMs: row.model_active_ms,
@@ -2046,16 +2058,19 @@ export class TurnStore {
           COALESCE(SUM(output_tokens), 0) AS week_output,
           COALESCE(SUM(CASE WHEN completed_at_ms >= ? THEN 1 ELSE 0 END), 0) AS today_turns,
           COUNT(*) AS week_turns,
-          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0
-            THEN CAST(output_tokens AS REAL) / tps ELSE 0 END), 0) AS week_active_seconds
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0
+            THEN COALESCE(timed_output_tokens, output_tokens) ELSE 0 END), 0) AS week_tps_output,
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0
+            THEN CAST(COALESCE(timed_output_tokens, output_tokens) AS REAL) / tps ELSE 0 END), 0) AS week_active_seconds
          FROM turns
          WHERE tool = 'claude' AND host = ? AND completed_at_ms >= ?`
       )
       .get(todayStartMs, todayStartMs, todayStartMs, todayStartMs, host, weekStartMs);
     const round = (v) => Number((Number(v) || 0).toFixed(6));
     const weekOutput = Number(row?.week_output) || 0;
+    const weekTpsOutput = Number(row?.week_tps_output) || 0;
     const activeSeconds = Number(row?.week_active_seconds) || 0;
-    const tps = activeSeconds > 0 && weekOutput > 0 ? Number((weekOutput / activeSeconds).toFixed(1)) : null;
+    const tps = activeSeconds > 0 && weekTpsOutput > 0 ? Number((weekTpsOutput / activeSeconds).toFixed(1)) : null;
     return {
       todayCostUsd: round(row?.today_cost),
       trailing7dCostUsd: round(row?.week_cost),
@@ -3374,8 +3389,8 @@ export class TurnStore {
           COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
           COALESCE(SUM(output_tokens), 0) AS output_tokens,
           COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) AS thinking_tokens,
-          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) ELSE 0.0 END), 0.0) AS tps_output_sum,
-          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0 THEN CAST(output_tokens AS REAL) / tps ELSE 0.0 END), 0.0) AS tps_duration_sec_sum,
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0 THEN CAST(COALESCE(timed_output_tokens, output_tokens) AS REAL) ELSE 0.0 END), 0.0) AS tps_output_sum,
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0 THEN CAST(COALESCE(timed_output_tokens, output_tokens) AS REAL) / tps ELSE 0.0 END), 0.0) AS tps_duration_sec_sum,
           COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd ELSE 0.0 END), 0.0) AS cost_usd_sum,
           COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN cached_savings_usd ELSE 0.0 END), 0.0) AS savings_usd_sum,
           COALESCE(SUM(CASE WHEN cached_cost_priced = 1 THEN 1 ELSE 0 END), 0) AS priced_turn_count,
