@@ -215,9 +215,11 @@ export class ClaudeSessionStreamParser {
     workspacePath = null,
     filePath = '',
     tool = 'claude',
+    host = 'claude-code',
   } = {}) {
     this.filePath = filePath;
     this.resolvedTool = typeof tool === 'string' && tool.trim() ? tool.trim() : 'claude';
+    this.resolvedHost = typeof host === 'string' && host.trim() ? host.trim() : 'claude-code';
     this.resolvedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
     this.resolvedWorkspacePath =
       typeof workspacePath === 'string' && workspacePath.trim() ? workspacePath.trim() : null;
@@ -238,13 +240,21 @@ export class ClaudeSessionStreamParser {
   }
 
   _turnUidFor(rt) {
-    return `${this.resolvedTool}:${this._finalSessionId()}:${this._turnIdFor(rt)}`;
+    return this._turnUidFromTurnId(this._turnIdFor(rt));
+  }
+
+  _turnUidFromTurnId(turnId) {
+    const sessionScope =
+      this.resolvedHost === 'claude-code'
+        ? this._finalSessionId()
+        : `${this.resolvedHost}:${this._finalSessionId()}`;
+    return `${this.resolvedTool}:${sessionScope}:${turnId}`;
   }
 
   _finalizeRawTurn(rt, droppedTurnUids = null) {
     const usageCalls = rt.callOrder.filter((c) => c.hasUsage);
     const turnId = this._turnIdFor(rt);
-    const turnUid = `${this.resolvedTool}:${this._finalSessionId()}:${turnId}`;
+    const turnUid = this._turnUidFromTurnId(turnId);
     const markDropped = () => {
       if (rt.hadForeignCall && Array.isArray(droppedTurnUids)) {
         droppedTurnUids.push(turnUid);
@@ -375,7 +385,7 @@ export class ClaudeSessionStreamParser {
     return {
       turnUid,
       tool: this.resolvedTool,
-      host: 'claude-code',
+      host: this.resolvedHost,
       sessionId: this._finalSessionId(),
       turnId,
       model: rt.model,
@@ -542,11 +552,16 @@ export class ClaudeSessionStreamParser {
             : '';
 
       if (rawMsgId) {
+        const rawUuid = typeof obj.uuid === 'string' ? obj.uuid.trim() : '';
         const scopeSessionId =
           (typeof obj.sessionId === 'string' && obj.sessionId.trim()) || this._finalSessionId();
         const callKey = rawReqId
           ? `${rawMsgId}|${rawReqId}`
-          : `${rawMsgId}||${scopeSessionId}|${tsKey}`;
+          : rawUuid
+            ? `${rawMsgId}||${rawUuid}|${tsKey}`
+            : tsKey
+              ? `${rawMsgId}||${tsKey}`
+              : `${rawMsgId}||${scopeSessionId}`;
         seenCallKeys?.add(callKey);
         if (callIsForeign(callKey)) {
           if (this.current) {
@@ -766,6 +781,7 @@ export function parseClaudeCodeSessionContent(
     workspacePath = null,
     filePath = '',
     tool = 'claude',
+    host = 'claude-code',
     // Cross-file dedupe: resumed/forked sessions copy earlier API calls (same message.id +
     // requestId) into a new file. Calls for which isForeignCall(key) is true belong to another
     // file and are skipped; every key seen is added to seenCallKeys; turns left empty only
@@ -776,7 +792,7 @@ export function parseClaudeCodeSessionContent(
   } = {}
 ) {
   if (typeof content !== 'string' || !content.trim()) return [];
-  const parser = new ClaudeSessionStreamParser({ sessionId, workspacePath, filePath, tool });
+  const parser = new ClaudeSessionStreamParser({ sessionId, workspacePath, filePath, tool, host });
   const { turns } = parser.feedLines(content.split(/\r?\n/), {
     isForeignCall,
     seenCallKeys,
@@ -799,12 +815,21 @@ export class ClaudeCodeAdapter {
     store,
     onTurns,
     claudeRoot = join(homedir(), '.claude'),
+    additionalRoots = [],
     isEnabled = () => true,
   }) {
     this.store = store;
     this.onTurns = onTurns;
     this.claudeRoot = claudeRoot;
     this.projectsDir = join(claudeRoot, 'projects');
+    this.roots = [
+      { projectsDir: this.projectsDir, host: 'claude-code', tool: 'claude' },
+      ...(Array.isArray(additionalRoots) ? additionalRoots : []).map((root) => ({
+        projectsDir: typeof root?.projectsDir === 'string' ? root.projectsDir : join(root?.root || '', 'projects'),
+        host: root?.host || 'claude',
+        tool: root?.tool || 'claude',
+      })),
+    ].filter((root) => root.projectsDir);
     this.isEnabled = isEnabled;
     this.fileMtimes = new Map();
     this.fileParsers = new Map();
@@ -817,20 +842,20 @@ export class ClaudeCodeAdapter {
     this.readFileCallsForTests = 0;
   }
 
-  listSessionFiles() {
+  _listSessionFilesInRoot({ projectsDir, host, tool }) {
     const results = [];
-    if (!existsSync(this.projectsDir)) return results;
+    if (!existsSync(projectsDir)) return results;
 
     let projDirs;
     try {
-      projDirs = readdirSync(this.projectsDir, { withFileTypes: true });
+      projDirs = readdirSync(projectsDir, { withFileTypes: true });
     } catch {
       return results;
     }
 
     for (const projEnt of projDirs) {
       if (!projEnt.isDirectory()) continue;
-      const projPath = join(this.projectsDir, projEnt.name);
+      const projPath = join(projectsDir, projEnt.name);
       let entries;
       try {
         entries = readdirSync(projPath, { withFileTypes: true });
@@ -850,6 +875,8 @@ export class ClaudeCodeAdapter {
               // session id recorded in their lines.
               ownSessionId: SESSION_FILE_UUID_RE.test(base) ? base : null,
               projectDir: projEnt.name,
+              host,
+              tool,
               mtimeMs: st.mtimeMs,
               orderMs: fileOrderMs(st),
               sizeBytes: st.size,
@@ -877,6 +904,8 @@ export class ClaudeCodeAdapter {
                 sessionId: ent.name,
                 ownSessionId: ent.name,
                 projectDir: projEnt.name,
+                host,
+                tool,
                 mtimeMs: st.mtimeMs,
                 orderMs: fileOrderMs(st),
                 sizeBytes: st.size,
@@ -890,6 +919,19 @@ export class ClaudeCodeAdapter {
       }
     }
 
+    return results;
+  }
+
+  listSessionFiles() {
+    const results = [];
+    const seenPaths = new Set();
+    for (const root of this.roots) {
+      for (const file of this._listSessionFilesInRoot(root)) {
+        if (seenPaths.has(file.fp)) continue;
+        seenPaths.add(file.fp);
+        results.push(file);
+      }
+    }
     return results.sort((a, b) => b.mtimeMs - a.mtimeMs);
   }
 
@@ -929,7 +971,7 @@ export class ClaudeCodeAdapter {
 
     const changed = [];
     let hadReadError = false;
-    for (const { fp, ownSessionId, mtimeMs, sizeBytes, ino } of files) {
+    for (const { fp, ownSessionId, mtimeMs, sizeBytes, ino, host, tool } of files) {
       const mem = this.fileMtimes.get(fp);
       if (mem && mem.mtimeMs === mtimeMs && mem.sizeBytes === sizeBytes) {
         scanStats.filesSkipped += 1;
@@ -1022,6 +1064,8 @@ export class ClaudeCodeAdapter {
         const parser = new ClaudeSessionStreamParser({
           filePath: fp,
           sessionId: ownSessionId,
+          tool: tool || 'claude',
+          host: host || 'claude-code',
         });
         feedResult = parser.feedLines(fullDelta.lines, {
           isForeignCall,
@@ -1091,9 +1135,10 @@ export class ClaudeCodeAdapter {
     }, 200);
     this.backfillTimer.unref?.();
 
-    if (existsSync(this.projectsDir)) {
+    for (const root of this.roots) {
+      if (!existsSync(root.projectsDir)) continue;
       try {
-        const w = watch(this.projectsDir, { recursive: true }, (_, fn) => {
+        const w = watch(root.projectsDir, { recursive: true }, (_, fn) => {
           if (!fn || (typeof fn === 'string' && fn.endsWith('.jsonl'))) {
             this.scheduleScan();
           }

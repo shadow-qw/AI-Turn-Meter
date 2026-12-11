@@ -48,7 +48,7 @@
 |---|---|---|
 | **Antigravity Desktop** | 每条已采集回复的操作栏 | `ai-turn-meter open antigravity`（`47924`） |
 | **Codex Desktop (`ChatGPT.app`)** | 每条已采集回复的操作栏 | `ai-turn-meter open codex`（`47921`） |
-| **Claude (`Claude.app` / Claude Code)** | 菜单栏、用量仪表盘与每日账单（默认纯本地日志离线统计，可按需开启严格代理联网同步 5h / 每周配额；官方客户端禁用 CDP，不注入内嵌胶囊） | 无需调试口 |
+| **Claude (`Claude.app` / Claude Code)** | 菜单栏、用量仪表盘与每日账单（默认纯本地日志离线统计，可按需开启严格代理联网同步 5h / 每周配额；官方客户端禁用 CDP，不注入内嵌胶囊）；`ai-turn-meter install` 会部署 `turn-meter` 插件，在每轮最后一条回复下方显示总 Token、速度、缓存命中率与首字延迟 | 无需调试口 |
 | **Cursor** | 右下角状态栏（VSIX，支持 Remote-SSH）及可匹配的回复操作栏 | `ai-turn-meter open cursor`（`47922`） |
 | **CodeBuddy CN** | 右下角状态栏（VSIX） | `ai-turn-meter open codebuddy`（`47923`） |
 
@@ -136,9 +136,13 @@ export default {
 |---|---|---|
 | **Antigravity** | 扫描 `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/<sessionId>/.system_generated/logs/transcript.jsonl` 与对话元数据库；结合本地 `language_server` RPC（`GetCascadeTrajectoryGeneratorMetadata`） | 优先使用 RPC 返回的 `streamingDuration` 与 `timeToFirstToken`（`streaming_decode`）；`antigravity-subagent` 子代理单独标记并在主界面内嵌胶囊中过滤 |
 | **Codex** | 监听 `~/.codex/sessions/**/*.jsonl` 中的 `token_usage_record`、`token_count`、`response_item`、`event_msg` | 合并 `event_msg:item_completed` 中 `Reasoning` 与 `AgentMessage` 的 `[started_at_ms, completed_at_ms]` 区间作为解码活跃时长（`streaming_decode`），`ttftMs` 取首个模型生成开始相对用户提交锚点延迟；无 `item_completed` 时扣除工具等待时间，且仅在 `callCount === 1 && thinkingTokens === 0` 时扣除 `time_to_first_token_ms`，避免把前置隐藏思考算进可见首字延迟导致 TPS 虚高 |
-| **Claude Code** | 监听 `~/.claude/projects/**/*.jsonl`（按 `requestId` / `message.id` 去重增量 usage） | 从 `user` -> `assistant` 完整消息流提取耗时并扣除工具执行等待区间（`e2e_minus_tools` / `e2e_turn`） |
+| **Claude Code / Magpie** | 监听 `~/.claude/projects/**/*.jsonl` 与 `~/.claude-magpie-desktop/projects/**/*.jsonl`（按 `requestId` / `message.id` 去重增量 usage；Magpie 回合记为 `tool=claude`、`host=claude-magpie`） | 从 `user` -> `assistant` 完整消息流提取耗时并扣除工具执行等待区间（`e2e_minus_tools` / `e2e_turn`） |
 | **Cursor** | 通过 `~/.cursor/hooks.json`（根字段要求数字 `"version": 1`）挂载 7 个生命周期事件：`beforeSubmitPrompt` / `beforeShellExecution` / `afterShellExecution` / `beforeMCPExecution` / `afterMCPExecution` / `afterAgentResponse` / `stop` | 按 `conversation_id:generation_id` 去重 `afterAgentResponse`/`stop`；跨进程文件锁保护 `cursor-inflight.json`，从整轮耗时中扣除 Shell 与 MCP 执行等待时间（`e2e_minus_tools` / `e2e_turn`）；本地 Daemon 离线时自动落盘到 `~/.local/share/ai-turn-meter/cursor-spool.jsonl` 并在恢复后回放 |
 | **CodeBuddy CN** | 监听 `~/Library/Application Support/CodeBuddyExtension/Data/<user>/CodeBuddyIDE/<user>/history/<workspaceHash>/<session>/index.json`（及 `messages/*.json` 中的 `statsSnapshot`）与 `~/.codebuddy/projects/**/*.jsonl` | IDE 优先使用 `statsSnapshot.elapsedMs`（`active_model`），回退 `completedAt - startedAt`；CLI 对每次调用按 `providerData.rawUsage` 去重并扣除工具等待耗时（`e2e_minus_tools`） |
+
+Magpie 当前走组织网关，没有可查询的套餐剩余额度；Claude 卡片里的「Magpie · 本地用量」按今日/近 7 日统计本地 Token、等效费用与加权 TPS，并与「设置 → 通用 → 成本预算」里的日/周上限对照，不进行联网额度探测。
+
+Claude 客户端拒绝调试开关，消息旁指标不走 CDP。`ai-turn-meter install` 把 `turn-meter` 插件（[packages/claude-plugin](packages/claude-plugin)）复制到本机每个 Claude 配置根目录的 `skills/turn-meter/`，Claude 会在每个新会话自动加载：插件在 `turn.step` 流上测量每一步的输出与解码窗口，在 `turn.complete` 汇总为一轮一条，并在 `ui.render` 画到该轮最后一条回复下方，例如 `664.8k tok   24.4 tok/s   66.6% cached   13.4s ttft`。会话启动时还会解析本会话 transcript 回填历史回合（历史 `tok/s` 含工具耗时，读数偏低）。不修改任何 Claude 设置文件；非 ai-turn-meter 安装的同名目录不会被覆盖或删除。
 
 ---
 
@@ -216,9 +220,9 @@ ai-turn-meter providers [import|remove] # 管理外部数据源插件（列表�
 ai-turn-meter cost [--days=7]        # 查看今日/本周/历史 Token 用量与 API 等效费用估算
 ai-turn-meter receipt [--date=...]   # 打印每日 AI 账单小票（支持 --scope=day|week|month --currency=both|usd|cny --rate=7 --theme=paper|dark --svg=out.svg）
 ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<endpointId>] [--model=...] # 运行 3 轮 lmfpd 模型指纹降智检测
-ai-turn-meter doctor                 # 诊断 Node、LaunchAgent、Cursor Hooks、VSIX 与 CDP 状态（含版本一致性告警）
-ai-turn-meter install                # 注册 LaunchAgent、合并 Cursor Hooks、装入 VSIX 与 CLI 软链
-ai-turn-meter uninstall              # 清理 LaunchAgent、VSIX、Cursor Hooks 与 CLI 软链
+ai-turn-meter doctor                 # 诊断 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态（含版本一致性告警）
+ai-turn-meter install                # 注册 LaunchAgent、合并 Cursor Hooks、部署 Claude 插件、装入 VSIX 与 CLI 软链
+ai-turn-meter uninstall              # 清理 LaunchAgent、VSIX、Cursor Hooks、Claude 插件与 CLI 软链
 ai-turn-meter open <app|all>         # 带调试口打开客户端
 ai-turn-meter ssh-info [host]        # 输出 Remote-SSH 所需 RemoteForward 与远端 hooks.json 配置
 ai-turn-meter ssh-apply <host> [--remote] # 一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端 hooks.json）

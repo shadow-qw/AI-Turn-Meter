@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { APP_SPECS, resolveAppPaths } from './apps.mjs';
 
-const clients = new Set(['antigravity', 'cursor']);
+const clients = new Set(['antigravity', 'cursor', 'devin']);
 
 function plistValue(path, key) {
   return execFileSync('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', path], {
@@ -30,7 +30,7 @@ end run`;
 }
 
 export function createDockLauncher(tool, { directory = join(homedir(), 'Applications', 'AI Turn Meter'), resolveClient = resolveAppPaths } = {}) {
-  if (!clients.has(tool)) throw new Error('请选择 Antigravity 或 Cursor。');
+  if (!clients.has(tool)) throw new Error('请选择 Antigravity、Cursor 或 Devin。');
   const client = resolveClient(APP_SPECS[tool]);
   if (!client.appPath) throw new Error(`请先安装 ${client.name}。`);
   const name = `${client.name}（胶囊）.app`;

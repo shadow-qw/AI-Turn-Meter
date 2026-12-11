@@ -6,7 +6,7 @@
  *   ai-turn-meter doctor
  *   ai-turn-meter install [--dry-run] [--no-link] [--no-daemon]
  *   ai-turn-meter uninstall [--dry-run]
- *   ai-turn-meter open <codex|cursor|codebuddy|antigravity|all>
+ *   ai-turn-meter open <codex|cursor|codebuddy|antigravity|devin|all>
  *   ai-turn-meter ssh-info [host]
  *   ai-turn-meter ssh-apply <host> [--remote]
  *   ai-turn-meter app-autostart <enable|disable|status>
@@ -162,14 +162,14 @@ Usage:
   ai-turn-meter cost [--days=7]         查看今日/本周/历史 Token 用量与 API 等效费用估算
   ai-turn-meter receipt [--date=...]    打印超市小票风每日账单（支持 --scope=day|week|month --group=model|tool|project --currency=both|usd|cny --rate=7 --svg=out.svg）
   ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<id>] [--model=.]  通过 lm.ikale.io 指纹引擎发送 3 次请求检测模型真伪
-  ai-turn-meter doctor                  检查 Node、LaunchAgent、Cursor Hooks、VSIX 与 CDP 状态
-  ai-turn-meter install                 安装或更新 LaunchAgent、Cursor Hooks、VSIX 与 CLI 软链
+  ai-turn-meter doctor                  检查 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态
+  ai-turn-meter install                 安装或更新 LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CLI 软链
     --dry-run                           仅预览安装步骤，不写入文件
     --no-link                           跳过 ~/.local/bin/ai-turn-meter 软链
     --no-daemon                         跳过 LaunchAgent 注册与拉起
-  ai-turn-meter uninstall [--dry-run]   卸载 LaunchAgent、VSIX、Cursor Hooks 与 CLI 软链
+  ai-turn-meter uninstall [--dry-run]   卸载 LaunchAgent、VSIX、Cursor Hooks、Claude 插件与 CLI 软链
   ai-turn-meter open <target|all>       带调试口打开客户端，可用 --no-restart 保留正在运行的实例
-  ai-turn-meter dock-launcher <target>  创建或定位 Antigravity、Cursor 的程序坞启动器
+  ai-turn-meter dock-launcher <target>  创建或定位 Antigravity、Cursor、Devin 的程序坞启动器
   ai-turn-meter open <target...|all> --pending  批量重开已运行、启用消息旁 TPS 且尚未接入的客户端
   ai-turn-meter ssh-info [host]         输出 Cursor Remote-SSH 所需的 RemoteForward、hooks.json 与一键命令
   ai-turn-meter ssh-apply <host>        一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端）
@@ -270,6 +270,30 @@ export function formatDoctorReport(report, cliVersion = getPkgVersion()) {
   lines.push(
     `- [${mark(report.cursorHooks.validVersion && report.cursorHooks.configured)}] Cursor Hooks (${report.cursorHooks.path}, versionOk=${report.cursorHooks.validVersion})`
   );
+  for (const item of report.claudePlugin || []) {
+    let pluginMark;
+    let detail;
+    if (!item.configRootExists) {
+      pluginMark = 'SKIP';
+      detail = '未安装 Claude';
+    } else if (!item.sourceAvailable) {
+      pluginMark = 'SKIP';
+      detail = '当前包不含插件';
+    } else if (!item.installed) {
+      pluginMark = 'FAIL';
+      detail = '未安装，请运行 ai-turn-meter install';
+    } else if (!item.managed) {
+      pluginMark = 'WARN';
+      detail = '目录存在但非 ai-turn-meter 安装，未接管';
+    } else if (item.packageVersion && item.packageVersion !== resolvedCliVersion) {
+      pluginMark = 'WARN';
+      detail = `v${item.packageVersion} (CLI:${resolvedCliVersion}，请运行 ai-turn-meter install 更新)`;
+    } else {
+      pluginMark = 'OK  ';
+      detail = item.packageVersion ? `v${item.packageVersion}` : '已安装';
+    }
+    lines.push(`- [${pluginMark}] Claude 插件 ${item.name} (${item.path} | ${detail})`);
+  }
   for (const [key, app] of Object.entries(report.apps || {})) {
     const parts = [app.installed ? app.appPath : '未安装'];
     let appMark = app.installed ? 'INFO' : 'SKIP';
@@ -607,7 +631,7 @@ async function cmdOpen(targets, flags) {
   const cfg = readLocalPublicConfig();
   if (target === 'all') {
     let allOk = true;
-    for (const k of ['antigravity', 'codex', 'cursor', 'codebuddy']) {
+    for (const k of Object.keys(APP_SPECS)) {
       if (cfg.tools?.[k] === false) continue;
       if (APP_SPECS[k]?.supportsCdp === false) continue;
       if (resolveAppPaths(APP_SPECS[k]).installed) {

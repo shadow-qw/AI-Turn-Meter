@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import {
+  CLAUDE_PLUGIN_NAME,
+  inspectClaudePlugin,
+  installClaudePlugin,
+  uninstallClaudePlugin,
+} from '../packages/daemon/src/installer.mjs';
+
+const REPO_ROOT = process.cwd();
+
+function makeRoot(tmpDir, { withPlugin = true, version = '9.9.9' } = {}) {
+  const root = join(tmpDir, 'root');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ version }));
+  if (withPlugin) {
+    const src = join(root, 'packages', 'claude-plugin');
+    mkdirSync(join(src, '.claude-plugin'), { recursive: true });
+    mkdirSync(join(src, 'hooks'), { recursive: true });
+    mkdirSync(join(src, '.claude-plugin', 'types'), { recursive: true });
+    writeFileSync(join(src, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: CLAUDE_PLUGIN_NAME }));
+    writeFileSync(join(src, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.tsx'] }));
+    writeFileSync(join(src, 'hooks', 'register.tsx'), 'export const register = () => {}\n');
+    writeFileSync(join(src, '.claude-plugin', 'types', 'index.d.ts'), '// engine-written\n');
+    writeFileSync(join(src, 'tsconfig.json'), '{ "extends": "./.claude-plugin/types/tsconfig.json" }\n');
+    writeFileSync(join(src, '.DS_Store'), 'junk');
+    writeFileSync(join(src, '.gitignore'), 'tsconfig.json\n');
+    writeFileSync(join(src, 'turn-meter.test.tsx'), 'test()\n');
+  }
+  return root;
+}
+
+function deployed(homeDir, key) {
+  return join(homeDir, key === 'claude-code' ? '.claude' : '.claude-magpie-desktop', 'skills', CLAUDE_PLUGIN_NAME);
+}
+
+test('installClaudePlugin deploys into every existing Claude config root and leaves absent ones alone', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-plugin-'));
+  try {
+    const root = makeRoot(tmpDir);
+    const home = join(tmpDir, 'home');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(join(home, '.claude-magpie-desktop'), { recursive: true });
+    // a staging folder left behind by a killed install
+    const stale = join(home, '.claude', '.turn-meter.install-4242-1');
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, 'half-copied.tsx'), 'x');
+
+    const logs = [];
+    const results = installClaudePlugin({ root, homeDir: home, log: (m) => logs.push(m) });
+    assert.deepEqual(results.map((r) => [r.key, r.status]), [
+      ['claude-code', 'installed'],
+      ['claude-magpie', 'installed'],
+    ]);
+
+    for (const key of ['claude-code', 'claude-magpie']) {
+      const dir = deployed(home, key);
+      assert.ok(existsSync(join(dir, '.claude-plugin', 'plugin.json')));
+      assert.ok(existsSync(join(dir, 'hooks', 'register.tsx')));
+      // engine-written types, test files, and OS junk never ship
+      assert.equal(existsSync(join(dir, '.claude-plugin', 'types')), false);
+      assert.equal(existsSync(join(dir, 'tsconfig.json')), false);
+      assert.equal(existsSync(join(dir, '.DS_Store')), false);
+      assert.equal(existsSync(join(dir, '.gitignore')), false);
+      assert.equal(existsSync(join(dir, 'turn-meter.test.tsx')), false);
+      const marker = JSON.parse(readFileSync(join(dir, '.ai-turn-meter.json'), 'utf8'));
+      assert.equal(marker.managedBy, 'ai-turn-meter');
+      assert.equal(marker.packageVersion, '9.9.9');
+    }
+    // nothing staged is left behind next to the deployed folders
+    assert.deepEqual(readdirSync(join(home, '.claude')), ['skills']);
+    assert.deepEqual(readdirSync(join(home, '.claude', 'skills')), [CLAUDE_PLUGIN_NAME]);
+
+    const state = inspectClaudePlugin({ homeDir: home, root });
+    assert.deepEqual(state.map((s) => [s.key, s.installed, s.managed, s.packageVersion]), [
+      ['claude-code', true, true, '9.9.9'],
+      ['claude-magpie', true, true, '9.9.9'],
+    ]);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('installClaudePlugin skips a Claude that is not installed and a package without the plugin', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-plugin-skip-'));
+  try {
+    const home = join(tmpDir, 'home');
+    mkdirSync(join(home, '.claude-magpie-desktop'), { recursive: true });
+
+    const withPlugin = installClaudePlugin({ root: makeRoot(tmpDir), homeDir: home, log: () => {} });
+    assert.deepEqual(withPlugin.map((r) => [r.key, r.status]), [
+      ['claude-code', 'skipped'],
+      ['claude-magpie', 'installed'],
+    ]);
+    assert.equal(existsSync(join(home, '.claude')), false);
+
+    const bare = installClaudePlugin({
+      root: makeRoot(join(tmpDir, 'bare'), { withPlugin: false }),
+      homeDir: home,
+      log: () => {},
+    });
+    assert.deepEqual(bare.map((r) => r.status), ['skipped', 'skipped']);
+    assert.equal(bare[1].reason, 'not in this package');
+    // a package without the plugin leaves an already deployed copy untouched
+    assert.ok(existsSync(join(deployed(home, 'claude-magpie'), 'hooks', 'hooks.json')));
+    assert.equal(inspectClaudePlugin({ homeDir: home, root: join(tmpDir, 'bare', 'root') })[1].sourceAvailable, false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a folder ai-turn-meter did not write is never overwritten or removed', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-plugin-foreign-'));
+  try {
+    const root = makeRoot(tmpDir);
+    const home = join(tmpDir, 'home');
+    const foreign = deployed(home, 'claude-magpie');
+    mkdirSync(foreign, { recursive: true });
+    writeFileSync(join(foreign, 'mine.txt'), 'hand-made');
+
+    const logs = [];
+    const results = installClaudePlugin({ root, homeDir: home, log: (m) => logs.push(m) });
+    assert.deepEqual(results.map((r) => r.status), ['skipped', 'foreign']);
+    assert.ok(logs.some((l) => l.includes('[WARN]') && l.includes('Claude Magpie')));
+    assert.deepEqual(readdirSync(foreign), ['mine.txt']);
+    assert.equal(inspectClaudePlugin({ homeDir: home, root })[1].managed, false);
+
+    const removal = uninstallClaudePlugin({ homeDir: home, log: () => {} });
+    assert.deepEqual(removal.map((r) => r.status), ['absent', 'foreign']);
+    assert.ok(existsSync(join(foreign, 'mine.txt')));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('reinstall replaces the managed copy and uninstall removes it; dry-run writes nothing', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-plugin-reinstall-'));
+  try {
+    const root = makeRoot(tmpDir, { version: '9.9.9' });
+    const home = join(tmpDir, 'home');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+
+    const dry = installClaudePlugin({ dryRun: true, root, homeDir: home, log: () => {} });
+    assert.deepEqual(dry.map((r) => r.status), ['dry_run', 'skipped']);
+    assert.equal(existsSync(deployed(home, 'claude-code')), false);
+
+    installClaudePlugin({ root, homeDir: home, log: () => {} });
+    writeFileSync(join(deployed(home, 'claude-code'), 'stale.txt'), 'from an older version');
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '10.0.0' }));
+    installClaudePlugin({ root, homeDir: home, log: () => {} });
+    assert.equal(existsSync(join(deployed(home, 'claude-code'), 'stale.txt')), false);
+    assert.equal(inspectClaudePlugin({ homeDir: home, root })[0].packageVersion, '10.0.0');
+
+    const dryRemoval = uninstallClaudePlugin({ dryRun: true, homeDir: home, log: () => {} });
+    assert.deepEqual(dryRemoval.map((r) => r.status), ['dry_run', 'absent']);
+    assert.ok(existsSync(deployed(home, 'claude-code')));
+
+    const removed = uninstallClaudePlugin({ homeDir: home, log: () => {} });
+    assert.deepEqual(removed.map((r) => r.status), ['removed', 'absent']);
+    assert.equal(existsSync(deployed(home, 'claude-code')), false);
+    // the skills folder itself belongs to Claude and stays
+    assert.ok(existsSync(join(home, '.claude', 'skills')));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('the shipped plugin is a complete, loadable Claude plugin', () => {
+  const src = join(REPO_ROOT, 'packages', 'claude-plugin');
+  const manifest = JSON.parse(readFileSync(join(src, '.claude-plugin', 'plugin.json'), 'utf8'));
+  assert.equal(manifest.name, CLAUDE_PLUGIN_NAME);
+  assert.ok(manifest.description);
+  assert.ok(existsSync(join(src, 'hooks', 'hooks.json')));
+  assert.ok(existsSync(join(src, 'hooks', 'register.tsx')));
+  assert.ok(existsSync(join(src, 'hooks', 'backfill.ts')));
+  assert.ok(existsSync(join(src, 'types', 'index.d.ts')));
+  // never ship what the engine writes into a hot-reloaded folder
+  assert.equal(existsSync(join(src, '.claude-plugin', 'types')), false);
+});

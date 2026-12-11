@@ -518,6 +518,7 @@ public struct CodexBarCardSnapshot: Decodable {
   public let today: CardTodayMetrics
   public let currentWindow: CardWindowMetrics
   public let days30: CardWindowMetrics
+  public let month: CardWindowMetrics?
   public let daily30: [CardDailyPoint]
   public let projects: [CardProjectBreakdown]?
   public let recentWindows: [CardRecentWindow]
@@ -529,6 +530,24 @@ public struct CodexBarCardSnapshot: Decodable {
     if let sym = currencySymbol, !sym.isEmpty { return sym }
     if currencyCode?.uppercased() == "CNY" { return "¥" }
     return "$"
+  }
+
+  /// Calendar-month-to-date totals, with a daily30 fallback for older daemons and external cards.
+  public var monthToDate: CardWindowMetrics {
+    if let month = month { return month }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "yyyy-MM-"
+    let prefix = formatter.string(from: Date())
+    var costUsd: Double?
+    var totalTokens = 0
+    var turnCount = 0
+    for point in daily30 where point.date.hasPrefix(prefix) {
+      totalTokens += point.totalTokens
+      turnCount += point.turnCount
+      if let cost = point.costUsd { costUsd = (costUsd ?? 0) + cost }
+    }
+    return CardWindowMetrics(costUsd: costUsd, totalTokens: totalTokens, turnCount: turnCount)
   }
 
   public init(
@@ -561,7 +580,8 @@ public struct CodexBarCardSnapshot: Decodable {
     billingSummary: CardBillingSummary? = nil,
     breakdowns: [CardBreakdownSection]? = nil,
     needsAuth: Bool? = nil,
-    recentSessions: [CardSessionSummary]? = nil
+    recentSessions: [CardSessionSummary]? = nil,
+    month: CardWindowMetrics? = nil
   ) {
     self.needsAuth = needsAuth
     self.isExternal = isExternal
@@ -587,6 +607,7 @@ public struct CodexBarCardSnapshot: Decodable {
     self.today = today
     self.currentWindow = currentWindow
     self.days30 = days30
+    self.month = month
     self.daily30 = daily30
     self.projects = projects
     self.recentWindows = recentWindows
@@ -655,9 +676,22 @@ public struct CostBudgetStatus: Decodable {
   public let exceeded: Bool
 }
 
+public struct MagpieUsageSnapshot: Decodable {
+  public let todayCostUsd: Double
+  public let trailing7dCostUsd: Double
+  public let todayTokens: Double
+  public let trailing7dTokens: Double
+  public let todayTurns: Int
+  public let trailing7dTurns: Int
+  public let trailing7dTps: Double?
+  public let daily: CostBudgetStatus?
+  public let weekly: CostBudgetStatus?
+}
+
 public struct CostBudgetsSnapshot: Decodable {
   public let daily: CostBudgetStatus?
   public let weekly: CostBudgetStatus?
+  public let magpie: MagpieUsageSnapshot?
 }
 
 public struct UsageSummaryResponse: Decodable {

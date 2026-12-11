@@ -76,7 +76,7 @@ const RECENT_SESSIONS_CACHE_TTL_MS = 15_000;
  * producing data that historical files must be re-parsed for (e.g. usage buckets); every file
  * ingested under an older revision is then re-parsed once on the next scan.
  */
-export const INGEST_PARSER_REV = 3;
+export const INGEST_PARSER_REV = 4;
 
 function normalizeWorkspacePath(raw) {
   if (typeof raw !== 'string') return '';
@@ -2026,6 +2026,47 @@ export class TurnStore {
     };
   }
 
+  /**
+   * Offline usage summary for one Claude host (e.g. Magpie) over today and trailing 7 days.
+   * Queried from turns because daily_rollup has no host column.
+   */
+  getHostUsageBudget({ host = 'claude-magpie', nowMs = Date.now() } = {}) {
+    const todayStartMs = startOfLocalDayMs(nowMs);
+    const weekStartMs = todayStartMs - 6 * 86_400_000;
+    const costExpr =
+      'COALESCE(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd END, explicit_cost_usd, 0)';
+    const row = this.db
+      .prepare(
+        `SELECT
+          COALESCE(SUM(CASE WHEN completed_at_ms >= ? THEN ${costExpr} ELSE 0 END), 0) AS today_cost,
+          COALESCE(SUM(${costExpr}), 0) AS week_cost,
+          COALESCE(SUM(CASE WHEN completed_at_ms >= ? THEN total_input_tokens ELSE 0 END), 0) AS today_input,
+          COALESCE(SUM(total_input_tokens), 0) AS week_input,
+          COALESCE(SUM(CASE WHEN completed_at_ms >= ? THEN output_tokens ELSE 0 END), 0) AS today_output,
+          COALESCE(SUM(output_tokens), 0) AS week_output,
+          COALESCE(SUM(CASE WHEN completed_at_ms >= ? THEN 1 ELSE 0 END), 0) AS today_turns,
+          COUNT(*) AS week_turns,
+          COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND output_tokens > 0
+            THEN CAST(output_tokens AS REAL) / tps ELSE 0 END), 0) AS week_active_seconds
+         FROM turns
+         WHERE tool = 'claude' AND host = ? AND completed_at_ms >= ?`
+      )
+      .get(todayStartMs, todayStartMs, todayStartMs, todayStartMs, host, weekStartMs);
+    const round = (v) => Number((Number(v) || 0).toFixed(6));
+    const weekOutput = Number(row?.week_output) || 0;
+    const activeSeconds = Number(row?.week_active_seconds) || 0;
+    const tps = activeSeconds > 0 && weekOutput > 0 ? Number((weekOutput / activeSeconds).toFixed(1)) : null;
+    return {
+      todayCostUsd: round(row?.today_cost),
+      trailing7dCostUsd: round(row?.week_cost),
+      todayTokens: round(row?.today_input) + round(row?.today_output),
+      trailing7dTokens: round(row?.week_input) + round(row?.week_output),
+      todayTurns: Math.round(Number(row?.today_turns) || 0),
+      trailing7dTurns: Math.round(Number(row?.week_turns) || 0),
+      trailing7dTps: tps,
+    };
+  }
+
   getRecentTurns(...args) {
     return this._measureSqliteOperation(
       'getRecentTurns',
@@ -2914,10 +2955,12 @@ export class TurnStore {
       nowDate.getMonth(),
       nowDate.getDate() - 29
     ).getTime();
+    const monthStartMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
     const weekMs = 7 * 86_400_000;
 
     const todayAcc = createUsageAccumulator();
     const days30Acc = createUsageAccumulator();
+    const monthAcc = createUsageAccumulator();
     const windowAccs = [
       createUsageAccumulator(),
       createUsageAccumulator(),
@@ -2941,6 +2984,9 @@ export class TurnStore {
       const ts = Number(row.completed_at_ms) || 0;
       if (ts >= todayStartMs) {
         addTurnToAccumulator(todayAcc, row, customRates);
+      }
+      if (ts >= monthStartMs && ts <= nowMs) {
+        addTurnToAccumulator(monthAcc, row, customRates);
       }
       if (ts >= days30StartMs) {
         addTurnToAccumulator(days30Acc, row, customRates);
@@ -2983,6 +3029,7 @@ export class TurnStore {
 
     const todayFin = finalizeAccumulator(todayAcc);
     const days30Fin = finalizeAccumulator(days30Acc);
+    const monthFin = finalizeAccumulator(monthAcc);
     const winFinals = windowAccs.map((a) => finalizeAccumulator(a));
 
     let topModel = null;
@@ -3085,6 +3132,11 @@ export class TurnStore {
         totalTokens: days30Fin.totalTokens,
         turnCount: days30Fin.turnCount,
       },
+      month: {
+        costUsd: monthFin.estimatedCostUsd,
+        totalTokens: monthFin.totalTokens,
+        turnCount: monthFin.turnCount,
+      },
       daily30,
       projects,
       recentWindows,
@@ -3095,6 +3147,7 @@ export class TurnStore {
 
   _buildCardSnapshotFromRollups({
     rollupRows,
+    monthRollupRows = rollupRows,
     windowAccs,
     latestRows,
     nowMs = Date.now(),
@@ -3106,6 +3159,7 @@ export class TurnStore {
 
     const todayAcc = createUsageAccumulator();
     const days30Acc = createUsageAccumulator();
+    const monthAcc = createUsageAccumulator();
     const dailyMap = new Map();
     for (let i = 29; i >= 0; i -= 1) {
       const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - i);
@@ -3150,9 +3204,13 @@ export class TurnStore {
       }
       addRollupToAccumulator(projectMap.get(projKey).acc, row);
     }
+    for (const row of monthRollupRows) {
+      if (row.local_day <= todayKey) addRollupToAccumulator(monthAcc, row);
+    }
 
     const todayFin = finalizeAccumulator(todayAcc);
     const days30Fin = finalizeAccumulator(days30Acc);
+    const monthFin = finalizeAccumulator(monthAcc);
     const winFinals = windowAccs.map((a) => finalizeAccumulator(a));
 
     let topModel = null;
@@ -3255,6 +3313,11 @@ export class TurnStore {
         totalTokens: days30Fin.totalTokens,
         turnCount: days30Fin.turnCount,
       },
+      month: {
+        costUsd: monthFin.estimatedCostUsd,
+        totalTokens: monthFin.totalTokens,
+        turnCount: monthFin.turnCount,
+      },
       daily30,
       projects,
       recentWindows,
@@ -3272,12 +3335,16 @@ export class TurnStore {
       nowDate.getDate() - 29
     ).getTime();
     const days30StartKey = toLocalDateKey(days30StartMs);
+    const monthStartKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-01`;
     const minMs = Math.min(days30StartMs, nowMs - 28 * 86_400_000);
     const winStartMs = nowMs - 28 * 86_400_000;
 
     const rollupRows = this.db
       .prepare(`SELECT * FROM daily_rollup WHERE local_day >= ? ORDER BY local_day ASC`)
       .all(days30StartKey);
+    const monthRollupRows = this.db
+      .prepare(`SELECT * FROM daily_rollup WHERE local_day >= ? AND local_day <= ? ORDER BY local_day ASC`)
+      .all(monthStartKey, toLocalDateKey(nowMs));
 
     const statsRollupRows = rollupRows.filter((r) => !isStatsExcludedModel(r.model));
     const rollupsByTool = new Map(CARD_TOOL_KEYS.map((k) => [k, []]));
@@ -3285,6 +3352,13 @@ export class TurnStore {
     for (const r of statsRollupRows) {
       if (rollupsByTool.has(r.tool)) rollupsByTool.get(r.tool).push(r);
       if (!enabledTools || enabledTools[r.tool] !== false) enabledRollups.push(r);
+    }
+    const monthRowsByTool = new Map(CARD_TOOL_KEYS.map((k) => [k, []]));
+    const enabledMonthRows = [];
+    for (const r of monthRollupRows) {
+      if (isStatsExcludedModel(r.model)) continue;
+      if (monthRowsByTool.has(r.tool)) monthRowsByTool.get(r.tool).push(r);
+      if (!enabledTools || enabledTools[r.tool] !== false) enabledMonthRows.push(r);
     }
 
     const winRows = this.db
@@ -3374,6 +3448,7 @@ export class TurnStore {
     const cards = {
       all: this._buildCardSnapshotFromRollups({
         rollupRows: enabledRollups,
+        monthRollupRows: enabledMonthRows,
         windowAccs: allWinAccs,
         latestRows: allLatestPool,
         nowMs,
@@ -3383,6 +3458,7 @@ export class TurnStore {
     for (const k of CARD_TOOL_KEYS) {
       const card = this._buildCardSnapshotFromRollups({
         rollupRows: rollupsByTool.get(k) || [],
+        monthRollupRows: monthRowsByTool.get(k) || [],
         windowAccs: winAccsByTool.get(k),
         latestRows: latestRowsByTool.get(k) || [],
         nowMs,

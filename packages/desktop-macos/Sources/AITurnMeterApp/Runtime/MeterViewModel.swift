@@ -2149,7 +2149,7 @@ export default {
   }
 
   func revealDockLauncher(_ key: String) {
-    guard !busy, !runtime.runningFromDmg, ["antigravity", "cursor"].contains(key) else { return }
+    guard !busy, !runtime.runningFromDmg, ["antigravity", "cursor", "devin"].contains(key) else { return }
     busy = true
     bannerIsError = false
     statusBanner = "正在准备程序坞启动器…"

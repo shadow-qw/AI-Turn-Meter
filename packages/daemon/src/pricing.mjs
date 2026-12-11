@@ -159,7 +159,7 @@ export function finalizeUsageBuckets(bucketMap) {
   return Array.from(bucketMap.values());
 }
 
-export const PRICING_SCHEMA_REV = 1;
+export const PRICING_SCHEMA_REV = 2;
 const SANITIZED_BUCKETS = Symbol('sanitizedUsageBuckets');
 const DEFAULT_RATE_META_CACHE = new Map();
 const CUSTOM_RATE_META_CACHE = new WeakMap();
@@ -313,8 +313,9 @@ function normalizeModelCandidateEntries(rawModel) {
       .replace(/(\d+)p(\d+)(?=-|$)/g, '$1.$2');
     addCandidate(candidateMap, dottedNoDate, null);
 
-    // Strip context / reasoning-effort / speed suffixes (e.g. -1m, -thinking-high, -xhigh-fast, -tiered-high, -max)
-    const noContext = noDate.replace(/-(?:1m|200k)$/, '');
+    // Strip context / reasoning-effort / speed suffixes (e.g. -1m, @1m, [1m], -thinking-high, -xhigh-fast, -tiered-high, -max)
+    const contextSuffixRe = /(?:[-@](?:1m|200k)|\[(?:1m|200k)\])$/;
+    const noContext = noDate.replace(contextSuffixRe, '');
     const effortRe = /(?:-(?:tiered|thinking|xhigh|high|medium|low|ultrafast|lightning|fast|max))+$/;
     const strippedMatch = noContext.match(effortRe);
     const strippedSuffix = strippedMatch ? strippedMatch[0] : '';
@@ -323,7 +324,7 @@ function normalizeModelCandidateEntries(rawModel) {
       : /(?:^|-)fast(?:-|$)/.test(strippedSuffix)
         ? 'fast'
         : null;
-    const noEffort = noContext.replace(effortRe, '').replace(/-(?:1m|200k)$/, '');
+    const noEffort = noContext.replace(effortRe, '').replace(contextSuffixRe, '');
     addCandidate(candidateMap, noEffort, inferredTier);
 
     // Normalize claude-opus-5-5 -> claude-opus-5.5 and glm-5p3 -> glm-5.3

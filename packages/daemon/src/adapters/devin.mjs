@@ -40,7 +40,7 @@ function messageMeta(msg) {
 // extraction drop the raw string early so large sessions do not linger in memory.
 function getMsg(row) {
   if (row._msg !== undefined) return row._msg;
-  const msg = getMsg(row);
+  const msg = parseJsonObject(row.chat_message);
   row._msg = msg;
   return msg;
 }

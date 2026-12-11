@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import { URL } from 'node:url';
 import { CodexAdapter } from './adapters/codex.mjs';
 import { AntigravityAdapter, loadAntigravitySessionTitles } from './adapters/antigravity.mjs';
@@ -174,6 +175,7 @@ export function createMeterServer({
   providersDir = null,
   geminiRoot = undefined,
   claudeRoot = undefined,
+  magpieRoot = undefined,
   devinRoot = undefined,
   authToken = null,
   requireAuthToken = true,
@@ -380,10 +382,21 @@ export function createMeterServer({
     onTurns: onTurnsChanged,
     isEnabled: () => isToolEnabled('codebuddy'),
   });
+  // Explicit claudeRoot is used by tests with isolated fixtures; don't pull in the real Magpie
+  // directory in that case unless a magpieRoot was supplied too.
+  const magpieProjectsDir =
+    magpieRoot !== undefined
+      ? join(magpieRoot, 'projects')
+      : claudeRoot === undefined
+        ? join(homedir(), '.claude-magpie-desktop', 'projects')
+        : null;
   const claudeCodeAdapter = new ClaudeCodeAdapter({
     store,
     onTurns: onTurnsChanged,
     ...(claudeRoot !== undefined ? { claudeRoot } : {}),
+    additionalRoots: magpieProjectsDir
+      ? [{ projectsDir: magpieProjectsDir, host: 'claude-magpie', tool: 'claude' }]
+      : [],
     isEnabled: () => isToolEnabled('claude'),
   });
   const devinAdapter = new DevinAdapter({
@@ -869,10 +882,16 @@ export function createMeterServer({
           sessionTitles,
         });
         let costBudgets = null;
-        if ((Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
-            (Number.isFinite(config.costBudgetWeeklyUsd) && config.costBudgetWeeklyUsd > 0)) {
-          try {
-            const usage = store.getCostBudgetUsage({ nowMs });
+        try {
+          const magpieUsage =
+            typeof store.getHostUsageBudget === 'function'
+              ? store.getHostUsageBudget({ host: 'claude-magpie', nowMs })
+              : null;
+          const hasMagpie = Boolean(magpieUsage && magpieUsage.trailing7dTurns > 0);
+          const hasLimits =
+            (Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
+            (Number.isFinite(config.costBudgetWeeklyUsd) && config.costBudgetWeeklyUsd > 0);
+          if (hasLimits || hasMagpie) {
             const mk = (limit, used) =>
               Number.isFinite(limit) && limit > 0
                 ? {
@@ -882,12 +901,22 @@ export function createMeterServer({
                     exceeded: (used || 0) >= limit,
                   }
                 : null;
+            const usage = hasLimits ? store.getCostBudgetUsage({ nowMs }) : null;
             costBudgets = {
-              daily: mk(config.costBudgetDailyUsd, usage.todayCostUsd),
-              weekly: mk(config.costBudgetWeeklyUsd, usage.trailing7dCostUsd),
+              daily: hasLimits ? mk(config.costBudgetDailyUsd, usage.todayCostUsd) : null,
+              weekly: hasLimits ? mk(config.costBudgetWeeklyUsd, usage.trailing7dCostUsd) : null,
+              ...(hasMagpie
+                ? {
+                    magpie: {
+                      ...magpieUsage,
+                      daily: mk(config.costBudgetDailyUsd, magpieUsage.todayCostUsd),
+                      weekly: mk(config.costBudgetWeeklyUsd, magpieUsage.trailing7dCostUsd),
+                    },
+                  }
+                : {}),
             };
-          } catch {}
-        }
+          }
+        } catch {}
         const usageBody = JSON.stringify({
           ...usageSummary,
           pricing: pricingMeta,

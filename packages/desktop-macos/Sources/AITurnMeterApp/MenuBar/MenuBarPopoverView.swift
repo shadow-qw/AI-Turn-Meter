@@ -663,6 +663,45 @@ private struct CodexBarStyleCardView: View {
         }
       }
 
+      if selection == "claude", let magpie = vm.usageData?.costBudgets?.magpie, magpie.trailing7dTurns > 0 {
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 6) {
+            Text("Magpie · 本地用量")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundColor(primaryText)
+            Spacer(minLength: 4)
+            if let tps = magpie.trailing7dTps, tps > 0 {
+              Text(String(format: "%.1f tok/s", tps))
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundColor(secondaryText)
+            }
+          }
+          HStack(spacing: 12) {
+            Text(String(format: "今日 $%.2f · %@", magpie.todayCostUsd, MeterFormat.tokens(Int(magpie.todayTokens))))
+              .font(.system(size: 10.5))
+              .foregroundColor(secondaryText)
+            Text(String(format: "近 7 日 $%.2f · %@", magpie.trailing7dCostUsd, MeterFormat.tokens(Int(magpie.trailing7dTokens))))
+              .font(.system(size: 10.5))
+              .foregroundColor(secondaryText)
+            Spacer(minLength: 4)
+          }
+          HStack(spacing: 12) {
+            if let daily = magpie.daily {
+              Text(String(format: "日预算 %.0f%%", daily.pct))
+                .font(.system(size: 10))
+                .foregroundColor(daily.exceeded ? .red : secondaryText)
+            }
+            if let weekly = magpie.weekly {
+              Text(String(format: "周预算 %.0f%%", weekly.pct))
+                .font(.system(size: 10))
+                .foregroundColor(weekly.exceeded ? .red : secondaryText)
+            }
+            Spacer(minLength: 4)
+          }
+        }
+      }
+
       dividerLine
 
       // Cost & Usage Grid
@@ -705,14 +744,14 @@ private struct CodexBarStyleCardView: View {
           metricGridRow(
             leftLabel: "今日",
             leftVal: MeterFormat.money(card.today.costUsd, symbol: curSym),
-            rightLabel: "近 30 天",
-            rightVal: MeterFormat.money(card.days30.costUsd, symbol: curSym)
+            rightLabel: "本月",
+            rightVal: MeterFormat.money(card.monthToDate.costUsd, symbol: curSym)
           )
           metricGridRow(
             leftLabel: "今日 token 用量",
             leftVal: MeterFormat.tokens(card.today.totalTokens),
-            rightLabel: "近 30 天 token 用量",
-            rightVal: MeterFormat.tokens(card.days30.totalTokens)
+            rightLabel: "本月 token 用量",
+            rightVal: MeterFormat.tokens(card.monthToDate.totalTokens)
           )
         }
       }

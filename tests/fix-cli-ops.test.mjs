@@ -506,6 +506,11 @@ test('Dock launchers are signed, reuse their path and preserve unrelated files',
     const script = execFileSync('/usr/bin/osadecompile', [app], { encoding: 'utf8' });
     assert.match(script, /open cursor --no-restart --respect-settings/);
     assert.equal(createDockLauncher('cursor', options), app);
+    const devinApp = createDockLauncher('devin', options);
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', devinApp]);
+    const devinScript = execFileSync('/usr/bin/osadecompile', [devinApp], { encoding: 'utf8' });
+    assert.match(devinScript, /open devin --no-restart --respect-settings/);
+    assert.equal(createDockLauncher('devin', options), devinApp);
     const occupied = join(directory, 'Antigravity（胶囊）.app');
     writeFileSync(occupied, 'user file');
     assert.throws(() => createDockLauncher('antigravity', options), /同名文件/);

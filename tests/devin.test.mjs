@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DevinAdapter, parseDevinSessionsDatabase } from '../packages/daemon/src/adapters/devin.mjs';
+import { DevinAdapter, parseDevinSessionRows, parseDevinSessionsDatabase } from '../packages/daemon/src/adapters/devin.mjs';
 import { TurnStore } from '../packages/daemon/src/store.mjs';
 import { fetchDevinQuota } from '../packages/daemon/src/quota.mjs';
 
@@ -410,4 +410,36 @@ test('DevinAdapter full scan prunes obsolete parser-era Devin turns', async () =
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('parseDevinSessionRows parses raw chat_message rows without pre-populated _msg', () => {
+  const session = { id: 'raw-s1', working_directory: '/tmp/work', model: 'swe-2-1-max', main_chain_id: 2 };
+  const rows = [
+    {
+      node_id: 1,
+      parent_node_id: null,
+      created_at: 1000,
+      chat_message: JSON.stringify({ role: 'user', content: 'hi', metadata: { is_user_input: true } }),
+    },
+    {
+      node_id: 2,
+      parent_node_id: 1,
+      created_at: 1005,
+      chat_message: JSON.stringify({
+        role: 'assistant',
+        content: 'hello devin',
+        metadata: {
+          request_id: 'raw-r1',
+          generation_model: 'swe-2-1-max',
+          started_generation_at: '2026-12-11T00:00:00.000Z',
+          created_at: '2026-12-11T00:00:02.000Z',
+          metrics: { input_tokens: 100, cache_read_tokens: 900, cache_creation_tokens: 0, output_tokens: 200, total_time_ms: 2000, ttft_ms: 200 },
+        },
+      }),
+    },
+  ];
+  const turns = parseDevinSessionRows(session, rows);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].replyPreview, 'hello devin');
+  assert.equal(turns[0].outputTokens, 200);
 });

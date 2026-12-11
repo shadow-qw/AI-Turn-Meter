@@ -1,0 +1,6 @@
+{
+  "name": "turn-meter",
+  "version": "0.1.0",
+  "description": "Shows a per-turn token usage and decode speed badge under the final reply of each turn",
+  "types": "./types/index.d.ts"
+}

@@ -2,8 +2,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -13,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   APP_SPECS,
@@ -25,6 +27,10 @@ import {
 export const LAUNCH_AGENT_LABEL = 'com.local.ai-turn-meter.daemon';
 export const APP_LAUNCH_AGENT_LABEL = 'com.local.ai-turn-meter.app';
 export const VSIX_EXT_ID = 'local-ai-turn-meter.ai-turn-meter';
+export const CLAUDE_PLUGIN_NAME = 'turn-meter';
+
+/** Written into a deployed plugin folder; a folder without it is never overwritten or removed. */
+const CLAUDE_PLUGIN_MARKER = '.ai-turn-meter.json';
 
 export const CURSOR_EVENTS = [
   'beforeSubmitPrompt',
@@ -274,6 +280,177 @@ export function uninstallVsix({
       }
     }
   }
+}
+
+/**
+ * Claude config roots ai-turn-meter reads transcripts from. A root that exists
+ * on the machine gets the plugin; nothing is created for a Claude that is not
+ * installed.
+ */
+function claudeConfigRoots(homeDir = homedir()) {
+  return [
+    { key: 'claude-code', name: 'Claude Code', dir: join(homeDir, '.claude') },
+    { key: 'claude-magpie', name: 'Claude Magpie', dir: join(homeDir, '.claude-magpie-desktop') },
+  ];
+}
+
+function claudePluginSourceDir(root) {
+  const src = join(root, 'packages', 'claude-plugin');
+  return existsSync(join(src, '.claude-plugin', 'plugin.json')) ? src : null;
+}
+
+function readClaudePluginMarker(dir) {
+  try {
+    const marker = JSON.parse(readFileSync(join(dir, CLAUDE_PLUGIN_MARKER), 'utf8'));
+    return marker?.managedBy === 'ai-turn-meter' ? marker : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What gets deployed: the plugin's own files. `.claude-plugin/types/` and a
+ * top-level `tsconfig.json` are written by the engine into a folder it
+ * hot-reloads (a developer's checkout, for one); Claude does not need them.
+ */
+function makeClaudePluginFilter(srcDir) {
+  const topTsconfig = resolve(srcDir, 'tsconfig.json');
+  return (src) => {
+    const normalized = String(src || '').replace(/\\/g, '/');
+    const name = basename(normalized);
+    if (name === '.DS_Store' || name === 'node_modules' || name === '.gitignore') return false;
+    if (/\.test\.tsx?$/.test(name)) return false;
+    if (normalized.includes('/.claude-plugin/types')) return false;
+    return resolve(src) !== topTsconfig;
+  };
+}
+
+const CLAUDE_PLUGIN_STAGING_PREFIX = `.${CLAUDE_PLUGIN_NAME}.install-`;
+
+/** Remove staging folders a killed install left in the config root. */
+function removeStaleClaudePluginStaging(configRoot) {
+  try {
+    for (const name of readdirSync(configRoot)) {
+      if (name.startsWith(CLAUDE_PLUGIN_STAGING_PREFIX)) {
+        rmSync(join(configRoot, name), { recursive: true, force: true });
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Deploy the turn-meter plugin into every Claude config root on the machine.
+ * Claude auto-loads `<config root>/skills/<name>/` as a plugin, so no settings
+ * file is touched. A folder ai-turn-meter did not write is left alone.
+ */
+export function installClaudePlugin({
+  dryRun = false,
+  root = resolvePackageRoot(),
+  homeDir = homedir(),
+  log = defaultLog(dryRun),
+} = {}) {
+  const src = claudePluginSourceDir(root);
+  const version = getPackageMeta(root).version;
+  const results = [];
+  for (const target of claudeConfigRoots(homeDir)) {
+    const dst = join(target.dir, 'skills', CLAUDE_PLUGIN_NAME);
+    const base = { key: target.key, name: target.name, configRoot: target.dir, path: dst };
+    if (!src) {
+      log(`Skip Claude plugin for ${target.name} (not in this package)`);
+      results.push({ ...base, status: 'skipped', reason: 'not in this package' });
+      continue;
+    }
+    if (!existsSync(target.dir)) {
+      log(`Skip Claude plugin for ${target.name} (config root not found: ${target.dir})`);
+      results.push({ ...base, status: 'skipped', reason: 'Claude not installed' });
+      continue;
+    }
+    if (existsSync(dst) && !readClaudePluginMarker(dst)) {
+      log(`[WARN] Skip Claude plugin for ${target.name}: ${dst} exists and was not installed by ai-turn-meter`);
+      results.push({ ...base, status: 'foreign' });
+      continue;
+    }
+    log(`Install Claude plugin for ${target.name}: ${dst}`);
+    if (dryRun) {
+      results.push({ ...base, status: 'dry_run', version });
+      continue;
+    }
+    // Stage outside `skills/` so the engine never sees a half-copied plugin there.
+    const tmp = join(target.dir, `${CLAUDE_PLUGIN_STAGING_PREFIX}${process.pid}-${Date.now()}`);
+    try {
+      removeStaleClaudePluginStaging(target.dir);
+      rmSync(tmp, { recursive: true, force: true });
+      cpSync(src, tmp, { recursive: true, filter: makeClaudePluginFilter(src) });
+      writeFileSync(
+        join(tmp, CLAUDE_PLUGIN_MARKER),
+        `${JSON.stringify({ managedBy: 'ai-turn-meter', packageVersion: version }, null, 2)}\n`
+      );
+      mkdirSync(dirname(dst), { recursive: true });
+      rmSync(dst, { recursive: true, force: true });
+      renameSync(tmp, dst);
+      results.push({ ...base, status: 'installed', version });
+    } catch (err) {
+      rmSync(tmp, { recursive: true, force: true });
+      const reason = err?.message || String(err);
+      log(`[WARN] Failed to install Claude plugin for ${target.name} (continuing): ${reason}`);
+      results.push({ ...base, status: 'failed', error: reason });
+    }
+  }
+  return results;
+}
+
+export function uninstallClaudePlugin({
+  dryRun = false,
+  homeDir = homedir(),
+  log = defaultLog(dryRun),
+} = {}) {
+  const results = [];
+  for (const target of claudeConfigRoots(homeDir)) {
+    const dst = join(target.dir, 'skills', CLAUDE_PLUGIN_NAME);
+    const base = { key: target.key, name: target.name, configRoot: target.dir, path: dst };
+    if (!existsSync(dst)) {
+      results.push({ ...base, status: 'absent' });
+      continue;
+    }
+    if (!readClaudePluginMarker(dst)) {
+      log(`Keep ${dst} (not installed by ai-turn-meter)`);
+      results.push({ ...base, status: 'foreign' });
+      continue;
+    }
+    log(`Remove Claude plugin for ${target.name}: ${dst}`);
+    if (dryRun) {
+      results.push({ ...base, status: 'dry_run' });
+      continue;
+    }
+    try {
+      rmSync(dst, { recursive: true, force: true });
+      results.push({ ...base, status: 'removed' });
+    } catch (err) {
+      const reason = err?.message || String(err);
+      log(`[WARN] Failed to remove Claude plugin for ${target.name} (continuing): ${reason}`);
+      results.push({ ...base, status: 'failed', error: reason });
+    }
+  }
+  return results;
+}
+
+/** Deployed state of the plugin per Claude config root, for doctor. */
+export function inspectClaudePlugin({ homeDir = homedir(), root = resolvePackageRoot() } = {}) {
+  return claudeConfigRoots(homeDir).map((target) => {
+    const path = join(target.dir, 'skills', CLAUDE_PLUGIN_NAME);
+    const marker = existsSync(path) ? readClaudePluginMarker(path) : null;
+    return {
+      key: target.key,
+      name: target.name,
+      configRoot: target.dir,
+      path,
+      configRootExists: existsSync(target.dir),
+      installed: existsSync(path),
+      managed: Boolean(marker),
+      packageVersion: marker?.packageVersion || null,
+      sourceAvailable: Boolean(claudePluginSourceDir(root)),
+    };
+  });
 }
 
 export function removeLegacyApps({
@@ -771,6 +948,7 @@ export async function installAll({
     );
   }
   patchCursorHooks({ dryRun, homeDir, hookCmd: buildHookCommand({ nodeBin, root }), log });
+  installClaudePlugin({ dryRun, root, homeDir, log });
   installVsix({ dryRun, root, homeDir, log, timeoutMs: vsixTimeoutMs, resolveAppPathsFn });
   removeLegacyApps({ dryRun, homeDir, log });
   if (!skipCliLink) installCliLink({ dryRun, root, nodeBin, homeDir, log });
@@ -778,9 +956,9 @@ export async function installAll({
   log('Install complete.');
 }
 
-export function uninstallAll({ dryRun = false, homeDir = homedir() } = {}) {
-  const log = defaultLog(dryRun);
+export function uninstallAll({ dryRun = false, homeDir = homedir(), log = defaultLog(dryRun) } = {}) {
   cleanCursorHooks({ dryRun, homeDir, log });
+  uninstallClaudePlugin({ dryRun, homeDir, log });
   uninstallLaunchAgent({ dryRun, homeDir, log });
   setAppAutostart(false, { dryRun, homeDir, log });
   uninstallVsix({ dryRun, homeDir, log });
@@ -900,6 +1078,7 @@ export async function runDoctor({
       managedByApp: Boolean(programDaemonPath?.includes('.app/Contents/Resources/runtime/')),
     },
     cursorHooks: hooksReport,
+    claudePlugin: inspectClaudePlugin({ homeDir, root }),
     apps,
   };
 }

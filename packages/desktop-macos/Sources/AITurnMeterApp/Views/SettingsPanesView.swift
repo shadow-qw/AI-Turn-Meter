@@ -113,7 +113,7 @@ struct ProviderSettingsDetailView: View {
 
             if key != "claude" {
               Divider().padding(.leading, 14)
-              settingsControlRow(title: (key == "codex" || key == "antigravity") ? "回复旁 TPS" : "客户端 TPS 显示") {
+              settingsControlRow(title: ["codex", "antigravity", "devin"].contains(key) ? "回复旁 TPS" : "客户端 TPS 显示") {
                 if inlineEnabled {
                   if let status = entry?.inlineStatusText {
                     Text(status)
@@ -146,7 +146,7 @@ struct ProviderSettingsDetailView: View {
                 .disabled(!appInstalled || !enabled || !vm.isActiveOverall || vm.busy || vm.runtime.runningFromDmg)
                 .help("显示此客户端的 TPS")
               }
-              if appInstalled && ["antigravity", "cursor"].contains(key) {
+              if appInstalled && ["antigravity", "cursor", "devin"].contains(key) {
                 Divider().padding(.leading, 14)
                 settingsControlRow(title: "程序坞启动器") {
                   Button("在 Finder 中显示") { vm.revealDockLauncher(key) }
@@ -1639,6 +1639,22 @@ struct GeneralSettingsPaneView: View {
                     .foregroundColor(w.exceeded ? .red : .secondary)
                 }
                 Spacer()
+              }
+              if let magpie = budgets.magpie, magpie.trailing7dTurns > 0 {
+                HStack(spacing: 12) {
+                  Text(String(format: "Magpie 今日 $%.2f · %@", magpie.todayCostUsd, MeterFormat.tokens(Int(magpie.todayTokens))))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                  Text(String(format: "近 7 日 $%.2f · %@", magpie.trailing7dCostUsd, MeterFormat.tokens(Int(magpie.trailing7dTokens))))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                  if let tps = magpie.trailing7dTps, tps > 0 {
+                    Text(String(format: "%.1f tok/s", tps))
+                      .font(.system(size: 10.5))
+                      .foregroundColor(.secondary)
+                  }
+                  Spacer()
+                }
               }
             } else {
               Text("超出预算时发送通知（留空为不限制）")

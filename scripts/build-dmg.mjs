@@ -431,6 +431,10 @@ function main() {
     recursive: true,
     filter: shouldCopyBundlePath,
   });
+  cpSync(join(ROOT, 'packages', 'claude-plugin'), join(runtimeDir, 'packages', 'claude-plugin'), {
+    recursive: true,
+    filter: shouldCopyBundlePath,
+  });
   cpSync(join(distDir, 'ai-turn-meter.vsix'), join(runtimeDir, 'dist', 'ai-turn-meter.vsix'));
   chmodSync(join(runtimeDir, 'packages', 'daemon', 'bin', 'cli.mjs'), 0o755);
   chmodSync(join(runtimeDir, 'packages', 'daemon', 'bin', 'daemon.mjs'), 0o755);
