@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   APP_SPECS,
@@ -326,6 +326,151 @@ function makeClaudePluginFilter(srcDir) {
 }
 
 const CLAUDE_PLUGIN_STAGING_PREFIX = `.${CLAUDE_PLUGIN_NAME}.install-`;
+const CLAUDE_PLUGIN_DIRS_ENV = 'CLAUDE_CODE_PLUGIN_DIRS';
+
+function claudePluginDst(configRoot) {
+  return join(configRoot, 'plugins', CLAUDE_PLUGIN_NAME);
+}
+
+function claudeLegacyPluginDst(configRoot) {
+  return join(configRoot, 'skills', CLAUDE_PLUGIN_NAME);
+}
+
+function claudeSettingsPath(configRoot) {
+  return join(configRoot, 'settings.json');
+}
+
+function expandLeadingTilde(value, homeDir) {
+  if (typeof value !== 'string') return '';
+  if (value === '~') return homeDir;
+  if (value.startsWith('~/') || value.startsWith('~\\')) {
+    return join(homeDir, value.slice(2));
+  }
+  return value;
+}
+
+function parsePluginDirsEnv(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function isSamePluginDirEntry(entry, targetPath, homeDir) {
+  try {
+    return resolve(expandLeadingTilde(entry, homeDir)) === resolve(targetPath);
+  } catch {
+    return entry === targetPath;
+  }
+}
+
+function readClaudeSettingsJson(settingsPath) {
+  if (!existsSync(settingsPath)) {
+    return { exists: false, data: {}, valid: true, mode: 0o600 };
+  }
+  let mode = 0o600;
+  try {
+    mode = statSync(settingsPath).mode & 0o777;
+  } catch {}
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { exists: true, data: null, valid: false, mode };
+    }
+    return { exists: true, data: parsed, valid: true, mode };
+  } catch {
+    return { exists: true, data: null, valid: false, mode };
+  }
+}
+
+function writeClaudeSettingsJsonAtomic(settingsPath, data, mode = 0o600) {
+  mkdirSync(dirname(settingsPath), { recursive: true });
+  const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { mode });
+    chmodSync(tmpPath, mode);
+    renameSync(tmpPath, settingsPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+function hasClaudePluginDirInSettings(configRoot, pluginPath, { homeDir = homedir() } = {}) {
+  const { exists, data, valid } = readClaudeSettingsJson(claudeSettingsPath(configRoot));
+  if (!exists || !valid || !data?.env || typeof data.env !== 'object') return false;
+  const dirs = parsePluginDirsEnv(data.env[CLAUDE_PLUGIN_DIRS_ENV]);
+  return dirs.some((entry) => isSamePluginDirEntry(entry, pluginPath, homeDir));
+}
+
+function registerClaudePluginDirInSettings(
+  configRoot,
+  pluginPath,
+  { homeDir = homedir(), removePaths = [], dryRun = false } = {}
+) {
+  const settingsPath = claudeSettingsPath(configRoot);
+  const { data, valid, mode } = readClaudeSettingsJson(settingsPath);
+  if (!valid) {
+    throw new Error(`Invalid JSON in ${settingsPath}`);
+  }
+  const existingEnv = data.env && typeof data.env === 'object' && !Array.isArray(data.env) ? data.env : {};
+  const rawDirs = parsePluginDirsEnv(existingEnv[CLAUDE_PLUGIN_DIRS_ENV]);
+  const filtered = rawDirs.filter(
+    (entry) => !removePaths.some((p) => isSamePluginDirEntry(entry, p, homeDir))
+  );
+  const alreadyPresent = filtered.some((entry) => isSamePluginDirEntry(entry, pluginPath, homeDir));
+  const nextDirs = alreadyPresent ? filtered : [...filtered, pluginPath];
+  const nextValue = nextDirs.join(delimiter);
+  if (alreadyPresent && rawDirs.length === filtered.length && existingEnv[CLAUDE_PLUGIN_DIRS_ENV] === nextValue) {
+    return false;
+  }
+  if (dryRun) return true;
+  const nextData = {
+    ...data,
+    env: {
+      ...existingEnv,
+      [CLAUDE_PLUGIN_DIRS_ENV]: nextValue,
+    },
+  };
+  writeClaudeSettingsJsonAtomic(settingsPath, nextData, mode);
+  return true;
+}
+
+function unregisterClaudePluginDirFromSettings(
+  configRoot,
+  targetPaths,
+  { homeDir = homedir(), dryRun = false } = {}
+) {
+  const settingsPath = claudeSettingsPath(configRoot);
+  const { exists, data, valid, mode } = readClaudeSettingsJson(settingsPath);
+  if (!exists || !valid) return false;
+  const existingEnv = data.env;
+  if (!existingEnv || typeof existingEnv !== 'object' || Array.isArray(existingEnv)) return false;
+  const rawDirs = parsePluginDirsEnv(existingEnv[CLAUDE_PLUGIN_DIRS_ENV]);
+  if (rawDirs.length === 0) return false;
+  const remaining = rawDirs.filter(
+    (entry) => !targetPaths.some((p) => isSamePluginDirEntry(entry, p, homeDir))
+  );
+  if (remaining.length === rawDirs.length) return false;
+  if (dryRun) return true;
+  const nextEnv = { ...existingEnv };
+  if (remaining.length > 0) {
+    nextEnv[CLAUDE_PLUGIN_DIRS_ENV] = remaining.join(delimiter);
+  } else {
+    delete nextEnv[CLAUDE_PLUGIN_DIRS_ENV];
+  }
+  const nextData = { ...data };
+  if (Object.keys(nextEnv).length > 0) {
+    nextData.env = nextEnv;
+  } else {
+    delete nextData.env;
+  }
+  writeClaudeSettingsJsonAtomic(settingsPath, nextData, mode);
+  return true;
+}
 
 /** Remove staging folders a killed install left in the config root. */
 function removeStaleClaudePluginStaging(configRoot) {
@@ -340,8 +485,13 @@ function removeStaleClaudePluginStaging(configRoot) {
 
 /**
  * Deploy the turn-meter plugin into every Claude config root on the machine.
- * Claude auto-loads `<config root>/skills/<name>/` as a plugin, so no settings
- * file is touched. A folder ai-turn-meter did not write is left alone.
+ * Copies the plugin to `<config root>/plugins/turn-meter/` and registers that
+ * path in `<config root>/settings.json` (`env.CLAUDE_CODE_PLUGIN_DIRS`), so
+ * Claude loads it even when Desktop passes `--managed-settings` with
+ * `strictPluginOnlyCustomization` (which skips `skills/` auto-loading).
+ * Any legacy ai-turn-meter-managed `skills/turn-meter/` copy is cleaned up to
+ * prevent duplicate-name warnings. A folder ai-turn-meter did not write is
+ * never overwritten or removed.
  */
 export function installClaudePlugin({
   dryRun = false,
@@ -353,7 +503,8 @@ export function installClaudePlugin({
   const version = getPackageMeta(root).version;
   const results = [];
   for (const target of claudeConfigRoots(homeDir)) {
-    const dst = join(target.dir, 'skills', CLAUDE_PLUGIN_NAME);
+    const dst = claudePluginDst(target.dir);
+    const legacyDst = claudeLegacyPluginDst(target.dir);
     const base = { key: target.key, name: target.name, configRoot: target.dir, path: dst };
     if (!src) {
       log(`Skip Claude plugin for ${target.name} (not in this package)`);
@@ -370,12 +521,19 @@ export function installClaudePlugin({
       results.push({ ...base, status: 'foreign' });
       continue;
     }
+    const settingsCheck = readClaudeSettingsJson(claudeSettingsPath(target.dir));
+    if (!settingsCheck.valid) {
+      const reason = `Invalid JSON in ${claudeSettingsPath(target.dir)}`;
+      log(`[WARN] Failed to install Claude plugin for ${target.name} (continuing): ${reason}`);
+      results.push({ ...base, status: 'failed', error: reason });
+      continue;
+    }
     log(`Install Claude plugin for ${target.name}: ${dst}`);
     if (dryRun) {
       results.push({ ...base, status: 'dry_run', version });
       continue;
     }
-    // Stage outside `skills/` so the engine never sees a half-copied plugin there.
+    // Stage outside `plugins/` so the engine never sees a half-copied plugin there.
     const tmp = join(target.dir, `${CLAUDE_PLUGIN_STAGING_PREFIX}${process.pid}-${Date.now()}`);
     try {
       removeStaleClaudePluginStaging(target.dir);
@@ -388,6 +546,14 @@ export function installClaudePlugin({
       mkdirSync(dirname(dst), { recursive: true });
       rmSync(dst, { recursive: true, force: true });
       renameSync(tmp, dst);
+      const legacyManaged = existsSync(legacyDst) && Boolean(readClaudePluginMarker(legacyDst));
+      registerClaudePluginDirInSettings(target.dir, dst, {
+        homeDir,
+        removePaths: legacyManaged ? [legacyDst] : [],
+      });
+      if (legacyManaged) {
+        rmSync(legacyDst, { recursive: true, force: true });
+      }
       results.push({ ...base, status: 'installed', version });
     } catch (err) {
       rmSync(tmp, { recursive: true, force: true });
@@ -406,15 +572,23 @@ export function uninstallClaudePlugin({
 } = {}) {
   const results = [];
   for (const target of claudeConfigRoots(homeDir)) {
-    const dst = join(target.dir, 'skills', CLAUDE_PLUGIN_NAME);
+    const dst = claudePluginDst(target.dir);
+    const legacyDst = claudeLegacyPluginDst(target.dir);
     const base = { key: target.key, name: target.name, configRoot: target.dir, path: dst };
-    if (!existsSync(dst)) {
-      results.push({ ...base, status: 'absent' });
-      continue;
-    }
-    if (!readClaudePluginMarker(dst)) {
+    const dstExists = existsSync(dst);
+    const dstManaged = dstExists && Boolean(readClaudePluginMarker(dst));
+    if (dstExists && !dstManaged) {
       log(`Keep ${dst} (not installed by ai-turn-meter)`);
       results.push({ ...base, status: 'foreign' });
+      continue;
+    }
+    const legacyManaged = existsSync(legacyDst) && Boolean(readClaudePluginMarker(legacyDst));
+    const pathsToUnregister = legacyManaged ? [dst, legacyDst] : [dst];
+    const hasRegisteredEntry = pathsToUnregister.some((p) =>
+      hasClaudePluginDirInSettings(target.dir, p, { homeDir })
+    );
+    if (!dstManaged && !legacyManaged && !hasRegisteredEntry) {
+      results.push({ ...base, status: 'absent' });
       continue;
     }
     log(`Remove Claude plugin for ${target.name}: ${dst}`);
@@ -423,7 +597,13 @@ export function uninstallClaudePlugin({
       continue;
     }
     try {
-      rmSync(dst, { recursive: true, force: true });
+      unregisterClaudePluginDirFromSettings(target.dir, pathsToUnregister, { homeDir });
+      if (dstManaged) {
+        rmSync(dst, { recursive: true, force: true });
+      }
+      if (legacyManaged) {
+        rmSync(legacyDst, { recursive: true, force: true });
+      }
       results.push({ ...base, status: 'removed' });
     } catch (err) {
       const reason = err?.message || String(err);
@@ -458,16 +638,21 @@ export function isClaudeInlineEnabledInConfig({ homeDir = homedir(), stateDir = 
 /** Deployed state of the plugin per Claude config root, for doctor. */
 export function inspectClaudePlugin({ homeDir = homedir(), root = resolvePackageRoot() } = {}) {
   return claudeConfigRoots(homeDir).map((target) => {
-    const path = join(target.dir, 'skills', CLAUDE_PLUGIN_NAME);
-    const marker = existsSync(path) ? readClaudePluginMarker(path) : null;
+    const path = claudePluginDst(target.dir);
+    const filesPresent = existsSync(path);
+    const marker = filesPresent ? readClaudePluginMarker(path) : null;
+    const foreign = filesPresent && !marker;
+    const registered = hasClaudePluginDirInSettings(target.dir, path, { homeDir });
+    const managed = Boolean(marker && registered);
     return {
       key: target.key,
       name: target.name,
       configRoot: target.dir,
       path,
       configRootExists: existsSync(target.dir),
-      installed: existsSync(path),
-      managed: Boolean(marker),
+      installed: foreign ? true : managed,
+      managed,
+      registered,
       packageVersion: marker?.packageVersion || null,
       sourceAvailable: Boolean(claudePluginSourceDir(root)),
     };

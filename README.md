@@ -142,7 +142,7 @@ export default {
 
 Magpie 当前走组织网关，没有可查询的套餐剩余额度；Claude 卡片里的「Magpie · 本地用量」按今日/近 7 日统计本地 Token、等效费用与加权 TPS，并与「设置 → 通用 → 成本预算」里的日/周上限对照，不进行联网额度探测。
 
-Claude 客户端拒绝调试开关，消息旁指标不走 CDP。`ai-turn-meter install` 把 `turn-meter` 插件（[packages/claude-plugin](packages/claude-plugin)）复制到本机每个 Claude 配置根目录的 `skills/turn-meter/`，Claude 会在每个新会话自动加载：插件在 `turn.step` 流上测量每一步的输出与解码窗口，在 `turn.complete` 汇总为一轮一条，并在 `ui.render` 画到该轮最后一条回复下方，例如 `664.8k tok   24.4 tok/s   66.6% cached   13.4s ttft`。会话启动时还会解析本会话 transcript 回填历史回合（历史 `tok/s` 含工具耗时，读数偏低）。不修改任何 Claude 设置文件；非 ai-turn-meter 安装的同名目录不会被覆盖或删除。
+Claude 客户端拒绝调试开关，消息旁指标不走 CDP。`ai-turn-meter install`（或在桌面端「设置 → 应用接入 → Claude」中开启「回复旁 TPS」）把 `turn-meter` 插件（[packages/claude-plugin](packages/claude-plugin)）复制到本机每个 Claude 配置根目录的 `plugins/turn-meter/`，并将该路径追加到对应 `settings.json` 的 `env.CLAUDE_CODE_PLUGIN_DIRS`（保留其他已有设置与插件目录，并自动清理旧版托管的 `skills/turn-meter/`），确保即使 Claude Desktop 注入了 `--managed-settings`（含 `strictPluginOnlyCustomization`）也能在每个新会话自动加载：插件在 `turn.step` 流上测量每一步的输出与解码窗口，在 `turn.complete` 汇总为一轮一条，并在 `ui.render` 画到该轮最后一条回复下方，例如 `664.8k tok   24.4 tok/s   66.6% cached   13.4s ttft`。会话启动时还会解析本会话 transcript 回填历史回合（历史 `tok/s` 含工具耗时，读数偏低）。关闭开关或执行 `ai-turn-meter uninstall` 会移除托管插件目录并仅清理自身在 `CLAUDE_CODE_PLUGIN_DIRS` 中的路径；非 ai-turn-meter 安装的同名目录不会被覆盖或删除。
 
 ---
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
 
 import {
@@ -36,8 +36,20 @@ function makeRoot(tmpDir, { withPlugin = true, version = '9.9.9' } = {}) {
   return root;
 }
 
+function configRoot(homeDir, key) {
+  return join(homeDir, key === 'claude-code' ? '.claude' : '.claude-magpie-desktop');
+}
+
 function deployed(homeDir, key) {
-  return join(homeDir, key === 'claude-code' ? '.claude' : '.claude-magpie-desktop', 'skills', CLAUDE_PLUGIN_NAME);
+  return join(configRoot(homeDir, key), 'plugins', CLAUDE_PLUGIN_NAME);
+}
+
+function legacyDeployed(homeDir, key) {
+  return join(configRoot(homeDir, key), 'skills', CLAUDE_PLUGIN_NAME);
+}
+
+function readSettings(homeDir, key) {
+  return JSON.parse(readFileSync(join(configRoot(homeDir, key), 'settings.json'), 'utf8'));
 }
 
 test('installClaudePlugin deploys into every existing Claude config root and leaves absent ones alone', () => {
@@ -72,15 +84,17 @@ test('installClaudePlugin deploys into every existing Claude config root and lea
       const marker = JSON.parse(readFileSync(join(dir, '.ai-turn-meter.json'), 'utf8'));
       assert.equal(marker.managedBy, 'ai-turn-meter');
       assert.equal(marker.packageVersion, '9.9.9');
+      const settings = readSettings(home, key);
+      assert.equal(settings.env.CLAUDE_CODE_PLUGIN_DIRS, dir);
     }
     // nothing staged is left behind next to the deployed folders
-    assert.deepEqual(readdirSync(join(home, '.claude')), ['skills']);
-    assert.deepEqual(readdirSync(join(home, '.claude', 'skills')), [CLAUDE_PLUGIN_NAME]);
+    assert.deepEqual(readdirSync(join(home, '.claude')).sort(), ['plugins', 'settings.json']);
+    assert.deepEqual(readdirSync(join(home, '.claude', 'plugins')), [CLAUDE_PLUGIN_NAME]);
 
     const state = inspectClaudePlugin({ homeDir: home, root });
-    assert.deepEqual(state.map((s) => [s.key, s.installed, s.managed, s.packageVersion]), [
-      ['claude-code', true, true, '9.9.9'],
-      ['claude-magpie', true, true, '9.9.9'],
+    assert.deepEqual(state.map((s) => [s.key, s.installed, s.managed, s.registered, s.packageVersion]), [
+      ['claude-code', true, true, true, '9.9.9'],
+      ['claude-magpie', true, true, true, '9.9.9'],
     ]);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -164,8 +178,100 @@ test('reinstall replaces the managed copy and uninstall removes it; dry-run writ
     const removed = uninstallClaudePlugin({ homeDir: home, log: () => {} });
     assert.deepEqual(removed.map((r) => r.status), ['removed', 'absent']);
     assert.equal(existsSync(deployed(home, 'claude-code')), false);
-    // the skills folder itself belongs to Claude and stays
-    assert.ok(existsSync(join(home, '.claude', 'skills')));
+    // the plugins folder itself belongs to Claude and stays; settings entry is removed
+    assert.ok(existsSync(join(home, '.claude', 'plugins')));
+    assert.equal(readSettings(home, 'claude-code').env, undefined);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('installClaudePlugin preserves existing settings.json entries and migrates legacy skills/turn-meter', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-plugin-migrate-'));
+  try {
+    const root = makeRoot(tmpDir, { version: '9.9.9' });
+    const home = join(tmpDir, 'home');
+    mkdirSync(configRoot(home, 'claude-code'), { recursive: true });
+    mkdirSync(configRoot(home, 'claude-magpie'), { recursive: true });
+
+    // Pre-existing settings with custom keys and another plugin dir
+    writeFileSync(
+      join(configRoot(home, 'claude-magpie'), 'settings.json'),
+      JSON.stringify(
+        {
+          permissions: { defaultMode: 'bypassPermissions' },
+          env: {
+            CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576',
+            CLAUDE_CODE_PLUGIN_DIRS: '/tmp/other-plugin',
+          },
+        },
+        null,
+        2
+      )
+    );
+    // Legacy ai-turn-meter-managed skills/turn-meter in Magpie -> should be removed on install
+    const managedLegacy = legacyDeployed(home, 'claude-magpie');
+    mkdirSync(managedLegacy, { recursive: true });
+    writeFileSync(join(managedLegacy, '.ai-turn-meter.json'), JSON.stringify({ managedBy: 'ai-turn-meter' }));
+
+    // Foreign (non-managed) skills/turn-meter in Claude Code -> must stay untouched
+    const foreignLegacy = legacyDeployed(home, 'claude-code');
+    mkdirSync(foreignLegacy, { recursive: true });
+    writeFileSync(join(foreignLegacy, 'mine.txt'), 'keep');
+
+    const res = installClaudePlugin({ root, homeDir: home, log: () => {} });
+    assert.deepEqual(res.map((r) => r.status), ['installed', 'installed']);
+    assert.equal(existsSync(managedLegacy), false);
+    assert.equal(existsSync(join(foreignLegacy, 'mine.txt')), true);
+
+    const magpieSettings = readSettings(home, 'claude-magpie');
+    assert.deepEqual(magpieSettings.permissions, { defaultMode: 'bypassPermissions' });
+    assert.equal(magpieSettings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, '1048576');
+    assert.equal(
+      magpieSettings.env.CLAUDE_CODE_PLUGIN_DIRS,
+      ['/tmp/other-plugin', deployed(home, 'claude-magpie')].join(delimiter)
+    );
+
+    // If settings.json loses our CLAUDE_CODE_PLUGIN_DIRS entry, inspect reports not installed (not foreign)
+    writeFileSync(
+      join(configRoot(home, 'claude-magpie'), 'settings.json'),
+      JSON.stringify({ permissions: { defaultMode: 'bypassPermissions' }, env: { CLAUDE_CODE_PLUGIN_DIRS: '/tmp/other-plugin' } })
+    );
+    const partial = inspectClaudePlugin({ homeDir: home, root })[1];
+    assert.equal(partial.installed, false);
+    assert.equal(partial.managed, false);
+    assert.equal(partial.registered, false);
+
+    // Reinstall restores registration without duplicating
+    installClaudePlugin({ root, homeDir: home, log: () => {} });
+    installClaudePlugin({ root, homeDir: home, log: () => {} });
+    assert.equal(
+      readSettings(home, 'claude-magpie').env.CLAUDE_CODE_PLUGIN_DIRS,
+      ['/tmp/other-plugin', deployed(home, 'claude-magpie')].join(delimiter)
+    );
+
+    // Uninstall removes only our path and preserves /tmp/other-plugin and other settings
+    uninstallClaudePlugin({ homeDir: home, log: () => {} });
+    const afterUninstall = readSettings(home, 'claude-magpie');
+    assert.deepEqual(afterUninstall.permissions, { defaultMode: 'bypassPermissions' });
+    assert.equal(afterUninstall.env.CLAUDE_CODE_PLUGIN_DIRS, '/tmp/other-plugin');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('installClaudePlugin refuses to overwrite corrupted settings.json', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-plugin-badjson-'));
+  try {
+    const root = makeRoot(tmpDir);
+    const home = join(tmpDir, 'home');
+    mkdirSync(configRoot(home, 'claude-magpie'), { recursive: true });
+    const badPath = join(configRoot(home, 'claude-magpie'), 'settings.json');
+    writeFileSync(badPath, '{ not valid json');
+
+    const res = installClaudePlugin({ root, homeDir: home, log: () => {} });
+    assert.equal(res[1].status, 'failed');
+    assert.equal(readFileSync(badPath, 'utf8'), '{ not valid json');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -263,19 +369,21 @@ test('POST /v1/config toggles Claude turn-meter plugin deployment and GET /v1/ap
     assert.equal(apps0.apps.claude.claudePlugin.managedCount, 1);
     assert.equal(apps0.apps.claude.claudePlugin.foreignCount, 1);
 
-    // Toggle off inlineTools.claude -> removes managed copy, preserves foreign copy
+    // Toggle off inlineTools.claude -> removes managed copy and unregisters settings.json, preserves foreign copy
     const offRes = await postCfg({ inlineTools: { claude: false } });
     assert.equal(offRes.config.inlineTools.claude, false);
     assert.equal(existsSync(deployed(home, 'claude-code')), false);
+    assert.equal(readSettings(home, 'claude-code').env?.CLAUDE_CODE_PLUGIN_DIRS, undefined);
     assert.equal(existsSync(join(magpieDst, 'custom.txt')), true);
     assert.equal(offRes.claudePlugin.enabled, false);
     assert.equal(offRes.claudePlugin.managedCount, 0);
     assert.equal(offRes.claudePlugin.foreignCount, 1);
 
-    // Toggle back on -> deploys managed copy again without touching foreign copy
+    // Toggle back on -> deploys managed copy and registers settings.json again without touching foreign copy
     const onRes = await postCfg({ inlineTools: { claude: true } });
     assert.equal(onRes.config.inlineTools.claude, true);
     assert.equal(existsSync(join(deployed(home, 'claude-code'), '.ai-turn-meter.json')), true);
+    assert.equal(readSettings(home, 'claude-code').env?.CLAUDE_CODE_PLUGIN_DIRS, deployed(home, 'claude-code'));
     assert.equal(existsSync(join(magpieDst, 'custom.txt')), true);
     assert.equal(onRes.claudePlugin.managedCount, 1);
     assert.equal(onRes.claudePlugin.foreignCount, 1);
