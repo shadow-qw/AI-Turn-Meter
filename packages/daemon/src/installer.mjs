@@ -434,6 +434,27 @@ export function uninstallClaudePlugin({
   return results;
 }
 
+/** Read persisted daemon config to decide whether Claude's inline TPS plugin should be deployed. */
+export function isClaudeInlineEnabledInConfig({ homeDir = homedir(), stateDir = null } = {}) {
+  const resolvedStateDir =
+    stateDir ||
+    (homeDir === homedir() && process.env.AI_TURN_METER_STATE_DIR
+      ? process.env.AI_TURN_METER_STATE_DIR
+      : join(homeDir, '.local', 'share', 'ai-turn-meter'));
+  const cfgPath = join(resolvedStateDir, 'config.json');
+  if (!existsSync(cfgPath)) return true;
+  try {
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    if (raw?.enabled === false) return false;
+    if (raw?.inlineEnabled === false) return false;
+    if (raw?.tools?.claude === false) return false;
+    if (raw?.inlineTools?.claude === false) return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 /** Deployed state of the plugin per Claude config root, for doctor. */
 export function inspectClaudePlugin({ homeDir = homedir(), root = resolvePackageRoot() } = {}) {
   return claudeConfigRoots(homeDir).map((target) => {
@@ -948,7 +969,12 @@ export async function installAll({
     );
   }
   patchCursorHooks({ dryRun, homeDir, hookCmd: buildHookCommand({ nodeBin, root }), log });
-  installClaudePlugin({ dryRun, root, homeDir, log });
+  if (isClaudeInlineEnabledInConfig({ homeDir })) {
+    installClaudePlugin({ dryRun, root, homeDir, log });
+  } else {
+    log('Skip Claude plugin install (disabled in config)');
+    uninstallClaudePlugin({ dryRun, homeDir, log });
+  }
   installVsix({ dryRun, root, homeDir, log, timeoutMs: vsixTimeoutMs, resolveAppPathsFn });
   removeLegacyApps({ dryRun, homeDir, log });
   if (!skipCliLink) installCliLink({ dryRun, root, nodeBin, homeDir, log });
@@ -1078,6 +1104,7 @@ export async function runDoctor({
       managedByApp: Boolean(programDaemonPath?.includes('.app/Contents/Resources/runtime/')),
     },
     cursorHooks: hooksReport,
+    claudePluginEnabled: isClaudeInlineEnabledInConfig({ homeDir }),
     claudePlugin: inspectClaudePlugin({ homeDir, root }),
     apps,
   };

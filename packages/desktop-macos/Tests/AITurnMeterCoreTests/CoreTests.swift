@@ -20,6 +20,33 @@ struct AITurnMeterCoreTests {
     #expect(partial.inlineStatusText == "1/2 页已回报 · 胶囊已挂载 2/3")
   }
 
+  @Test("Claude plugin status decodes cleanly and formats enabled, foreign, and disabled states")
+  func claudePluginStatusFormatting() throws {
+    func entry(_ pluginJson: String?) throws -> StatusAppEntry {
+      let extra = pluginJson.map { #","claudePlugin":"# + $0 } ?? ""
+      let json = #"{"name":"Claude","installed":true,"running":true"# + extra + "}"
+      return try JSONDecoder().decode(StatusAppEntry.self, from: Data(json.utf8))
+    }
+
+    #expect(try entry(nil).claudePluginStatusText == nil)
+
+    let deployed = try entry(#"{"enabled":true,"sourceAvailable":true,"targetCount":2,"installedCount":2,"managedCount":2,"foreignCount":0,"targets":[{"key":"claude-code","name":"Claude Code","configRootExists":true,"installed":true,"managed":true,"packageVersion":"0.2.42"}]}"#)
+    #expect(deployed.claudePluginStatusText == "已部署 · 新会话生效")
+    #expect(deployed.claudePluginDetail == "Claude Code：已部署 v0.2.42")
+
+    let mixed = try entry(#"{"enabled":true,"sourceAvailable":true,"targetCount":2,"installedCount":2,"managedCount":1,"foreignCount":1}"#)
+    #expect(mixed.claudePluginStatusText == "已部署 1/2 · 1 处未接管")
+
+    let off = try entry(#"{"enabled":false,"sourceAvailable":true,"targetCount":2,"installedCount":0,"managedCount":0,"foreignCount":0}"#)
+    #expect(off.claudePluginStatusText == "已关闭 · 新会话生效")
+
+    let offForeign = try entry(#"{"enabled":false,"sourceAvailable":true,"targetCount":1,"installedCount":1,"managedCount":0,"foreignCount":1}"#)
+    #expect(offForeign.claudePluginStatusText == "已关闭 · 保留外部同名插件")
+
+    let noRoot = try entry(#"{"enabled":true,"sourceAvailable":true,"targetCount":0,"installedCount":0,"managedCount":0,"foreignCount":0}"#)
+    #expect(noRoot.claudePluginStatusText == "未检测到 Claude 配置目录")
+  }
+
   @Test("DaemonSSEParser handles chunked CRLF, comments, and multi-line data")
   func sseParserChunkedCRLFAndComments() {
     var parser = DaemonSSEParser()

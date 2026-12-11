@@ -8,8 +8,10 @@ import {
   CLAUDE_PLUGIN_NAME,
   inspectClaudePlugin,
   installClaudePlugin,
+  isClaudeInlineEnabledInConfig,
   uninstallClaudePlugin,
 } from '../packages/daemon/src/installer.mjs';
+import { createMeterServer } from '../packages/daemon/src/server.mjs';
 
 const REPO_ROOT = process.cwd();
 
@@ -180,4 +182,117 @@ test('the shipped plugin is a complete, loadable Claude plugin', () => {
   assert.ok(existsSync(join(src, 'types', 'index.d.ts')));
   // never ship what the engine writes into a hot-reloaded folder
   assert.equal(existsSync(join(src, '.claude-plugin', 'types')), false);
+});
+
+test('isClaudeInlineEnabledInConfig honors enabled, inlineEnabled, tools.claude and inlineTools.claude', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-cfg-'));
+  try {
+    const stateDir = join(tmpDir, '.local', 'share', 'ai-turn-meter');
+    assert.equal(isClaudeInlineEnabledInConfig({ homeDir: tmpDir }), true);
+
+    mkdirSync(stateDir, { recursive: true });
+    const writeCfg = (obj) => writeFileSync(join(stateDir, 'config.json'), JSON.stringify(obj));
+
+    writeCfg({ inlineTools: { claude: false } });
+    assert.equal(isClaudeInlineEnabledInConfig({ homeDir: tmpDir }), false);
+
+    writeCfg({ inlineEnabled: false, inlineTools: { claude: true } });
+    assert.equal(isClaudeInlineEnabledInConfig({ homeDir: tmpDir }), false);
+
+    writeCfg({ tools: { claude: false }, inlineTools: { claude: true } });
+    assert.equal(isClaudeInlineEnabledInConfig({ homeDir: tmpDir }), false);
+
+    writeCfg({ enabled: false, inlineTools: { claude: true } });
+    assert.equal(isClaudeInlineEnabledInConfig({ homeDir: tmpDir }), false);
+
+    writeCfg({ enabled: true, inlineEnabled: true, tools: { claude: true }, inlineTools: { claude: true } });
+    assert.equal(isClaudeInlineEnabledInConfig({ homeDir: tmpDir }), true);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /v1/config toggles Claude turn-meter plugin deployment and GET /v1/apps reports status', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-claude-toggle-'));
+  const root = makeRoot(tmpDir, { version: '9.9.9' });
+  const home = join(tmpDir, 'home');
+  const stateDir = join(tmpDir, 'state');
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  mkdirSync(join(home, '.claude-magpie-desktop'), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  // Seed managed copy in ~/.claude and a foreign copy in ~/.claude-magpie-desktop
+  installClaudePlugin({ root, homeDir: home, log: () => {} });
+  const magpieDst = deployed(home, 'claude-magpie');
+  rmSync(magpieDst, { recursive: true, force: true });
+  mkdirSync(magpieDst, { recursive: true });
+  writeFileSync(join(magpieDst, 'custom.txt'), 'keep-me');
+
+  const meter = createMeterServer({
+    requireAuthToken: false,
+    port: 0,
+    dbPath: ':memory:',
+    stateDir,
+    enableWatchers: false,
+    enableCdp: false,
+    enableAntigravityRpc: false,
+    enableQuotaProbe: false,
+    enableExternalProviders: false,
+    enableClaudePluginSync: true,
+    claudePluginHomeDir: home,
+    claudePluginRoot: root,
+  });
+
+  try {
+    const { port } = await meter.start();
+    const base = `http://127.0.0.1:${port}`;
+    const postCfg = async (body) => {
+      const res = await fetch(`${base}/v1/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // Initial /v1/apps reports 1 managed + 1 foreign
+    const apps0 = await (await fetch(`${base}/v1/apps`)).json();
+    assert.equal(apps0.apps.claude.claudePlugin.enabled, true);
+    assert.equal(apps0.apps.claude.claudePlugin.targetCount, 2);
+    assert.equal(apps0.apps.claude.claudePlugin.managedCount, 1);
+    assert.equal(apps0.apps.claude.claudePlugin.foreignCount, 1);
+
+    // Toggle off inlineTools.claude -> removes managed copy, preserves foreign copy
+    const offRes = await postCfg({ inlineTools: { claude: false } });
+    assert.equal(offRes.config.inlineTools.claude, false);
+    assert.equal(existsSync(deployed(home, 'claude-code')), false);
+    assert.equal(existsSync(join(magpieDst, 'custom.txt')), true);
+    assert.equal(offRes.claudePlugin.enabled, false);
+    assert.equal(offRes.claudePlugin.managedCount, 0);
+    assert.equal(offRes.claudePlugin.foreignCount, 1);
+
+    // Toggle back on -> deploys managed copy again without touching foreign copy
+    const onRes = await postCfg({ inlineTools: { claude: true } });
+    assert.equal(onRes.config.inlineTools.claude, true);
+    assert.equal(existsSync(join(deployed(home, 'claude-code'), '.ai-turn-meter.json')), true);
+    assert.equal(existsSync(join(magpieDst, 'custom.txt')), true);
+    assert.equal(onRes.claudePlugin.managedCount, 1);
+    assert.equal(onRes.claudePlugin.foreignCount, 1);
+
+    // Master inlineEnabled=false also removes managed copy; re-enabling restores it
+    await postCfg({ inlineEnabled: false });
+    assert.equal(existsSync(deployed(home, 'claude-code')), false);
+    await postCfg({ inlineEnabled: true });
+    assert.equal(existsSync(join(deployed(home, 'claude-code'), '.ai-turn-meter.json')), true);
+
+    // Disabling tools.claude also removes managed copy; re-enabling restores it
+    await postCfg({ tools: { claude: false } });
+    assert.equal(existsSync(deployed(home, 'claude-code')), false);
+    await postCfg({ tools: { claude: true } });
+    assert.equal(existsSync(join(deployed(home, 'claude-code'), '.ai-turn-meter.json')), true);
+  } finally {
+    await meter.stop();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

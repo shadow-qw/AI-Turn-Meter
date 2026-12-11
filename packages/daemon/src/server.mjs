@@ -30,7 +30,13 @@ import {
   sanitizeEndpoint,
   validateEndpointBaseUrl,
 } from './fingerprint.mjs';
-import { CURSOR_EVENTS, getPackageMeta } from './installer.mjs';
+import {
+  CURSOR_EVENTS,
+  getPackageMeta,
+  inspectClaudePlugin,
+  installClaudePlugin,
+  uninstallClaudePlugin,
+} from './installer.mjs';
 import { normalizeProxyUrl } from './net.mjs';
 import { getPricingDataMeta } from './pricing.mjs';
 import { fetchClaudeQuota, fetchCursorQuota, getAllQuotas, resolveClaudeProxyConfig } from './quota.mjs';
@@ -184,6 +190,9 @@ export function createMeterServer({
   enableAntigravityRpc = true,
   enableQuotaProbe = enableWatchers,
   enableExternalProviders = true,
+  claudePluginHomeDir = homedir(),
+  claudePluginRoot = undefined,
+  enableClaudePluginSync = enableWatchers && claudeRoot === undefined && magpieRoot === undefined,
   loadSessionTitles = loadAntigravitySessionTitles,
   syncCursorQuota = fetchCursorQuota,
   lmfpdDetector = null,
@@ -255,6 +264,51 @@ export function createMeterServer({
     if (!config.enabled || config.inlineEnabled === false) return false;
     if (!tool) return true;
     return config.tools[tool] !== false && config.inlineTools[tool] !== false;
+  }
+
+  function syncClaudePluginForConfig(enabled) {
+    if (!enableClaudePluginSync) return null;
+    const opts = {
+      homeDir: claudePluginHomeDir,
+      ...(claudePluginRoot ? { root: claudePluginRoot } : {}),
+      log: () => {},
+    };
+    try {
+      return enabled ? installClaudePlugin(opts) : uninstallClaudePlugin(opts);
+    } catch {
+      return null;
+    }
+  }
+
+  function getClaudePluginSummary() {
+    try {
+      const targets = inspectClaudePlugin({
+        homeDir: claudePluginHomeDir,
+        ...(claudePluginRoot ? { root: claudePluginRoot } : {}),
+      });
+      const existing = targets.filter((t) => t.configRootExists);
+      const installed = existing.filter((t) => t.installed);
+      const managed = existing.filter((t) => t.installed && t.managed);
+      const foreign = existing.filter((t) => t.installed && !t.managed);
+      return {
+        enabled: isInlineEnabled('claude'),
+        sourceAvailable: targets.some((t) => t.sourceAvailable),
+        targetCount: existing.length,
+        installedCount: installed.length,
+        managedCount: managed.length,
+        foreignCount: foreign.length,
+        targets: targets.map((t) => ({
+          key: t.key,
+          name: t.name,
+          configRootExists: t.configRootExists,
+          installed: t.installed,
+          managed: t.managed,
+          packageVersion: t.packageVersion,
+        })),
+      };
+    } catch {
+      return null;
+    }
   }
 
   function persistConfig() {
@@ -639,9 +693,11 @@ export function createMeterServer({
           const apps = Object.fromEntries(await Promise.all(Object.entries(baseApps).map(async ([k, entry]) => {
             const inlinePages = cdpInjector && entry.cdpPort && isInlineEnabled(k)
               ? await cdpInjector.getMountReports(k) : undefined;
+            const claudePlugin = k === 'claude' ? getClaudePluginSummary() : undefined;
             return [k, {
               ...entry,
               inlinePages,
+              ...(claudePlugin ? { claudePlugin } : {}),
               latestTurn: state.byTool?.[k] || null,
             }];
           })));
@@ -1652,6 +1708,14 @@ export function createMeterServer({
               }
             }
             persistConfig();
+            const wasClaudeInline = prevInline.claude;
+            const nowClaudeInline = isInlineEnabled('claude');
+            let claudePluginSync = null;
+            if (wasClaudeInline !== nowClaudeInline) {
+              claudePluginSync = syncClaudePluginForConfig(nowClaudeInline);
+            } else if (nowClaudeInline && payload?.inlineTools?.claude === true) {
+              claudePluginSync = syncClaudePluginForConfig(true);
+            }
             const pubCfg = publicConfig(config);
             broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
             if (cdpInjector) {
@@ -1696,7 +1760,13 @@ export function createMeterServer({
               triggerCursorHistorySync({ force: false });
             }
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, config: pubCfg }));
+            res.end(
+              JSON.stringify({
+                ok: true,
+                config: pubCfg,
+                ...(claudePluginSync ? { claudePlugin: getClaudePluginSummary() } : {}),
+              })
+            );
             return;
           }
 

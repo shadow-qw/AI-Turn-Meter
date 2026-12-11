@@ -839,6 +839,25 @@ public struct InlinePageReport: Decodable {
   public let mountedCount: Int
 }
 
+public struct ClaudePluginTarget: Decodable {
+  public let key: String
+  public let name: String
+  public let configRootExists: Bool
+  public let installed: Bool
+  public let managed: Bool
+  public let packageVersion: String?
+}
+
+public struct ClaudePluginStatus: Decodable {
+  public let enabled: Bool
+  public let sourceAvailable: Bool
+  public let targetCount: Int
+  public let installedCount: Int
+  public let managedCount: Int
+  public let foreignCount: Int
+  public let targets: [ClaudePluginTarget]?
+}
+
 public struct StatusAppEntry: Decodable {
   public let name: String
   public let appPath: String?
@@ -847,6 +866,7 @@ public struct StatusAppEntry: Decodable {
   public let cdpPort: Int?
   public let cdpListeningPort: Int?
   public let inlinePages: [InlinePageReport?]?
+  public let claudePlugin: ClaudePluginStatus?
   public var latestTurn: TurnSummary?
 
   public var needsInlineRestart: Bool {
@@ -875,6 +895,51 @@ public struct StatusAppEntry: Decodable {
     }.joined(separator: "\n")
   }
 
+  public var claudePluginStatusText: String? {
+    guard let plugin = claudePlugin else { return nil }
+    if plugin.targetCount == 0 { return "未检测到 Claude 配置目录" }
+    if plugin.enabled {
+      if plugin.managedCount > 0 && plugin.foreignCount > 0 {
+        return "已部署 \(plugin.managedCount)/\(plugin.targetCount) · \(plugin.foreignCount) 处未接管"
+      }
+      if plugin.managedCount >= plugin.targetCount {
+        return "已部署 · 新会话生效"
+      }
+      if plugin.managedCount > 0 {
+        return "已部署 \(plugin.managedCount)/\(plugin.targetCount) · 新会话生效"
+      }
+      if plugin.foreignCount > 0 {
+        return "已有外部同名插件，未接管"
+      }
+      if !plugin.sourceAvailable {
+        return "当前安装包不含插件"
+      }
+      return "待部署"
+    }
+    if plugin.foreignCount > 0 {
+      return "已关闭 · 保留外部同名插件"
+    }
+    return "已关闭 · 新会话生效"
+  }
+
+  public var claudePluginDetail: String? {
+    guard let targets = claudePlugin?.targets else { return nil }
+    let existing = targets.filter { $0.configRootExists }
+    guard !existing.isEmpty else { return nil }
+    return existing.map { target in
+      if !target.installed {
+        return "\(target.name)：未安装"
+      }
+      if !target.managed {
+        return "\(target.name)：非本工具安装（未接管）"
+      }
+      if let ver = target.packageVersion, !ver.isEmpty {
+        return "\(target.name)：已部署 v\(ver)"
+      }
+      return "\(target.name)：已部署"
+    }.joined(separator: "\n")
+  }
+
   public init(
     name: String,
     appPath: String?,
@@ -890,6 +955,7 @@ public struct StatusAppEntry: Decodable {
     self.cdpPort = cdpPort
     self.cdpListeningPort = nil
     self.inlinePages = nil
+    self.claudePlugin = nil
     self.latestTurn = latestTurn
   }
 }

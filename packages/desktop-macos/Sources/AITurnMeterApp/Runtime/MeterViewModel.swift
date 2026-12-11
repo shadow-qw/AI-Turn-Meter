@@ -100,6 +100,7 @@ final class MeterViewModel: ObservableObject {
     "claude": true,
     "cursor": true,
     "codebuddy": true,
+    "devin": true,
   ]
   @Published var inlineMasterEnabled: Bool = true
   @Published var inlineToolToggles: [String: Bool] = [
@@ -108,6 +109,7 @@ final class MeterViewModel: ObservableObject {
     "claude": true,
     "cursor": true,
     "codebuddy": true,
+    "devin": true,
   ]
   @Published var hasCursorCookie: Bool = false
   @Published var hasClaudeCookie: Bool = false
@@ -2090,10 +2092,13 @@ export default {
       inlineMasterEnabled = true
       body["inlineEnabled"] = true
     }
+    let bannerText = key == "claude"
+      ? "Claude 回复旁 TPS 已\(enabled ? "开启" : "关闭")（新会话生效）"
+      : "\(displayTitle(for: key)) TPS 显示已\(enabled ? "开启" : "关闭")"
     postConfig(
       body,
       quietBanner: false,
-      bannerText: "\(displayTitle(for: key)) TPS 显示已\(enabled ? "开启" : "关闭")"
+      bannerText: bannerText
     )
   }
 

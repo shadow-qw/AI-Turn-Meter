@@ -280,8 +280,13 @@ export function formatDoctorReport(report, cliVersion = getPkgVersion()) {
       pluginMark = 'SKIP';
       detail = '当前包不含插件';
     } else if (!item.installed) {
-      pluginMark = 'FAIL';
-      detail = '未安装，请运行 ai-turn-meter install';
+      if (report.claudePluginEnabled === false) {
+        pluginMark = 'SKIP';
+        detail = '已在设置中关闭';
+      } else {
+        pluginMark = 'FAIL';
+        detail = '未安装，请运行 ai-turn-meter install';
+      }
     } else if (!item.managed) {
       pluginMark = 'WARN';
       detail = '目录存在但非 ai-turn-meter 安装，未接管';

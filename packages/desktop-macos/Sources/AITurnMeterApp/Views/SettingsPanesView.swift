@@ -28,7 +28,7 @@ struct ProviderSettingsDetailView: View {
       || latestTurn != nil
       || (card?.today.turnCount ?? 0) > 0
       || (card?.days30.turnCount ?? 0) > 0
-    let isAvailable = appInstalled || hasCliActivity
+    let isAvailable = appInstalled || hasCliActivity || (key == "claude" && (entry?.claudePlugin?.targetCount ?? 0) > 0)
     let enabled = vm.isToolEnabled(key)
     let active = isAvailable && vm.isActiveOverall && enabled
     let isDimmed = !isAvailable || !enabled || !vm.masterEnabled
@@ -157,6 +157,42 @@ struct ProviderSettingsDetailView: View {
                 }
               }
             } else {
+              Divider().padding(.leading, 14)
+              let claudeInlineOn = vm.isActiveOverall && enabled && vm.inlineMasterEnabled && vm.isInlineToolEnabled("claude")
+              let claudePlugin = entry?.claudePlugin
+              settingsControlRow(title: "回复旁 TPS") {
+                if let status = entry?.claudePluginStatusText {
+                  Text(status)
+                    .foregroundStyle(.secondary)
+                    .help(entry?.claudePluginDetail ?? status)
+                  if claudeInlineOn,
+                     let plugin = claudePlugin,
+                     plugin.sourceAvailable,
+                     plugin.targetCount > 0,
+                     plugin.managedCount + plugin.foreignCount < plugin.targetCount,
+                     !vm.runtime.runningFromDmg {
+                    Button("立即部署") {
+                      vm.setInlineToolEnabled("claude", enabled: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(vm.busy)
+                    .help("将 turn-meter 插件部署到本机 Claude 配置目录（新会话生效）")
+                  }
+                } else if claudeInlineOn {
+                  Text("新会话生效")
+                    .foregroundStyle(.secondary)
+                }
+                Toggle("", isOn: Binding(
+                  get: { claudeInlineOn },
+                  set: { vm.setInlineToolEnabled("claude", enabled: $0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(!enabled || !vm.isActiveOverall || vm.busy || vm.runtime.runningFromDmg)
+                .help("开启时部署本地 turn-meter 插件到 Claude 配置目录，关闭时移除本工具管理的副本（新会话生效）")
+              }
               Divider().padding(.leading, 14)
               HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
