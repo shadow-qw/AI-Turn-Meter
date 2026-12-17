@@ -1,8 +1,8 @@
 class AiTurnMeter < Formula
   desc "Unified local daemon, menu bar & MCP meter for Antigravity, Codex, Claude, Cursor, CodeBuddy, Devin, OpenCode, Gemini CLI, and Cline"
   homepage "https://github.com/shadow-qw/AI-Turn-Meter"
-  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.3.0/ai-turn-meter-0.3.0.tar.gz"
-  sha256 "fcb31943cbf1f3d102e89c9a25b8a8437248387ca63f9d7e192b6935f14109c5"
+  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.3.1/ai-turn-meter-0.3.1.tar.gz"
+  sha256 "bcd8eac505e5a39049fdc5b038e2b45a05c15288fae81226dc60ebbaf3b5a7a5"
 
   depends_on :macos
   depends_on "node"

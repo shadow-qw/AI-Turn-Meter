@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-import { createKeychainStore, isDefaultKeychainEnabled, KEYCHAIN_REF } from '../packages/daemon/src/keychain.mjs';
+import { createKeychainStore, decodeKeychainSecret, isDefaultKeychainEnabled, KEYCHAIN_REF } from '../packages/daemon/src/keychain.mjs';
 import { ExternalProviderRegistry } from '../packages/daemon/src/external-providers.mjs';
 import { createMeterServer } from '../packages/daemon/src/server.mjs';
 import { extractLitellmPricingTable, extractPricingTable, refreshPricingFeedNow, _setFeedForTesting } from '../packages/daemon/src/pricing-feed.mjs';
@@ -15,14 +16,18 @@ import { writeCustomPricingTemplateIfMissing } from '../packages/daemon/src/pric
 import { createStatuspageMonitor, parseGcpIncidents, parseStatuspageSummary } from '../packages/daemon/src/statuspage.mjs';
 import { TurnStore } from '../packages/daemon/src/store.mjs';
 
-function makeMockKeychainRunner() {
+function makeMockKeychainRunner({ truncateLineAt = null, failOnWrite = null } = {}) {
   const store = new Map();
   const calls = [];
   const runner = (args, input) => {
     calls.push({ args, input });
     if (args[0] === '-i') {
-      const m = String(input || '').match(/^add-generic-password -U -s (\S+) -a (\S+) -w (\S+)\s*$/);
+      const rawLine = typeof truncateLineAt === 'number' ? String(input || '').slice(0, truncateLineAt) : String(input || '');
+      const m = rawLine.match(/^add-generic-password -U -s (\S+) -a (\S+) -w (\S+)\s*$/);
       if (!m) return { status: 1, stdout: '', stderr: 'bad batch cmd' };
+      if (typeof failOnWrite === 'function' && failOnWrite({ service: m[1], account: m[2], value: m[3], rawLine })) {
+        return { status: 1, stdout: '', stderr: 'injected write failure' };
+      }
       store.set(`${m[1]}::${m[2]}`, m[3]);
       return { status: 0, stdout: '', stderr: '' };
     }
@@ -372,6 +377,259 @@ test('cli.mjs search offline --from/--to filtering and providers auth header wor
       assert.ok(Array.isArray(provJson.providers));
     } finally {
       await meter.stop();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('keychain store chunks incompressible and gzips compressible long secrets under 4095-byte security -i limit', () => {
+  // Truncated base64 input must fail strict decoding instead of returning garbage
+  assert.equal(decodeKeychainSecret('atm-b64:YWJjZGU'), null);
+  assert.equal(decodeKeychainSecret('atm-gzb64:YWJj'), null);
+
+  const mock = makeMockKeychainRunner({ truncateLineAt: 4095 });
+  const kc = createKeychainStore({ enabled: true, runner: mock.runner });
+
+  // 1) Large incompressible secret (~6200 chars)
+  const incompressible = randomBytes(4650).toString('base64');
+  assert.ok(incompressible.length >= 6200);
+  assert.equal(kc.set('config:cursorCookie', incompressible), true);
+  assert.equal(kc.get('config:cursorCookie'), incompressible);
+
+  const batchCalls = mock.calls.filter((c) => c.args[0] === '-i');
+  assert.ok(batchCalls.length >= 2);
+  for (const call of batchCalls) {
+    assert.ok(Buffer.byteLength(call.input, 'utf8') <= 3200);
+    assert.ok(!call.args.join(' ').includes(incompressible.slice(0, 32)));
+  }
+
+  // Idempotent set makes zero additional -i writes
+  const countBeforeIdempotent = mock.calls.filter((c) => c.args[0] === '-i').length;
+  assert.equal(kc.set('config:cursorCookie', incompressible), true);
+  assert.equal(mock.calls.filter((c) => c.args[0] === '-i').length, countBeforeIdempotent);
+
+  // 2) Large compressible JSON secret (~5500 chars) uses atm-gzb64: or atm-v2:...:gz
+  const compressible = JSON.stringify({
+    cookie: 'session=' + 'abcd1234'.repeat(680),
+    origin: 'https://example.com',
+  });
+  assert.ok(compressible.length >= 5400);
+  assert.equal(kc.set('provider:ext:gw:credentials', compressible), true);
+  assert.equal(kc.get('provider:ext:gw:credentials'), compressible);
+  const rawExtMain = mock.store.get('com.local.ai-turn-meter::provider:ext:gw:credentials');
+  assert.ok(rawExtMain.startsWith('atm-gzb64:') || rawExtMain.endsWith(':gz'));
+
+  // 3) Updating a chunked secret removes old generation chunks; shrinking removes all chunks; delete removes all keys
+  const oldKeys = [...mock.store.keys()].filter((k) => k.includes('config:cursorCookie:c:'));
+  assert.ok(oldKeys.length >= 2);
+  const nextIncompressible = randomBytes(4700).toString('base64');
+  assert.equal(kc.set('config:cursorCookie', nextIncompressible), true);
+  assert.equal(kc.get('config:cursorCookie'), nextIncompressible);
+  for (const oldK of oldKeys) {
+    assert.equal(mock.store.has(oldK), false);
+  }
+
+  assert.equal(kc.set('config:cursorCookie', 'short-val'), true);
+  assert.equal(kc.get('config:cursorCookie'), 'short-val');
+  assert.equal(
+    [...mock.store.keys()].filter((k) => k.includes('config:cursorCookie:c:')).length,
+    0
+  );
+
+  // Re-chunk and then delete -> zero remaining keys
+  assert.equal(kc.set('config:cursorCookie', incompressible), true);
+  assert.equal(kc.delete('config:cursorCookie'), true);
+  assert.equal(kc.get('config:cursorCookie'), null);
+  assert.equal(
+    [...mock.store.keys()].filter((k) => k.includes('config:cursorCookie')).length,
+    0
+  );
+});
+
+test('keychain store rolls back cleanly on mid-write and truncated-write failures', () => {
+  let rejectChunk1 = false;
+  let forceTruncateAccount = null;
+  const mock = makeMockKeychainRunner({
+    truncateLineAt: 4095,
+    failOnWrite: ({ account }) => rejectChunk1 && account.endsWith(':1'),
+  });
+  const baseRunner = mock.runner;
+  const wrappedRunner = (args, input) => {
+    const res = baseRunner(args, input);
+    if (args[0] === '-i' && forceTruncateAccount && String(input).includes(` -a ${forceTruncateAccount} `)) {
+      const k = `com.local.ai-turn-meter::${forceTruncateAccount}`;
+      if (mock.store.has(k)) {
+        mock.store.set(k, mock.store.get(k).slice(0, 12));
+        forceTruncateAccount = null;
+      }
+    }
+    return res;
+  };
+  const kc = createKeychainStore({ enabled: true, runner: wrappedRunner });
+
+  const initial = randomBytes(4650).toString('base64');
+  assert.equal(kc.set('config:cursorCookie', initial), true);
+
+  // Fail chunk 1 write during update -> old chunked secret preserved & zero orphan chunks
+  const replacement = randomBytes(4650).toString('base64');
+  rejectChunk1 = true;
+  assert.equal(kc.set('config:cursorCookie', replacement), false);
+  rejectChunk1 = false;
+  assert.equal(kc.get('config:cursorCookie'), initial);
+  const manifest = mock.store.get('com.local.ai-turn-meter::config:cursorCookie');
+  const activeGen = manifest.split(':')[1];
+  const orphanChunks = [...mock.store.keys()].filter(
+    (k) => k.includes('config:cursorCookie:c:') && !k.includes(`:c:${activeGen}:`)
+  );
+  assert.deepEqual(orphanChunks, []);
+
+  // Single-entry write returns truncated data -> rolls back to valid previous secret
+  assert.equal(kc.set('config:cursorCookie', 'valid-short'), true);
+  forceTruncateAccount = 'config:cursorCookie';
+  assert.equal(kc.set('config:cursorCookie', 'new-short'), false);
+  assert.equal(kc.get('config:cursorCookie'), 'valid-short');
+
+  // Fresh account truncated write -> no truncated entry remains
+  forceTruncateAccount = 'config:claudeCookie';
+  assert.equal(kc.set('config:claudeCookie', 'fresh-short'), false);
+  forceTruncateAccount = null;
+  assert.equal(mock.store.has('com.local.ai-turn-meter::config:claudeCookie'), false);
+});
+
+test('server reports accurate secretStorage (keychain/partial/file) and preserves unreadable _keychain entries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atm-kc-status-'));
+  const providersDir = join(dir, 'providers');
+  const dbPath = join(dir, 'meter.db');
+  const cfgPath = join(dir, 'config.json');
+  const credPath = join(dir, 'provider-credentials.json');
+
+  try {
+    const longCookie = randomBytes(4500).toString('base64');
+    const longExtToken = randomBytes(4100).toString('base64');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ enabled: true, cursorCookie: longCookie }),
+      { mode: 0o600 }
+    );
+    writeFileSync(
+      credPath,
+      JSON.stringify({ 'ext:gw': { cookie: longExtToken, savedAtMs: 12345 } }),
+      { mode: 0o600 }
+    );
+
+    // Case 1: full migration succeeds under 4095 truncation -> keychain
+    const mockFull = makeMockKeychainRunner({ truncateLineAt: 4095 });
+    const kcFull = createKeychainStore({ enabled: true, runner: mockFull.runner });
+    const meterFull = createMeterServer({
+      port: 0,
+      dbPath,
+      stateDir: dir,
+      providersDir,
+      enableWatchers: false,
+      enableCdp: false,
+      enableExternalProviders: true,
+      keychain: kcFull,
+    });
+    const addrFull = await meterFull.start();
+    try {
+      const pub = await (
+        await fetch(`http://127.0.0.1:${addrFull.port}/v1/config`, {
+          headers: { 'X-ATM-Token': meterFull.authToken },
+        })
+      ).json();
+      assert.equal(pub.secretStorage, 'keychain');
+      assert.equal(JSON.parse(readFileSync(cfgPath, 'utf8')).cursorCookie, KEYCHAIN_REF);
+      assert.equal(JSON.parse(readFileSync(credPath, 'utf8'))['ext:gw']._keychain, true);
+      assert.equal(kcFull.get('config:cursorCookie'), longCookie);
+      assert.equal(JSON.parse(kcFull.get('provider:ext:gw:credentials')).cookie, longExtToken);
+
+      // Transient empty keychain read must NOT strip _keychain marker on reload
+      const regEmptyRead = new ExternalProviderRegistry({
+        providersDir,
+        credentialsPath: credPath,
+        useKeychain: true,
+        keychain: {
+          isAvailable: () => true,
+          get: () => null,
+          set: () => false,
+          delete: () => true,
+        },
+      });
+      regEmptyRead.persistCredentials();
+      assert.equal(JSON.parse(readFileSync(credPath, 'utf8'))['ext:gw']._keychain, true);
+    } finally {
+      await meterFull.stop();
+    }
+
+    // Case 2: partial failure (cursor succeeds, external fails) -> partial
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ enabled: true, cursorCookie: 'cur-ok' }),
+      { mode: 0o600 }
+    );
+    writeFileSync(
+      credPath,
+      JSON.stringify({ 'ext:gw': { token: 'ext-fail', savedAtMs: 12345 } }),
+      { mode: 0o600 }
+    );
+    const mockPartial = makeMockKeychainRunner({
+      failOnWrite: ({ account }) => account.includes('provider:ext:gw'),
+    });
+    const kcPartial = createKeychainStore({ enabled: true, runner: mockPartial.runner });
+    const meterPartial = createMeterServer({
+      port: 0,
+      dbPath,
+      stateDir: dir,
+      providersDir,
+      enableWatchers: false,
+      enableCdp: false,
+      enableExternalProviders: true,
+      keychain: kcPartial,
+    });
+    const addrPartial = await meterPartial.start();
+    try {
+      const pub = await (
+        await fetch(`http://127.0.0.1:${addrPartial.port}/v1/config`, {
+          headers: { 'X-ATM-Token': meterPartial.authToken },
+        })
+      ).json();
+      assert.equal(pub.secretStorage, 'partial');
+    } finally {
+      await meterPartial.stop();
+    }
+
+    // Case 3: all configured secrets fail to write with useKeychain: true -> file, and reload avoids redundant rewrite
+    writeFileSync(cfgPath, JSON.stringify({ enabled: true }), { mode: 0o600 });
+    writeFileSync(
+      credPath,
+      JSON.stringify({ 'ext:gw': { token: 'ext-fail-only', savedAtMs: 12345 } }),
+      { mode: 0o600 }
+    );
+    const mtimeBefore = statSync(credPath).mtimeMs;
+    const mockFailAll = makeMockKeychainRunner({ failOnWrite: () => true });
+    const kcFailAll = createKeychainStore({ enabled: true, runner: mockFailAll.runner });
+    const meterFailAll = createMeterServer({
+      port: 0,
+      dbPath,
+      stateDir: dir,
+      providersDir,
+      enableWatchers: false,
+      enableCdp: false,
+      enableExternalProviders: true,
+      keychain: kcFailAll,
+    });
+    const addrFailAll = await meterFailAll.start();
+    try {
+      const pub = await (
+        await fetch(`http://127.0.0.1:${addrFailAll.port}/v1/config`, {
+          headers: { 'X-ATM-Token': meterFailAll.authToken },
+        })
+      ).json();
+      assert.equal(pub.secretStorage, 'file');
+      assert.equal(statSync(credPath).mtimeMs, mtimeBefore);
+    } finally {
+      await meterFailAll.stop();
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

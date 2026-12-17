@@ -2,6 +2,13 @@
 
 本文件记录 AI Turn Meter 的功能演进与问题修复。完整发布包与各版本归档也可查看 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases)。
 
+## [0.3.1] - 2026-12-17
+
+### 修复与改进
+- **macOS Keychain 超长凭证支持**：修复 `/usr/bin/security -i` 单行 4095 字节上限导致超长凭证被静默截断的问题，支持自动 gzip 压缩与 `atm-v2` 分片写入、严格 Base64 校验、幂等短路及失败回滚清理。
+- **凭证存储状态准确性**：Daemon 与「设置 → 通用」现区分 `Keychain`、`部分文件 0600`（`partial`）与 `文件 0600`，避免迁移全部失败时误显示为 Keychain，并在 Keychain 临时不可读时保留 `provider-credentials.json` 中的 `_keychain` 标记且避免无效重写。
+- **文档重构**：参考常见开源项目规范重写 `README.md`，补全 9 款工具说明、快速开始、MCP / StatusLine / Remote-SSH / 外部插件指南、安全与隐私说明及目录结构。
+
 ## [0.3.0] - 2026-12-17
 
 ### 新增

@@ -1,11 +1,18 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 export const KEYCHAIN_SERVICE = 'com.local.ai-turn-meter';
 export const KEYCHAIN_REF = '__KEYCHAIN__';
 export const ACCOUNT_RE = /^[a-zA-Z0-9._:@-]{1,128}$/;
 
 const B64_PREFIX = 'atm-b64:';
+const GZB64_PREFIX = 'atm-gzb64:';
+const MANIFEST_PREFIX = 'atm-v2:';
+const DEFAULT_MAX_LINE_BYTES = 3200;
+const MAX_CHUNKS = 64;
+const INTERNAL_ACCOUNT_RE = /^[a-zA-Z0-9._:@-]{1,160}$/;
 
 function defaultRunner(args, input = undefined) {
   try {
@@ -35,6 +42,15 @@ export function isDefaultKeychainEnabled(stateDir) {
   return true;
 }
 
+function decodeBase64Strict(b64) {
+  if (typeof b64 !== 'string') return null;
+  if (b64.length === 0) return Buffer.alloc(0);
+  if (b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) return null;
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.toString('base64') !== b64) return null;
+  return buf;
+}
+
 export function encodeKeychainSecret(value) {
   return `${B64_PREFIX}${Buffer.from(String(value), 'utf8').toString('base64')}`;
 }
@@ -44,9 +60,14 @@ export function decodeKeychainSecret(raw) {
   const trimmed = raw.replace(/[\r\n]+$/, '');
   if (!trimmed) return null;
   if (trimmed.startsWith(B64_PREFIX)) {
-    const b64 = trimmed.slice(B64_PREFIX.length);
+    const buf = decodeBase64Strict(trimmed.slice(B64_PREFIX.length));
+    return buf ? buf.toString('utf8') : null;
+  }
+  if (trimmed.startsWith(GZB64_PREFIX)) {
+    const buf = decodeBase64Strict(trimmed.slice(GZB64_PREFIX.length));
+    if (!buf) return null;
     try {
-      return Buffer.from(b64, 'base64').toString('utf8');
+      return gunzipSync(buf).toString('utf8');
     } catch {
       return null;
     }
@@ -54,20 +75,129 @@ export function decodeKeychainSecret(raw) {
   return trimmed;
 }
 
+function parseChunkManifest(raw) {
+  if (typeof raw !== 'string') return null;
+  const m = raw.match(/^atm-v2:([a-f0-9]{1,32}):(\d{1,3}):(raw|gz)$/);
+  if (!m) return null;
+  const count = Number.parseInt(m[2], 10);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_CHUNKS) return null;
+  return { gen: m[1], count, alg: m[3] };
+}
+
 /**
  * macOS Keychain wrapper backed by Apple-signed `/usr/bin/security` so ad-hoc
  * bundle rebuilds preserve silent access across updates.
+ * Automatically compresses and chunks secrets exceeding `security -i`'s 4095-byte line limit.
  */
 export function createKeychainStore({
   enabled = true,
   service = KEYCHAIN_SERVICE,
   runner = defaultRunner,
+  maxLineBytes = DEFAULT_MAX_LINE_BYTES,
 } = {}) {
+  if (typeof service !== 'string' || !service || /\s/.test(service)) {
+    throw new Error(`Invalid keychain service identifier: ${String(service)}`);
+  }
   let availableCache = enabled ? null : false;
 
   function validateAccount(account) {
     if (typeof account !== 'string' || !ACCOUNT_RE.test(account)) {
       throw new Error(`Invalid keychain account identifier: ${String(account)}`);
+    }
+  }
+
+  function validateInternalAccount(account) {
+    if (typeof account !== 'string' || !INTERNAL_ACCOUNT_RE.test(account)) {
+      throw new Error(`Invalid internal keychain account identifier: ${String(account)}`);
+    }
+  }
+
+  function chunkAccount(account, gen, index) {
+    return `${account}:c:${gen}:${index}`;
+  }
+
+  function buildAddCmd(acct, payload) {
+    validateInternalAccount(acct);
+    return `add-generic-password -U -s ${service} -a ${acct} -w ${payload}\n`;
+  }
+
+  function lineBytes(acct, payload) {
+    return Buffer.byteLength(buildAddCmd(acct, payload), 'utf8');
+  }
+
+  function readRaw(acct) {
+    validateInternalAccount(acct);
+    try {
+      const res = runner(['find-generic-password', '-s', service, '-a', acct, '-w']);
+      if (res.status !== 0) return null;
+      return String(res.stdout || '').replace(/[\r\n]+$/, '');
+    } catch {
+      return null;
+    }
+  }
+
+  function writeRaw(acct, payload) {
+    try {
+      const res = runner(['-i'], buildAddCmd(acct, payload));
+      return res.status === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function deleteRaw(acct) {
+    validateInternalAccount(acct);
+    try {
+      const res = runner(['delete-generic-password', '-s', service, '-a', acct]);
+      return res.status === 0 || res.status === 44;
+    } catch {
+      return false;
+    }
+  }
+
+  function deleteChunks(account, gen, count) {
+    let ok = true;
+    for (let i = 0; i < count; i += 1) {
+      if (!deleteRaw(chunkAccount(account, gen, i))) ok = false;
+    }
+    return ok;
+  }
+
+  function readEntry(account) {
+    const raw = readRaw(account);
+    if (raw === null) {
+      return { raw: null, manifest: null, value: null, managed: false };
+    }
+    const manifest = parseChunkManifest(raw);
+    if (manifest) {
+      const parts = [];
+      for (let i = 0; i < manifest.count; i += 1) {
+        const part = readRaw(chunkAccount(account, manifest.gen, i));
+        if (!part) {
+          return { raw, manifest, value: null, managed: true };
+        }
+        parts.push(part);
+      }
+      const buf = decodeBase64Strict(parts.join(''));
+      if (!buf) {
+        return { raw, manifest, value: null, managed: true };
+      }
+      try {
+        const value = manifest.alg === 'gz' ? gunzipSync(buf).toString('utf8') : buf.toString('utf8');
+        return { raw, manifest, value, managed: true };
+      } catch {
+        return { raw, manifest, value: null, managed: true };
+      }
+    }
+    const managed = raw.startsWith(B64_PREFIX) || raw.startsWith(GZB64_PREFIX);
+    return { raw, manifest: null, value: decodeKeychainSecret(raw), managed };
+  }
+
+  function rollbackMain(account, prevRaw) {
+    if (prevRaw !== null && lineBytes(account, prevRaw) <= maxLineBytes) {
+      writeRaw(account, prevRaw);
+    } else {
+      deleteRaw(account);
     }
   }
 
@@ -87,24 +217,16 @@ export function createKeychainStore({
   function get(account) {
     validateAccount(account);
     if (!isAvailable()) return null;
-    try {
-      const res = runner(['find-generic-password', '-s', service, '-a', account, '-w']);
-      if (res.status !== 0) return null;
-      return decodeKeychainSecret(res.stdout);
-    } catch {
-      return null;
-    }
+    return readEntry(account).value;
   }
 
   function del(account) {
     validateAccount(account);
     if (!isAvailable()) return false;
-    try {
-      const res = runner(['delete-generic-password', '-s', service, '-a', account]);
-      return res.status === 0 || res.status === 44;
-    } catch {
-      return false;
-    }
+    const prevManifest = parseChunkManifest(readRaw(account));
+    const mainOk = deleteRaw(account);
+    const chunksOk = prevManifest ? deleteChunks(account, prevManifest.gen, prevManifest.count) : true;
+    return mainOk && chunksOk;
   }
 
   function set(account, value) {
@@ -114,16 +236,77 @@ export function createKeychainStore({
       return del(account);
     }
     const strVal = String(value);
-    const encoded = encodeKeychainSecret(strVal);
-    try {
-      const cmd = `add-generic-password -U -s ${service} -a ${account} -w ${encoded}\n`;
-      const res = runner(['-i'], cmd);
-      if (res.status !== 0) return false;
-      const readBack = get(account);
-      return readBack === strVal;
-    } catch {
+    const prev = readEntry(account);
+    if (prev.managed && prev.value === strVal) return true;
+
+    const writeSingle = (encoded) => {
+      if (!writeRaw(account, encoded) || readRaw(account) !== encoded || decodeKeychainSecret(encoded) !== strVal) {
+        rollbackMain(account, prev.raw);
+        return false;
+      }
+      if (prev.manifest) {
+        deleteChunks(account, prev.manifest.gen, prev.manifest.count);
+      }
+      return true;
+    };
+
+    const rawBuf = Buffer.from(strVal, 'utf8');
+    const rawB64 = rawBuf.toString('base64');
+    const singleRaw = `${B64_PREFIX}${rawB64}`;
+    if (lineBytes(account, singleRaw) <= maxLineBytes) {
+      return writeSingle(singleRaw);
+    }
+
+    const gzB64 = gzipSync(rawBuf, { level: 6 }).toString('base64');
+    const useGz = gzB64.length < rawB64.length;
+    const alg = useGz ? 'gz' : 'raw';
+    const payloadB64 = useGz ? gzB64 : rawB64;
+
+    if (useGz) {
+      const singleGz = `${GZB64_PREFIX}${gzB64}`;
+      if (lineBytes(account, singleGz) <= maxLineBytes) {
+        return writeSingle(singleGz);
+      }
+    }
+
+    let gen = randomBytes(4).toString('hex');
+    if (prev.manifest && prev.manifest.gen === gen) {
+      gen = randomBytes(4).toString('hex');
+    }
+    const overhead = lineBytes(chunkAccount(account, gen, MAX_CHUNKS - 1), '');
+    const maxChunkChars = maxLineBytes - overhead;
+    if (maxChunkChars < 64) return false;
+
+    const chunks = [];
+    for (let offset = 0; offset < payloadB64.length; offset += maxChunkChars) {
+      chunks.push(payloadB64.slice(offset, offset + maxChunkChars));
+    }
+    if (chunks.length === 0 || chunks.length > MAX_CHUNKS) return false;
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      const acctI = chunkAccount(account, gen, i);
+      if (!writeRaw(acctI, chunks[i]) || readRaw(acctI) !== chunks[i]) {
+        deleteChunks(account, gen, i + 1);
+        return false;
+      }
+    }
+
+    const manifestStr = `${MANIFEST_PREFIX}${gen}:${chunks.length}:${alg}`;
+    if (lineBytes(account, manifestStr) > maxLineBytes) {
+      deleteChunks(account, gen, chunks.length);
       return false;
     }
+
+    const ok = writeRaw(account, manifestStr) && readRaw(account) === manifestStr && readEntry(account).value === strVal;
+    if (!ok) {
+      deleteChunks(account, gen, chunks.length);
+      rollbackMain(account, prev.raw);
+      return false;
+    }
+    if (prev.manifest && prev.manifest.gen !== gen) {
+      deleteChunks(account, prev.manifest.gen, prev.manifest.count);
+    }
+    return true;
   }
 
   return {

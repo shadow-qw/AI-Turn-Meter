@@ -964,6 +964,8 @@ export class ExternalProviderRegistry {
     this.loadPluginsInflight = null;
     /** @type {Record<string, any>} */
     this._unreadableKeychainEntries = {};
+    this._hasPlaintextCredentials = false;
+    this._hasKeychainCredentials = false;
     /** @type {Record<string, any>} */
     this.credentialsMap = this.loadCredentialsFromDisk();
   }
@@ -971,6 +973,13 @@ export class ExternalProviderRegistry {
   _bumpKeyGeneration(key) {
     if (!key) return;
     this.keyGenerations.set(key, (this.keyGenerations.get(key) || 0) + 1);
+  }
+
+  getSecretStorageSummary() {
+    return {
+      hasPlaintext: Boolean(this._hasPlaintextCredentials),
+      hasKeychain: Boolean(this._hasKeychainCredentials),
+    };
   }
 
   setKeychainPreference(useKeychain) {
@@ -982,6 +991,8 @@ export class ExternalProviderRegistry {
 
   loadCredentialsFromDisk() {
     this._unreadableKeychainEntries = {};
+    this._hasPlaintextCredentials = false;
+    this._hasKeychainCredentials = false;
     if (!this.credentialsPath || !existsSync(this.credentialsPath)) return {};
     try {
       chmodSync(this.credentialsPath, 0o600);
@@ -991,17 +1002,28 @@ export class ExternalProviderRegistry {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
       const cleaned = {};
       const canUseKeychain = Boolean(this.useKeychain && this.keychain?.isAvailable?.());
+      const existingKeychainKeys = new Set();
+      let hasPlaintext = false;
+      let hasKeychain = false;
       let migratedPlaintext = false;
       for (const [k, v] of Object.entries(raw)) {
         if (!isExternalProviderKey(k)) continue;
         if (v && typeof v === 'object' && v._keychain === true) {
+          existingKeychainKeys.add(k);
+          hasKeychain = true;
           if (canUseKeychain) {
             try {
               const rawKc = this.keychain.get(providerKeychainAccount(k));
               if (rawKc) {
                 const parsedKc = JSON.parse(rawKc);
                 const sanitized = sanitizeCredentialsInput(parsedKc);
-                if (sanitized) cleaned[k] = sanitized;
+                if (sanitized) {
+                  cleaned[k] = sanitized;
+                } else {
+                  this._unreadableKeychainEntries[k] = v;
+                }
+              } else {
+                this._unreadableKeychainEntries[k] = v;
               }
             } catch {
               this._unreadableKeychainEntries[k] = v;
@@ -1014,13 +1036,16 @@ export class ExternalProviderRegistry {
         const sanitized = sanitizeCredentialsInput(v);
         if (sanitized) {
           cleaned[k] = sanitized;
+          hasPlaintext = true;
           if (canUseKeychain) migratedPlaintext = true;
         }
       }
       this.credentialsMap = cleaned;
+      this._hasPlaintextCredentials = hasPlaintext;
+      this._hasKeychainCredentials = hasKeychain;
       if (migratedPlaintext) {
         try {
-          this.persistCredentials();
+          this.persistCredentials({ onlyIfMigrated: true, existingKeychainKeys });
         } catch {}
       }
       return cleaned;
@@ -1029,10 +1054,13 @@ export class ExternalProviderRegistry {
     }
   }
 
-  persistCredentials() {
+  persistCredentials({ onlyIfMigrated = false, existingKeychainKeys = null } = {}) {
     if (!this.credentialsPath) return;
     const canUseKeychain = Boolean(this.useKeychain && this.keychain?.isAvailable?.());
     const diskObj = { ...this._unreadableKeychainEntries };
+    let hasPlaintext = false;
+    let hasKeychain = Object.keys(this._unreadableKeychainEntries).length > 0;
+    let migratedCount = 0;
     for (const [k, cred] of Object.entries(this.credentialsMap)) {
       delete diskObj[k];
       if (canUseKeychain) {
@@ -1043,6 +1071,10 @@ export class ExternalProviderRegistry {
           storedInKeychain = false;
         }
         if (storedInKeychain) {
+          hasKeychain = true;
+          if (existingKeychainKeys && !existingKeychainKeys.has(k)) {
+            migratedCount += 1;
+          }
           diskObj[k] = {
             _keychain: true,
             savedAtMs: typeof cred.savedAtMs === 'number' ? cred.savedAtMs : Date.now(),
@@ -1054,7 +1086,13 @@ export class ExternalProviderRegistry {
           this.keychain.delete(providerKeychainAccount(k));
         } catch {}
       }
+      hasPlaintext = true;
       diskObj[k] = cred;
+    }
+    if (onlyIfMigrated && migratedCount === 0) {
+      this._hasPlaintextCredentials = hasPlaintext;
+      this._hasKeychainCredentials = hasKeychain;
+      return;
     }
     mkdirSync(dirname(this.credentialsPath), { recursive: true, mode: 0o700 });
     const tmpPath = `${this.credentialsPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -1066,6 +1104,8 @@ export class ExternalProviderRegistry {
     try {
       chmodSync(this.credentialsPath, 0o600);
     } catch {}
+    this._hasPlaintextCredentials = hasPlaintext;
+    this._hasKeychainCredentials = hasKeychain;
   }
 
   hasCredentials(key) {

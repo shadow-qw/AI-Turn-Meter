@@ -101,19 +101,19 @@ function hydrateOrMigrateSecret(rawVal, kcAccount, keychainStore, useKeychain) {
   if (rawVal === KEYCHAIN_REF) {
     if (canKc) {
       const val = keychainStore.get(kcAccount);
-      return { value: typeof val === 'string' && val.trim() ? val.trim() : null, migrated: false };
+      return { value: typeof val === 'string' && val.trim() ? val.trim() : null, migrated: false, storage: 'keychain' };
     }
-    return { value: null, migrated: false };
+    return { value: null, migrated: false, storage: 'keychain' };
   }
   if (typeof rawVal === 'string' && rawVal.trim()) {
     const clean = rawVal.trim();
     if (canKc) {
       const ok = keychainStore.set(kcAccount, clean);
-      return { value: clean, migrated: ok };
+      return { value: clean, migrated: ok, storage: ok ? 'keychain' : 'file' };
     }
-    return { value: clean, migrated: false };
+    return { value: clean, migrated: false, storage: 'file' };
   }
-  return { value: null, migrated: false };
+  return { value: null, migrated: false, storage: null };
 }
 
 function loadMeterConfig(configPath, { keychainStore = null } = {}) {
@@ -158,7 +158,9 @@ function loadMeterConfig(configPath, { keychainStore = null } = {}) {
     accountProfiles: [],
     fingerprintEndpoints: [],
   };
-  if (!configPath || !existsSync(configPath)) return { config: defaults, migrated: false };
+  if (!configPath || !existsSync(configPath)) {
+    return { config: defaults, migrated: false, hasPlaintextSecrets: false, hasKeychainSecrets: false };
+  }
   try {
     chmodSync(configPath, 0o600);
   } catch {}
@@ -179,14 +181,21 @@ function loadMeterConfig(configPath, { keychainStore = null } = {}) {
       }
     }
     let migrated = false;
+    let hasPlaintextSecrets = false;
+    let hasKeychainSecrets = false;
+    const trackSecret = (res) => {
+      if (res.migrated) migrated = true;
+      if (res.storage === 'file') hasPlaintextSecrets = true;
+      else if (res.storage === 'keychain') hasKeychainSecrets = true;
+    };
     const curRes = hydrateOrMigrateSecret(raw?.cursorCookie, 'config:cursorCookie', keychainStore, useKeychain);
-    if (curRes.migrated) migrated = true;
+    trackSecret(curRes);
     const claudeRes = hydrateOrMigrateSecret(raw?.claudeCookie, 'config:claudeCookie', keychainStore, useKeychain);
-    if (claudeRes.migrated) migrated = true;
+    trackSecret(claudeRes);
     const webhookUrlRes = hydrateOrMigrateSecret(raw?.webhookUrl, 'config:webhookUrl', keychainStore, useKeychain);
-    if (webhookUrlRes.migrated) migrated = true;
+    trackSecret(webhookUrlRes);
     const webhookSecRes = hydrateOrMigrateSecret(raw?.webhookSecret, 'config:webhookSecret', keychainStore, useKeychain);
-    if (webhookSecRes.migrated) migrated = true;
+    trackSecret(webhookSecRes);
     const cursorCookie = curRes.value;
     const claudeCookie = claudeRes.value;
     const claudeProxyUrl = normalizeProxyUrl(raw?.claudeProxyUrl);
@@ -215,7 +224,7 @@ function loadMeterConfig(configPath, { keychainStore = null } = {}) {
           .map((p) => {
             const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `acc-${randomUUID().slice(0, 8)}`;
             const secRes = hydrateOrMigrateSecret(p.cookie, `profile:${id}:secret`, keychainStore, useKeychain);
-            if (secRes.migrated) migrated = true;
+            trackSecret(secRes);
             return {
               id,
               tool: p.tool.trim(),
@@ -234,7 +243,7 @@ function loadMeterConfig(configPath, { keychainStore = null } = {}) {
           .map((ep) => {
             const epId = typeof ep.id === 'string' && ep.id.trim() ? ep.id.trim() : `ep-${randomUUID().slice(0, 8)}`;
             const keyRes = hydrateOrMigrateSecret(ep.apiKey, `fingerprint:${epId}:apiKey`, keychainStore, useKeychain);
-            if (keyRes.migrated) migrated = true;
+            trackSecret(keyRes);
             return {
               id: epId,
               name: typeof ep.name === 'string' && ep.name.trim() ? ep.name.trim() : ep.model || '自定义端点',
@@ -251,6 +260,8 @@ function loadMeterConfig(configPath, { keychainStore = null } = {}) {
       : [];
     return {
       migrated,
+      hasPlaintextSecrets,
+      hasKeychainSecrets,
       config: {
         enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : true,
         tools,
@@ -287,7 +298,7 @@ function loadMeterConfig(configPath, { keychainStore = null } = {}) {
       },
     };
   } catch {
-    return { config: defaults, migrated: false };
+    return { config: defaults, migrated: false, hasPlaintextSecrets: false, hasKeychainSecrets: false };
   }
 }
 
@@ -379,6 +390,8 @@ export function createMeterServer({
     });
   const loadedCfg = loadMeterConfig(configPath, { keychainStore });
   let config = loadedCfg.config;
+  let configHasPlaintextSecrets = Boolean(loadedCfg.hasPlaintextSecrets);
+  let configHasKeychainSecrets = Boolean(loadedCfg.hasKeychainSecrets);
   const resolvedProvidersDir = providersDir || defaultExternalProvidersDir(hookStateDir);
   const externalProviders = new ExternalProviderRegistry({
     providersDir: resolvedProvidersDir,
@@ -395,7 +408,13 @@ export function createMeterServer({
     return getPricingDataMeta(customRates);
   }
   function currentSecretStorage() {
-    return config.useKeychain !== false && keychainStore.isAvailable() ? 'keychain' : 'file';
+    if (config.useKeychain === false || !keychainStore.isAvailable()) return 'file';
+    const ext = externalProviders.getSecretStorageSummary?.() || { hasPlaintext: false, hasKeychain: false };
+    const hasPlaintext = configHasPlaintextSecrets || Boolean(ext.hasPlaintext);
+    const hasKeychain = configHasKeychainSecrets || Boolean(ext.hasKeychain);
+    if (hasPlaintext && hasKeychain) return 'partial';
+    if (hasPlaintext) return 'file';
+    return 'keychain';
   }
   function currentPublicConfig() {
     return publicConfig(config, { secretStorage: currentSecretStorage() });
@@ -766,6 +785,8 @@ export function createMeterServer({
   function persistConfig() {
     if (!configPath) return;
     const canKc = Boolean(config.useKeychain !== false && keychainStore.isAvailable());
+    let nextPlaintext = false;
+    let nextKeychain = false;
     const persistSecretField = (val, kcAccount) => {
       const clean = typeof val === 'string' && val.trim() ? val.trim() : null;
       if (canKc) {
@@ -773,11 +794,18 @@ export function createMeterServer({
           keychainStore.delete(kcAccount);
           return null;
         }
-        return keychainStore.set(kcAccount, clean) ? KEYCHAIN_REF : clean;
+        const stored = keychainStore.set(kcAccount, clean);
+        if (stored) {
+          nextKeychain = true;
+          return KEYCHAIN_REF;
+        }
+        nextPlaintext = true;
+        return clean;
       }
       if (keychainStore.isAvailable()) {
         keychainStore.delete(kcAccount);
       }
+      if (clean) nextPlaintext = true;
       return clean;
     };
 
@@ -803,6 +831,8 @@ export function createMeterServer({
       writeFileSync(tmpPath, `${JSON.stringify(diskConfig, null, 2)}\n`, { mode: 0o600 });
       chmodSync(tmpPath, 0o600);
       renameSync(tmpPath, configPath);
+      configHasPlaintextSecrets = nextPlaintext;
+      configHasKeychainSecrets = nextKeychain;
     } catch (err) {
       try {
         unlinkSync(tmpPath);
@@ -814,7 +844,9 @@ export function createMeterServer({
   if (loadedCfg.migrated) {
     try {
       persistConfig();
-    } catch {}
+    } catch {
+      configHasPlaintextSecrets = true;
+    }
   }
 
   function broadcast(event, data) {

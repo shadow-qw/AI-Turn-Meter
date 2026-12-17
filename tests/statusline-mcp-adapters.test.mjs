@@ -131,7 +131,7 @@ test('mcp-server handles initialize, tools/list, and all 5 read-only tools over 
 
   const initRes = await handleMcpMessage(
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
-    { client: mockClient, version: '0.3.0' }
+    { client: mockClient, version: '0.3.1' }
   );
   assert.equal(initRes.result.serverInfo.name, 'ai-turn-meter');
 
@@ -153,7 +153,7 @@ test('mcp-server handles initialize, tools/list, and all 5 read-only tools over 
   const outChunks = [];
   output.on('data', (d) => outChunks.push(String(d)));
 
-  const serverDone = runMcpServer({ input, output, client: mockClient, version: '0.3.0' });
+  const serverDone = runMcpServer({ input, output, client: mockClient, version: '0.3.1' });
   const calls = [
     { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'get_usage_summary', arguments: { days: 7, tool: 'codex' } } },
     { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'get_quotas', arguments: { tool: 'codex' } } },

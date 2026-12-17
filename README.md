@@ -1,103 +1,215 @@
+<div align="center">
+
 # AI Turn Meter
 
-一套面向 macOS 的单后台多客户端 AI 用量与回合监控工具，统一采集并展示 **Antigravity**、**Codex (`ChatGPT.app`)**、**Claude (`Claude.app` / Claude Code)**、**Cursor**、**CodeBuddy CN**、**Devin**、**OpenCode**、**Gemini CLI** 与 **Cline / Roo Code** 每轮对话的输入 Token、输出 Token、缓存命中率、生成速度（TPS）、API 等效费用、订阅回本 ROI、套餐剩余配额与燃尽曲线、**每日 AI 账单小票**、**官方 Statuspage 状态**以及**模型指纹与降智检测**。
+**面向 macOS 的统一本地 AI 编程工具用量、配额与性能监控工具**
 
-全套能力由 **1 个常驻本地守护进程**（`com.local.ai-turn-meter.daemon`）、**1 个原生 macOS 控制台与可选菜单栏应用**（`AI Turn Meter.app`，支持隐私/录屏模式 `⌘⇧P` 与多账号监测）、**1 个 CLI / 只读 MCP Server**（`ai-turn-meter` / `ai-turn-meter mcp`）与 **1 个通用 VSIX 扩展**（`dist/ai-turn-meter.vsix`）完成。
+[![Release](https://img.shields.io/github/v/release/shadow-qw/AI-Turn-Meter?display_name=tag)](https://github.com/shadow-qw/AI-Turn-Meter/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/shadow-qw/AI-Turn-Meter/ci.yml?branch=main&label=CI)](https://github.com/shadow-qw/AI-Turn-Meter/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/macOS-13.5%2B%20%7C%20Apple%20Silicon-111827)
+![Node](https://img.shields.io/badge/Node-%3E%3D%2022.5-339933)
+
+[核心特性](#核心特性) · [支持工具](#支持工具) · [快速开始](#快速开始) · [集成与插件](#集成与插件) · [CLI 与 API](#cli-与-api) · [安全与隐私](#安全与隐私) · [更新日志](CHANGELOG.md)
+
+</div>
 
 ---
 
-## 1. 整体架构
+**AI Turn Meter** 将多个 AI 编程工具的本地会话日志、套餐配额与实时生成速度汇总到一套本地优先（Local-First）的监测体系中，零云端遥测，仅在需要时连接对应平台或官方 Statuspage。
 
-```text
-  Codex JSONL (~/.codex/sessions) ──────────────┐
-  Claude Code JSONL (~/.claude/projects) ────────┤
-  Antigravity Logs + LanguageServer RPC ─────────┼─▶ Daemon (127.0.0.1:47831)
-  CodeBuddy IDE history + CLI JSONL ─────────────┤     ├─ TurnStore (SQLite meter.db)
-  Cursor Hooks (本地 node / Remote-SSH curl) ────┘     ├─ Pricing & Quota Probes (Claude 严格走代理)
-                                                       ├─ Receipt Renderer (ASCII / SVG)
-                                                       ├─ lmfpd 降智检测引擎 (lm.ikale.io 3 轮指纹)
-                                                       ├─ HTTP + SSE API (/v1/*, /events)
-                                                       └─ CdpInlineInjector (WebSocket)
-                                                             ├─ Antigravity (DevToolsActivePort / :47924)
-                                                             ├─ Codex Desktop (:47921)
-                                                             ├─ Cursor (:47922, 可选)
-                                                             └─ CodeBuddy CN (:47923, 可选)
+整套工具由四个部分组成：
+
+- **本地守护进程**（`com.local.ai-turn-meter.daemon`，监听 `127.0.0.1:47831`）：扫描本地日志、存储 SQLite 历史、计算等效费用与配额燃尽，并通过 HTTP / SSE 对外提供服务。
+- **原生 macOS 控制台与菜单栏应用**（`AI Turn Meter.app`）：提供顶部菜单栏监控、多工具概览弹窗、深度分析仪表盘、每日 AI 账单小票与设置中心。
+- **统一 CLI 与只读 MCP Server**（`ai-turn-meter` / `ai-turn-meter mcp`）：支持状态查询、费用汇总、账单打印、Remote-SSH 配置、终端 `statusline` 与 MCP 查询。
+- **通用 IDE 状态栏扩展**（`dist/ai-turn-meter.vsix`）：运行于 Cursor / CodeBuddy CN 本地 UI Extension Host，在右下角状态栏实时展示当前工作区最近轮次。
+
+---
+
+## 核心特性
+
+- **9 款 AI 客户端统一监测**：覆盖 Antigravity、Codex（`ChatGPT.app`）、Claude（`Claude.app` / Claude Code / Magpie）、Cursor、CodeBuddy CN、Devin、OpenCode、Gemini CLI 与 Cline / Roo Code；未安装且无历史数据的工具会自动从侧栏隐藏。
+- **原生菜单栏与回复内嵌展示**：
+  - 菜单栏支持自适应双/单栏配额条、仪表盘与「纯文字」模式，可自由组合显示剩余额度、今日费用、今日 Token、实时 TPS 或最近一轮简报。
+  - 支持在客户端回复操作栏内嵌单行摘要胶囊（如 `1.14M tok · 289 tok/s · $0.42`）与悬浮详情卡（输入 / 输出 / 缓存命中率 / 速度 / 会话累计）。
+- **套餐配额、燃尽曲线与多账号管理**：
+  - 追踪 5 小时 / 每日 / 每周等多窗口配额与 `pacePct` 消耗节奏，并将快照持久化到 `quota_snapshots` 表，在详情页呈现 `24h / 7d / 30d` 燃尽曲线与历史周期最低余量。
+  - 支持同厂商多账号（如 Antigravity 多活跃 LanguageServer 并行探测、切换账号保留 `account_quotas` 快照、独立配置目录与 Cookie 备注）。
+- **可配置告警、静默时段与 Webhook 推送**：支持自定义低额 / 告急阈值、按当前消耗速率提前预警、跨零点静默时段、月度与分工具预算上限，以及飞书、钉钉、Slack、Discord、Bark 与通用 Webhook（支持 HMAC-SHA256 签名）。
+- **深度用量分析与每日热敏小票**：
+  - 提供订阅月费回本 ROI 估算、会话逐轮时间轴（标注超过 5 分钟间隔的缓存 TTL 失效掉落）、活跃编码时长与 24h 时段分布，支持按日 / 会话 / 轮次导出 CSV 或 JSON。
+  - 内置「每日 AI 账单」热敏小票（支持米白热敏纸 / 暗夜双主题与 `USD+¥` / `USD` / `CNY ¥` 切换），一键复制高清图片、导出 2x PNG、矢量 SVG 或纯文本小票。
+- **自动定价源、官方状态监测与模型指纹检测**：
+  - 内置模型定价表并自动同步 `models.dev`（LiteLLM 兜底），支持通过 `~/.local/share/ai-turn-meter/custom-pricing.json` 覆盖或补充私有模型单价。
+  - 接入 OpenAI、Claude、Cursor、Devin 与 Google GCP（Gemini / Vertex AI）官方 Statuspage 状态监测。
+  - 集成手动触发的 `lmfpd` 3 轮模型指纹检测，支持本机 CLI（Codex / Claude / CodeBuddy / Cursor）与自定义 `openai` / `responses` / `anthropic` / `gemini` 端点。
+- **终端 StatusLine、只读 MCP 与外部插件生态**：内置兼容 Claude Code 的单行 `statusline`、提供 5 个只读工具的 stdio MCP Server，以及支持热加载和 worker 隔离的 `.mjs` 外部数据源插件系统（附带 7 个官方模板）。
+- **全局隐私模式与 Keychain 托管**：按 `⌘⇧P`（或在设置 / 菜单栏右键菜单）一键隐藏金额、Token、邮箱、工作区路径与预览文本；敏感凭证默认托管到 macOS 系统钥匙串（自动压缩分片以兼容系统单行限制）。
+
+---
+
+## 支持工具
+
+| 工具 | 采集来源 | 编辑器内嵌 / 状态栏 | 说明 |
+|---|---|---|---|
+| **Antigravity** | `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/` + `language_server` RPC | CDP 内嵌胶囊（端口 `47924`） | 支持多账号探测与子代理过滤 |
+| **Codex (`ChatGPT.app`)** | `~/.codex/sessions/**/*.jsonl` | CDP 内嵌胶囊（端口 `47921`） | 支持历史 `.jsonl.zst` 与 5h/周配额 |
+| **Claude (`Claude.app` / Code)** | `~/.claude/projects/**/*.jsonl` & `~/.claude-magpie-desktop/projects/**/*.jsonl` | 托管插件 `turn-meter`（免 CDP） | 支持 Magpie 本地成本核算与代理额度同步 |
+| **Cursor** | `~/.cursor/hooks.json`（7 个生命周期事件 + 离线 spool） | VSIX 状态栏 + 可选 CDP（端口 `47922`） | 支持 Remote-SSH 与双池 / Grok Bot 配额 |
+| **CodeBuddy CN** | `CodeBuddyExtension/.../history` & `~/.codebuddy/projects/**/*.jsonl` | VSIX 状态栏 + 可选 CDP（端口 `47923`） | IDE 与 CLI 双源去重统计 |
+| **Devin** | `~/.local/share/devin/cli/sessions.db` | CDP 内嵌胶囊（端口 `47925`） | 同步日/周缓存配额与会话标题 |
+| **OpenCode** | `~/.local/share/opencode`、`~/Library/Application Support/opencode`、`$XDG_DATA_HOME/opencode` | 菜单栏与仪表盘（免 CDP） | 支持 SQLite 与旧版 JSON 只读解析 |
+| **Gemini CLI** | `~/.gemini/tmp/` JSONL / JSON 会话记录 | 菜单栏与仪表盘（免 CDP） | 自动跳过 checkpoint 文件 |
+| **Cline / Roo Code** | IDE `globalStorage`（`saoudrizwan.claude-dev`、`rooveterinaryinc.roo-cline`） | 菜单栏与仪表盘（免 CDP） | 解析 `api_req_started` 只读消息 |
+
+<details>
+<summary>采集口径、隔离机制与各工具行为细节</summary>
+
+- **统一指标规整**（[format.mjs](packages/daemon/src/format.mjs)）：缓存率 = `cacheReadTokens / totalInputTokens * 100`；低于 `150ms` 的极短样本自动标记速度不可用（`unavailable`），避免异常尖峰读数。
+- **TPS 口径分级**：
+  - `streaming_decode`：优先采用 Antigravity RPC 的 `streamingDuration` 或 Codex `item_completed`（`Reasoning` + `AgentMessage` 区间），扣除隐藏思考误算；
+  - `active_model`：优先采用模型自身上报的活跃耗时（如 CodeBuddy `statsSnapshot.elapsedMs`）；
+  - `e2e_minus_tools` / `e2e_turn`：从完整交互耗时中扣除 Shell / MCP 等工具等待时长。
+- **严格隔离**：SQLite `turns` 表以 `<tool>:<session>:<turn>` 为主键，会话累计按 `WHERE tool = ? AND session_id = ?` 聚合；IDE 右下角状态栏（[getMatchForIde](packages/daemon/src/store.mjs)）在指定 `tool` 时绝不跨软件串显。
+- **Claude 托管插件**：官方客户端禁用调试口，`ai-turn-meter install` 会将 [packages/claude-plugin](packages/claude-plugin) 部署到对应配置目录的 `plugins/turn-meter/` 并写入 `settings.json` 的 `env.CLAUDE_CODE_PLUGIN_DIRS`（`uninstall` 时仅清理自身托管目录，不误删已有同名插件）。
+- **程序坞启动器**：可在设置中为 Antigravity / Cursor 生成 `~/Applications/AI Turn Meter/` 启动器，或运行 `ai-turn-meter dock-launcher <app>` 获取路径并拖入 Dock。
+
+</details>
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **操作系统**：macOS 13.5+（推荐 Apple Silicon）。
+- **运行环境**：
+  - `.dmg` 安装包已内置独立 Node 24 运行时，**开箱即用、无需额外安装 Node**。
+  - 通过 Homebrew 或源码安装 CLI / Daemon 需要 **Node.js `>= 22.5.0`**（支持内置 `node:sqlite`）。
+
+### 安装方式
+
+#### 方式一：下载桌面安装包（`.dmg`，推荐）
+
+1. 前往 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases) 下载最新版 `AI-Turn-Meter-<version>-arm64.dmg`。
+2. 打开 `.dmg`，将 **AI Turn Meter.app** 拖入「应用程序（`/Applications`）」。
+3. 若首次打开遇到未公证拦截，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或运行：
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/AI Turn Meter.app"
+   ```
+4. 双击启动即可自动完成 LaunchAgent、Hooks、Claude 插件、VSIX 与 `ai-turn-meter` CLI 的初始化安装。
+
+#### 方式二：通过 Homebrew 安装
+
+```bash
+brew tap shadow-qw/tap
+brew install ai-turn-meter
+ai-turn-meter install
+ai-turn-meter doctor
 ```
 
-核心源码与入口分布：
+#### 方式三：从源码运行
 
-- 守护进程与 HTTP/SSE 服务：[packages/daemon/bin/daemon.mjs](packages/daemon/bin/daemon.mjs)、[packages/daemon/src/server.mjs](packages/daemon/src/server.mjs)
-- 存储、用量聚合与分析引擎：[packages/daemon/src/store.mjs](packages/daemon/src/store.mjs)、[packages/daemon/src/pricing.mjs](packages/daemon/src/pricing.mjs)、[packages/daemon/src/pricing-feed.mjs](packages/daemon/src/pricing-feed.mjs)、[packages/daemon/src/quota.mjs](packages/daemon/src/quota.mjs)
-- 凭证安全（macOS Keychain）、告警推送（Webhook）与官方状态监测：[packages/daemon/src/keychain.mjs](packages/daemon/src/keychain.mjs)、[packages/daemon/src/alerts.mjs](packages/daemon/src/alerts.mjs)、[packages/daemon/src/statuspage.mjs](packages/daemon/src/statuspage.mjs)
-- 每日 AI 账单（热敏小票 ASCII / SVG 渲染）：[packages/daemon/src/receipt.mjs](packages/daemon/src/receipt.mjs)
-- 终端 StatusLine 与只读 stdio MCP Server：[packages/daemon/src/statusline.mjs](packages/daemon/src/statusline.mjs)、[packages/daemon/src/mcp-server.mjs](packages/daemon/src/mcp-server.mjs)
-- 模型指纹与降智检测引擎：[packages/daemon/src/fingerprint.mjs](packages/daemon/src/fingerprint.mjs)、[packages/daemon/src/vendor/lmfpd-sdk.mjs](packages/daemon/src/vendor/lmfpd-sdk.mjs)
-- 口径归一化与格式化：[packages/daemon/src/format.mjs](packages/daemon/src/format.mjs)
-- 各客户端适配器：[packages/daemon/src/adapters/](packages/daemon/src/adapters/)（`codex.mjs`、`claude-code.mjs`、`antigravity.mjs`、`cursor.mjs`、`codebuddy.mjs`、`devin.mjs`、`opencode.mjs`、`gemini-cli.mjs`、`cline.mjs`）与官方扩展插件模板 [examples/providers/](examples/providers/)（New-API、OpenRouter、GitHub Copilot、DeepSeek、Kimi、Z.ai、MiniMax）
-- CDP 内嵌脚本注入器：[packages/daemon/src/cdp-injector.mjs](packages/daemon/src/cdp-injector.mjs)
-- 统一 CLI 与安装器：[packages/daemon/bin/cli.mjs](packages/daemon/bin/cli.mjs)、[packages/daemon/src/installer.mjs](packages/daemon/src/installer.mjs)、[packages/daemon/src/apps.mjs](packages/daemon/src/apps.mjs)
-- IDE 状态栏扩展：[packages/vscode-extension/package.json](packages/vscode-extension/package.json)、[packages/vscode-extension/extension.js](packages/vscode-extension/extension.js)
-- 原生 macOS 控制台与菜单栏软件（SwiftPM）：[packages/desktop-macos/](packages/desktop-macos/)（`AITurnMeterCore` + `AITurnMeterApp` + `AITurnMeterCoreTests`）
-- 安装、发布打包与 Homebrew Formula：[scripts/](scripts/)（`install.mjs`、`package-vsix.mjs`、`build-dmg.mjs`、`build-release.mjs`、`verify-local.mjs`、`uninstall.mjs`）、[packaging/homebrew/ai-turn-meter.rb](packaging/homebrew/ai-turn-meter.rb)
+```bash
+git clone https://github.com/shadow-qw/AI-Turn-Meter.git
+cd AI-Turn-Meter
+npm run install:all
+ai-turn-meter doctor
+```
+
+### 启用编辑器内嵌胶囊（可选）
+
+如果需要 Antigravity、Codex Desktop、Cursor、CodeBuddy CN 或 Devin 在回复旁直接挂载内嵌胶囊，请通过以下命令带调试端口启动对应客户端：
+
+```bash
+ai-turn-meter open antigravity   # 或 codex / cursor / codebuddy / devin / all
+```
+
+> 安全约束：`ai-turn-meter open` 在目标应用已运行时仅通过 AppleScript 温和请求退出（最长等待 8 秒），绝不强制 `pkill`，也不会修改任何 `.app` 签名。
+
+### 卸载
+
+```bash
+ai-turn-meter uninstall
+```
+
+该命令会清理 LaunchAgent、VSIX、托管的 Cursor Hooks、Claude `turn-meter` 插件与 CLI 软链接（保留个人数据与非托管配置）。
 
 ---
 
-## 2. 核心功能与展示形态
+## 集成与插件
 
-### 2.1 五家客户端回合监控位置
+### 只读 MCP Server
 
-| 客户端 | 展示位置 | 带调试口打开客户端 |
-|---|---|---|
-| **Antigravity Desktop** | 每条已采集回复的操作栏 | `ai-turn-meter open antigravity`（`47924`） |
-| **Codex Desktop (`ChatGPT.app`)** | 每条已采集回复的操作栏 | `ai-turn-meter open codex`（`47921`） |
-| **Claude (`Claude.app` / Claude Code)** | 菜单栏、用量仪表盘与每日账单（默认纯本地日志离线统计，可按需开启严格代理联网同步 5h / 每周配额；官方客户端禁用 CDP，不注入内嵌胶囊）；`ai-turn-meter install` 会部署 `turn-meter` 插件，在每轮最后一条回复下方显示总 Token、速度、缓存命中率与首字延迟 | 无需调试口 |
-| **Cursor** | 右下角状态栏（VSIX，支持 Remote-SSH）及可匹配的回复操作栏 | `ai-turn-meter open cursor`（`47922`） |
-| **CodeBuddy CN** | 右下角状态栏（VSIX） | `ai-turn-meter open codebuddy`（`47923`） |
+守护进程启动后，可将 `ai-turn-meter mcp` 接入任意支持 stdio MCP 的客户端（如 Claude Desktop、Cursor、Codex 等）：
 
-回复旁胶囊随各条消息滚动，页面刷新或重新连接后由后台自动恢复。客户端已退出时，从 AI Turn Meter 菜单栏的「打开客户端」或客户端设置页的「打开」启动，会一并带上调试参数。通过原客户端图标直接启动时，调试参数取决于该客户端的启动方式。
+```json
+{
+  "mcpServers": {
+    "ai-turn-meter": {
+      "command": "ai-turn-meter",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
-客户端正在运行但胶囊待接入时，点开 AI Turn Meter 菜单栏即可看到待接入的名称。点「重启并接入」会退出并重新打开列出的客户端，随后在原处显示各自的连接结果。在「概览」页可一起处理，切到某个待接入客户端的页签可单独处理。
+当前暴露 5 个只读工具：
+- `get_usage_summary`：查询指定天数与工具维度的用量、费用及模型统计
+- `get_quotas`：查询各客户端与已配置账号的配额窗口与消耗节奏
+- `get_recent_turns`：读取最近对话轮次与 Token / 速度明细
+- `get_statusline`：生成紧凑状态栏文本摘要
+- `get_provider_incidents`：查询各官方服务的实时 Statuspage 事件状态
 
-**日常从程序坞启动。** 在设置中选择 Antigravity 或 Cursor，点「程序坞启动器 → 在 Finder 中显示」，将选中的启动器拖进程序坞。启动器保存在 `~/Applications/AI Turn Meter/`，会遵循当前的采集与胶囊开关。客户端已运行时点击只切回窗口，已退出时点击会按设置启动。命令行也可运行 `ai-turn-meter dock-launcher cursor` 或 `ai-turn-meter dock-launcher antigravity` 获取启动器路径。
+### 终端 StatusLine（支持 Claude Code）
 
-菜单栏和客户端设置显示页面实际回报的挂载数。例如「胶囊已挂载 2/3」表示页面当前识别到三个回复操作栏，其中两个已有胶囊。多窗口会汇总已回报的页面，在设置中悬停可看各页计数。切换会话或滚动后，结果随下次状态刷新更新。
+```bash
+# 查看当前终端状态行
+ai-turn-meter statusline
 
-> 安全约束：`ai-turn-meter open` 在目标进程已运行时仅通过 AppleScript 温和请求退出（最长等待 8 秒），绝不强制 `pkill`，也不会修改任何 `.app` 安装包签名。
+# 自动写入 ~/.claude/settings.json 的 statusLine 配置
+ai-turn-meter statusline --install-claude
+```
 
-### 2.2 展示格式与顶部菜单栏
+### Remote-SSH 远端开发机上报
 
-- **单行主摘要（内嵌胶囊）**：仅展示**当前这一轮**总 Token、生成速度与估算费用（速度不可用或未定价模型自动省略）：
-  `1.14M tok · 289 tok/s · $0.42`
-  IDE 右下角状态栏与菜单栏最近轮次保留输入/输出明细格式。
-- **悬浮详情卡 / 状态栏 Tooltip**：顶部模型名 + 调用数，中部四列（`输入` | `输出` | `缓存率` | `速度`），底部展示本次费用与当前会话累计参考。
-- **原生 macOS 菜单栏（可在「设置 → 菜单栏」自由开关与定制）**：
-  - 图标样式支持 `配额进度条（自适应单/双栏，默认）`、`仪表盘` 以及 **`无图标（仅文字）`**（适合直接在顶栏展示 `Token · 金额`）；
-  - 文本模式支持 `仅图标`、`配额百分比`、`今日费用`、`今日用量 + 费用`、`实时速度`、`最近一轮简报`；
-  - 用量与费用范围支持 `全部软件汇总（默认）` 与 `仅当前展示软件`，与配额图标软件独立解耦；
-  - 套餐配额支持 Codex（5h/周窗口）、Antigravity 多模型池、Cursor 双池（Cursor 模型 / 其他模型）与独立 **Grok Bot** 周配额池。
+针对本地 macOS 客户端连接远端 Linux 开发机的场景，支持在远端仅用自带 `curl` 与 SSH 反向隧道回传数据：
 
-### 2.3 每日 AI 账单（热敏小票风 Day Card）
+```bash
+# 查看对应工具的 ~/.ssh/config 与远端上报配置（cursor / claude / codex / all）
+ai-turn-meter ssh-info dev-server.example.com --tool=all
 
-在 macOS 应用的 **`用量 → 每日账单`** 或 CLI `ai-turn-meter receipt` 中查看和分享：
-- **极简热敏小票视觉**：顶平底锯齿米白热敏纸（支持热敏纸 / 暗夜双主题）搭配雾感山林湖畔渐变衬底；
-- **六段式账单结构**：居中「每日 AI 账单」与日期/开具时间 → 超大居中 API 总费用 → 连续使用天数 / 请求数 / 对话轮次 / 对比近 30 天日均倍数 → 两级 **`AGENT / 模型`** 费用明细清单（也可切换按项目分组并支持隐私隐藏项目名） → 底部 Token 总量 / 输入 / 输出 / 缓存命中率与缓存节省汇总；
-- **多币种与一键分享**：支持 `USD+¥` / `USD` / `CNY ¥` 三种模式与自定义汇率（默认 `1:7`），支持一键**复制高清图片、保存 2x PNG、导出矢量 SVG 与复制终端纯文本小票**。
+# 自动将 RemoteForward 47831 写入本机 ~/.ssh/config（加 --remote 可同步写入远端配置）
+ai-turn-meter ssh-apply dev-server.example.com --remote
+```
 
-### 2.4 模型指纹与降智检测
+VSIX 扩展已在 [packages/vscode-extension/package.json](packages/vscode-extension/package.json) 声明 `"extensionKind": ["ui"]`，确保始终运行在 Mac 本地 UI Extension Host，直接读取本机 `127.0.0.1:47831`；远端 Hook 通过独立 `ingest.token` 上报到 `/v1/ingest` 或 `/v1/ingest/cursor-hook`。
 
-在 macOS 应用左侧边栏的 **`降智检测`** 或 CLI `ai-turn-meter fingerprint` 中全部手动触发（基于内嵌 `lmfpd` / `lm.ikale.io` 3 轮随机数分布统计指纹引擎）：
-- **本机命令行 / 配置直测**：自动探测并支持检测本机 **Codex**（复用 `~/.codex/auth.json` 与 `config.toml`）、**Claude**（CLI 或 Anthropic API 配置）、**CodeBuddy CLI** 与 **Cursor CLI**（只读 `--mode ask`），执行 3 轮挑战并对结果做参考库概率分布匹配，识别模型降级或静默替换；
-- **中转站 / 自定义 API 端点**：支持添加 `openai`（Chat Completions）、`responses`（OpenAI Responses）、`anthropic`（Messages）与 `gemini`（`generateContent`）四种协议的自定义端点（API Key 仅存本机 `config.json`，接口响应脱敏）；
-- **本地参考库缓存与完整性校验**：参考库按需缓存到 `lmfpd-data.bin` 并校验压缩字节长度与解压后的 SHA-256。
+### 自定义模型定价
 
-### 2.5 外部数据源插件（External Provider Plugins）
+守护进程会自动拉取 `models.dev` 与 LiteLLM 定价源缓存；遇到未收录的模型或私有部署折扣价时，可查看路径并生成模板：
 
-支持在不改动主仓源码的前提下，通过本地单文件 ESM 插件（默认位于 `~/.local/share/ai-turn-meter/providers/*.mjs`，也可通过 `AI_TURN_METER_PROVIDERS_DIR` 指定）接入任意外部配额与账单来源（如中转站余额、多云聚合网关或私有企业配额接口）：
+```bash
+ai-turn-meter pricing             # 查看定价源、未定价模型与 custom-pricing.json 路径
+ai-turn-meter pricing --refresh   # 立即从 models.dev + LiteLLM 同步最新价格表
+```
 
-- **一键导入与管理**：在 macOS 应用左侧栏「**插件**」页支持**拖拽 `.mjs` 文件投放、文件选择器导入、粘贴代码导入**，导入前自动校验语法与 `fetch(ctx)` 导出，并支持一键替换、启用开关与移除；也支持命令行 `ai-turn-meter providers import <file.mjs>`；
-- **自动热加载与隔离**：Daemon 按文件 `mtime` 自动热加载插件，插件元数据检查和 `fetch(ctx)` 均在独立 worker 中执行，单插件超时（默认 8s）、同步 CPU 卡死或异常不会影响内置客户端，并带 15 分钟缓存兜底；
-- **全端原生展示**：插件自动出现在顶部菜单栏切换栏（`ProviderSwitcherBar`）、悬浮详情 Flyout、菜单栏图标/文本数据源、「设置 → 外部插件」详情页以及「用量」页独立账单区，支持自定义币种（`USD`/`CNY`）、多条额度进度条、每日柱状图与产品/模型分组明细；
-- **最小插件示例**（保存为 `~/.local/share/ai-turn-meter/providers/my-gateway.mjs`，修改后在「设置 → 通用 → 外部数据源插件」点击「重新扫描」或等待缓存过期即可生效）：
+### 外部数据源插件（`.mjs`）
+
+无需修改源码即可接入中转站、多云聚合网关或私有企业接口。仓库内置 7 个官方模板位于 [examples/providers/](examples/providers/)：
+
+`new-api.mjs` · `openrouter.mjs` · `github-copilot.mjs` · `deepseek.mjs` · `kimi.mjs` · `zai.mjs` · `minimax.mjs`
+
+可在桌面端「**插件**」页拖拽导入、一键安装官方模板，或通过命令行安装：
+
+```bash
+ai-turn-meter providers import ~/.local/share/ai-turn-meter/providers/my-gateway.mjs
+```
+
+插件运行在独立 worker 中（按 `mtime` 自动热加载，单插件 8s 超时保护与 15 分钟缓存兜底）。
+
+<details>
+<summary>查看最小外部数据源插件（.mjs）示例</summary>
 
 ```js
 export default {
@@ -126,151 +238,128 @@ export default {
 };
 ```
 
----
-
-## 3. 各软件采集来源与 TPS 计算口径
-
-所有指标经 [normalizeTurn](packages/daemon/src/format.mjs) 统一规整：
-- 缓存率：`cacheReadTokens / totalInputTokens * 100`
-- 最小有效统计耗时门槛：`150ms`（低于门槛视为 `unavailable`，避免极短样本算出异常高 TPS）
-
-| 工具 | 数据来源 | 速度与延迟口径 |
-|---|---|---|
-| **Antigravity** | 扫描 `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/<sessionId>/.system_generated/logs/transcript.jsonl` 与对话元数据库；结合本地 `language_server` RPC（`GetCascadeTrajectoryGeneratorMetadata`） | 优先使用 RPC 返回的 `streamingDuration` 与 `timeToFirstToken`（`streaming_decode`）；`antigravity-subagent` 子代理单独标记并在主界面内嵌胶囊中过滤 |
-| **Codex** | 监听 `~/.codex/sessions/**/*.jsonl` 中的 `token_usage_record`、`token_count`、`response_item`、`event_msg` | 合并 `event_msg:item_completed` 中 `Reasoning` 与 `AgentMessage` 的 `[started_at_ms, completed_at_ms]` 区间作为解码活跃时长（`streaming_decode`），`ttftMs` 取首个模型生成开始相对用户提交锚点延迟；无 `item_completed` 时扣除工具等待时间，且仅在 `callCount === 1 && thinkingTokens === 0` 时扣除 `time_to_first_token_ms`，避免把前置隐藏思考算进可见首字延迟导致 TPS 虚高 |
-| **Claude Code / Magpie** | 监听 `~/.claude/projects/**/*.jsonl` 与 `~/.claude-magpie-desktop/projects/**/*.jsonl`（按 `requestId` / `message.id` 去重增量 usage；Magpie 回合记为 `tool=claude`、`host=claude-magpie`） | 从 `user` -> `assistant` 完整消息流提取耗时并扣除工具执行等待区间（`e2e_minus_tools` / `e2e_turn`） |
-| **Cursor** | 通过 `~/.cursor/hooks.json`（根字段要求数字 `"version": 1`）挂载 7 个生命周期事件：`beforeSubmitPrompt` / `beforeShellExecution` / `afterShellExecution` / `beforeMCPExecution` / `afterMCPExecution` / `afterAgentResponse` / `stop` | 按 `conversation_id:generation_id` 去重 `afterAgentResponse`/`stop`；跨进程文件锁保护 `cursor-inflight.json`，从整轮耗时中扣除 Shell 与 MCP 执行等待时间（`e2e_minus_tools` / `e2e_turn`）；本地 Daemon 离线时自动落盘到 `~/.local/share/ai-turn-meter/cursor-spool.jsonl` 并在恢复后回放 |
-| **CodeBuddy CN** | 监听 `~/Library/Application Support/CodeBuddyExtension/Data/<user>/CodeBuddyIDE/<user>/history/<workspaceHash>/<session>/index.json`（及 `messages/*.json` 中的 `statsSnapshot`）与 `~/.codebuddy/projects/**/*.jsonl` | IDE 优先使用 `statsSnapshot.elapsedMs`（`active_model`），回退 `completedAt - startedAt`；CLI 对每次调用按 `providerData.rawUsage` 去重并扣除工具等待耗时（`e2e_minus_tools`） |
-
-Magpie 当前走组织网关，没有可查询的套餐剩余额度；Claude 卡片里的「Magpie · 本地用量」按今日/近 7 日统计本地 Token、等效费用与加权 TPS，并与「设置 → 通用 → 成本预算」里的日/周上限对照，不进行联网额度探测。
-
-Claude 客户端拒绝调试开关，消息旁指标不走 CDP。`ai-turn-meter install`（或在桌面端「设置 → 应用接入 → Claude」中开启「回复旁 TPS」）把 `turn-meter` 插件（[packages/claude-plugin](packages/claude-plugin)）复制到本机每个 Claude 配置根目录的 `plugins/turn-meter/`，并将该路径追加到对应 `settings.json` 的 `env.CLAUDE_CODE_PLUGIN_DIRS`（保留其他已有设置与插件目录，并自动清理旧版托管的 `skills/turn-meter/`），确保即使 Claude Desktop 注入了 `--managed-settings`（含 `strictPluginOnlyCustomization`）也能在每个新会话自动加载：插件在 `turn.step` 流上测量每一步的输出与解码窗口，在 `turn.complete` 汇总为一轮一条，并在 `ui.render` 画到该轮最后一条回复下方，例如 `664.8k tok   24.4 tok/s   66.6% cached   13.4s ttft`。会话启动时还会解析本会话 transcript 回填历史回合（历史 `tok/s` 含工具耗时，读数偏低）。关闭开关或执行 `ai-turn-meter uninstall` 会移除托管插件目录并仅清理自身在 `CLAUDE_CODE_PLUGIN_DIRS` 中的路径；非 ai-turn-meter 安装的同名目录不会被覆盖或删除。
+</details>
 
 ---
 
-## 4. 软件间与窗口隔离机制
+## CLI 与 API
 
-1. **存储与会话累计隔离**：
-   SQLite 表 `turns`（`~/.local/share/ai-turn-meter/meter.db`）以带工具前缀的 `turn_uid` 为主键，所有轮次带独立 `tool` 字段，会话累计固定按 `WHERE tool = ? AND session_id = ?` 聚合。
-2. **CDP 内嵌胶囊隔离**：
-   每个客户端使用独立端口。Codex 按页面中的会话和回合 ID 取数，Antigravity 优先按会话地址查询并用正文片段匹配。Cursor 使用最近 60 条本地回合，仅在记录与页面回复能唯一对应时挂载。相同回复、多会话冲突或缺少可识别文本时，对应操作栏留空。
-3. **IDE 右下角状态栏严格隔离**：
-   [getMatchForIde](packages/daemon/src/store.mjs) 在传入 `tool` 时严格按 `同 tool + workspace_path` -> `同 tool + workspace_hash` -> `同 tool 最新记录` 顺序匹配；若该软件尚未产生任何记录，直接返回 `null`（状态栏显示 `等待首轮回复`），不会跨软件兜底显示其他工具在同一目录的记录。
-
----
-
-## 5. Cursor Remote-SSH 接入方案
-
-针对在 Mac 本地使用 Cursor 连接远端 Linux 开发机（如 `dev-server.example.com`）的场景，项目做了三层适配：
-
-1. **VSIX 本地 UI 模式执行**：
-   [packages/vscode-extension/package.json](packages/vscode-extension/package.json) 设置 `"extensionKind": ["ui"]`，确保状态栏扩展始终运行在 Mac 本地 UI Extension Host，直接访问本机 `http://127.0.0.1:47831`（不会尝试连接远端回环地址；若此前在远端装过旧版 `0.1.0` 需从 `~/.cursor-server` 卸载）。
-2. **Daemon 原生 Hook 接口**：
-   [server.mjs](packages/daemon/src/server.mjs) 提供 `POST /v1/ingest/cursor-hook`，可直接接收 Cursor Hook 的原始 stdin JSON 并交由 `processCursorHookPayload` 处理，远端主机无需安装 Node.js 或拷贝脚本，只需系统自带 `curl`。
-3. **SSH 反向端口转发与隔离配置**：
-   - 在 Mac `~/.ssh/config` 仅为目标开发机（例如 `Host dev-server.example.com`）添加 `RemoteForward 47831 127.0.0.1:47831` 与 `ExitOnForwardFailure no`（避免影响如 Codex 使用的 `-o ExitOnForwardFailure=yes` 的其他 SSH Host）。
-   - 在远端主机 `~/.cursor/hooks.json` 配置 `"version": 1` 与 7 个事件 `curl` 上报。
-   - 执行 `ai-turn-meter ssh-info <host>` 可随时生成对应的 `~/.ssh/config` 与远端 `hooks.json` 模板。
-
----
-
-## 6. 分发与给其他人使用（macOS `.dmg` 软件 / Homebrew）
-
-### 方式一：分发 `.dmg` 桌面软件（零环境依赖，推荐）
-
-执行打包命令（需本机存在独立 arm64 Node >= 22.5，如 nvm Node 24）：
+### 常用 CLI 命令
 
 ```bash
-npm run release:dmg -- --repo=shadow-qw/AI-Turn-Meter
+# 状态、诊断与统计
+ai-turn-meter status                       # 查看守护进程与各客户端最新轮次状态
+ai-turn-meter cost [--days=7]              # 查看今日 / 本周 / 历史 Token 与等效费用
+ai-turn-meter search [--q=...]             # 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
+ai-turn-meter export [--format=csv]        # 导出数据（--granularity=daily|sessions|turns --days=30 --out=path）
+ai-turn-meter receipt [--date=...]         # 输出每日 AI 账单（--scope=day|week|month --currency=both|usd|cny --theme=paper|dark --svg=out.svg）
+ai-turn-meter doctor                       # 诊断 Node、LaunchAgent、Hooks、Claude 插件、VSIX 与 CDP 状态
+
+# 配额源、定价与指纹检测
+ai-turn-meter providers [import|remove]    # 管理外部数据源插件（列表 / 导入 .mjs / 移除）
+ai-turn-meter pricing [--refresh]          # 查看与刷新模型定价源、未定价模型与 custom-pricing.json 路径
+ai-turn-meter fingerprint [--target=...]   # 手动触发 3 轮 lmfpd 模型指纹降智检测
+
+# 终端、SSH 与系统管理
+ai-turn-meter statusline [--install-claude] # 输出单行状态栏或配置 Claude Code statusLine
+ai-turn-meter mcp                          # 以只读 stdio MCP Server 模式运行
+ai-turn-meter install / uninstall          # 安装或清理 LaunchAgent、Hooks、插件与 VSIX
+ai-turn-meter open <app|all>               # 带调试端口启动目标客户端
+ai-turn-meter dock-launcher <app>          # 获取程序坞启动器路径
+ai-turn-meter ssh-info / ssh-apply <host>  # 生成或写入 Remote-SSH 隧道与远端上报配置
+ai-turn-meter app-autostart <enable|disable|status> # 管理菜单栏应用开机自启
+ai-turn-meter daemon [--port=47831]        # 前台运行守护进程（支持 --once --json，另有 start-daemon / stop-daemon）
 ```
 
-会通过 SwiftPM 编译原生 Swift 应用（[packages/desktop-macos/Package.swift](packages/desktop-macos/Package.swift)），并把独立 Node 24 运行时、`packages/` 与 `dist/ai-turn-meter.vsix` 一起打入 `dist/AI-Turn-Meter-<version>-arm64.dmg`（同步生成 `.dmg.sha256` 校验文件）。
+<details>
+<summary>Daemon HTTP / SSE 接口列表（默认 http://127.0.0.1:47831）</summary>
 
-收到 `.dmg` 的用户（Apple Silicon Mac，无需装 Node）：
-1. 打开 `.dmg`，将 **AI Turn Meter.app** 拖入 `Applications`（应用程序）。
-2. 如经浏览器/聊天工具下载触发 macOS 未公证拦截，可在「系统设置 -> 隐私与安全性」点击「仍要打开」（或终端执行 `xattr -dr com.apple.quarantine "/Applications/AI Turn Meter.app"`）。
-3. 双击打开 `AI Turn Meter.app`：软件会自动完成首次本地安装并拉起后台服务，可在界面内查看 4 家实时状态与配额、切换菜单栏样式、生成每日 AI 账单小票、一键运行降智检测、生成 Cursor Remote-SSH 配置或检查更新。
+所有 `/v1/*` 与 `/events` 接口（除 `GET /health` 外）均须携带 `X-ATM-Token`（`~/.local/share/ai-turn-meter/daemon.token`）。
 
-### 方式二：通过 Homebrew Tap 分发 CLI
-
-1. 在发布机器执行打包脚本：
-   ```bash
-   npm test
-   npm run release:tarball -- --repo=shadow-qw/AI-Turn-Meter
-   ```
-   脚本会构建 `dist/ai-turn-meter.vsix` 与 `dist/ai-turn-meter-<version>.tar.gz`，并将 `sha256`、`homepage`、`url` 自动写入 [packaging/homebrew/ai-turn-meter.rb](packaging/homebrew/ai-turn-meter.rb)。
-2. 将生成的 `.tar.gz` 上传到 GitHub Release `v<version>`，并把 `ai-turn-meter.rb` 放入 Homebrew Tap 仓库的 `Formula/ai-turn-meter.rb`。
-3. 其他 Mac 开发者只需执行（Homebrew 会自动安装 `node`，无需预先配环境）：
-   ```bash
-   brew tap shadow-qw/tap
-   brew install ai-turn-meter
-   ai-turn-meter install
-   ai-turn-meter doctor
-   ```
-
-> 说明：如暂未搭建 Homebrew Tap，也可将仓库或 `npm pack` 包分发给同事，在全局安装后执行 `ai-turn-meter install`。
-
----
-
-## 7. CLI、HTTP API 与常用命令
-
-### CLI 与 npm 脚本
-
-```bash
-ai-turn-meter status                 # 查看守护进程与各客户端最新轮次状态
-ai-turn-meter providers [import|remove] # 管理外部数据源插件（列表、导入 .mjs 或移除）
-ai-turn-meter cost [--days=7]        # 查看今日/本周/历史 Token 用量与 API 等效费用估算
-ai-turn-meter search [--q=...]       # 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
-ai-turn-meter statusline [--format=] # 输出终端单行状态栏（兼容 Claude Code stdin JSON，可用 --install-claude 自动接入）
-ai-turn-meter mcp                    # 以只读 stdio MCP Server 模式运行（暴露 get_usage_summary/get_quotas/get_recent_turns 等 5 个工具）
-ai-turn-meter pricing [--refresh]    # 查看 models.dev + LiteLLM 定价源状态、未定价模型与 custom-pricing.json 路径
-ai-turn-meter export [--format=csv]  # 导出数据（支持 --granularity=daily|sessions|turns --days=30 --out=path）
-ai-turn-meter receipt [--date=...]   # 打印每日 AI 账单小票（支持 --scope=day|week|month --currency=both|usd|cny --rate=7 --theme=paper|dark --svg=out.svg）
-ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<endpointId>] [--model=...] # 运行 3 轮 lmfpd 模型指纹降智检测
-ai-turn-meter doctor                 # 诊断 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态（含版本一致性告警）
-ai-turn-meter install                # 注册 LaunchAgent、合并 Cursor Hooks、部署 Claude 插件、装入 VSIX 与 CLI 软链
-ai-turn-meter uninstall              # 清理 LaunchAgent、VSIX、Cursor Hooks、Claude 插件与 CLI 软链
-ai-turn-meter open <app|all>         # 带调试口打开客户端
-ai-turn-meter ssh-info [host] [--tool=all|cursor|claude|codex] # 输出 Remote-SSH 所需 RemoteForward 与各工具上报命令
-ai-turn-meter ssh-apply <host> [--remote] # 一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端 hooks.json）
-ai-turn-meter app-autostart <enable|disable|status> # 管理菜单栏应用开机自启（兼容 on|true / off|false）
-ai-turn-meter daemon [--port=47831]  # 在前台直接启动守护进程（另有 start-daemon / stop-daemon 管理 LaunchAgent）
-ai-turn-meter daemon --once [--json] # 启动一次并输出状态后退出；--json 时 stdout 只保留机器可读 JSON
-
-npm test                             # 运行 Node 单元测试（node --test tests/*.test.mjs）
-npm run test:swift                   # 运行 macOS Swift Core 单元测试（swift test）
-npm run test:all                     # 同时运行 Node 与 Swift 全部测试
-npm run build:macos                  # 使用 SwiftPM 编译 Release arm64 macOS 应用
-npm run verify:local                 # 只读扫描本机历史日志并在内存库验证口径（不写正式库/外部配置）
-npm run package:vsix                 # 打包 dist/ai-turn-meter.vsix
-npm run release:dmg                  # 编译原生 AI Turn Meter.app 并生成免 Node 的 arm64 DMG
-npm run release:tarball              # 生成发布包并更新 Homebrew Formula sha256
-npm run install:all                  # 等价于本地仓库执行 ai-turn-meter install
-npm run uninstall:all                # 等价于本地仓库运行 ai-turn-meter uninstall
-```
-
-### Daemon HTTP / SSE 接口（默认 `http://127.0.0.1:47831`）
-
-> 安全模型：守护进程仅监听回环地址，所有接口均校验 `Host` 并拒绝浏览器 `Origin` / 跨站 `Sec-Fetch-Site`；除 `GET /health` 外所有 `/v1/*` 与 `/events` 接口都要求请求头携带 `~/.local/share/ai-turn-meter/daemon.token`（`X-ATM-Token`）。`POST /v1/ingest/cursor-hook` 另接受独立的 `ingest.token`（仅授权 Hook 上报，供 Remote-SSH 场景嵌入远端 `hooks.json`；重新运行 `ai-turn-meter install` / `ssh-info` 会生成携带该 Token 的钩子命令）。状态目录与 `meter.db`、inflight、spool 等文件在启动时自动收紧为 `0700`/`0600`。
-
-- `GET /health`：健康检查（返回 `ok`、`pid`、`port`、`version`）
-- `GET /v1/apps`：各客户端安装状态、调试端口（5s 异步缓存）、外部数据源插件列表与最新轮次状态
-- `GET /v1/config` & `POST /v1/config`：读取与更新全局/单软件开关、内嵌胶囊开关及 Cursor 会话配置（写操作需 `X-ATM-Token`）
-- `GET /v1/providers`、`POST /v1/providers/import`、`POST /v1/providers/reload`、`DELETE /v1/providers` & `POST / DELETE /v1/providers/auth`：查看、校验导入、重载、移除外部数据源插件与管理插件认证凭证（变更与认证接口均受 `X-ATM-Token` 保护）
-- `GET /v1/state?limit=20`：最新全局状态与 `byTool` 摘要
-- `GET /v1/turns?limit=30&tool=&excludeCloud=1`：按时间倒序的最近轮次列表（传 `excludeCloud=1` 可过滤 `cursor-cloud` 账单行）
-- `GET /v1/sessions?tool=&limit=10`：按 `(tool, session_id)` 聚合的最近会话列表（含标题、活跃状态、模型与 Token/费用汇总）
-- `GET /v1/usage?days=7&tool=`：多维度用量统计、费用估算、工作区排行（`byWorkspace`）、最近会话（`recentSessions`）与各软件剩余配额卡片
-- `GET /v1/receipt?date=&scope=day&groupBy=model&format=json|ascii|svg`：每日/周期 AI 账单数据、文本小票与矢量 SVG
-- `GET /v1/fingerprint/overview`：本机工具检测配置（Codex / Claude / CodeBuddy / Cursor CLI）、自定义端点列表、`lmfpd` 参考库缓存元信息与最近体检记录
-- `POST /v1/fingerprint/run`：手动触发对 `codex` / `claude` / `codebuddy` / `cursor` 或自定义端点 ID 的 3 轮 `lmfpd` 模型指纹检测
-- `POST / DELETE /v1/fingerprint/endpoints`：自定义检测端点管理（支持 `openai` / `responses` / `anthropic` / `gemini` 协议）
-- `GET /v1/match?tool=&workspace=&workspaceHash=`：IDE 窗口匹配查询（传 `tool` 时严格隔离）
+- `GET /health`：健康检查（返回 `ok`、`pid`、`port`、`version`、适配器与 SQLite 指标）
 - `GET /events`：SSE 实时推送（`state` / `turn` 事件）
-- `GET /v1/pricing`、`POST /v1/pricing/refresh`、`POST /v1/pricing/init-custom`：查看定价源统计与未定价模型、手动同步 `models.dev` + LiteLLM、初始化 `custom-pricing.json` 模板
-- `GET /v1/incidents`：获取并刷新官方服务状态（OpenAI / Claude / Cursor / Devin / Google GCP Gemini & Vertex AI）
-- `GET /v1/quota/history`、`GET /v1/sessions/turns`、`GET /v1/analytics`、`GET /v1/export`：配额燃尽快照与周期、会话轮次时间轴（含 5m TTL 失效标注）、24h 活跃统计与多粒度 CSV/JSON 导出
-- `GET / POST / DELETE /v1/accounts` & `POST /v1/alerts/test`：多账号配置与已缓存配额管理、Webhook 连通性测试（支持飞书、钉钉、Slack、Discord、Bark 与 HMAC-SHA256）
-- `GET / POST /v1/claude/statusline`、`GET /v1/providers/templates`、`POST /v1/providers/templates/install` & `GET /v1/remote/ssh-info`：Claude Code statusLine 集成、官方插件模板安装与 Remote-SSH 命令生成
-- `POST /v1/ingest`：写入单个 Turn 对象或 `{ turns: [...] }` 批量数组（受 `X-ATM-Token` 或 `ingest.token` 保护）
-- `POST /v1/ingest/cursor-hook`：接收原始 Cursor Hook JSON 并就地转换入库
+- `GET /v1/apps`、`GET /v1/state?limit=20`：客户端与插件列表、最新全局状态与 `byTool` 摘要
+- `GET /v1/turns?limit=30&tool=&excludeCloud=1`、`GET /v1/turns/search`：最近轮次列表与条件分页检索
+- `GET /v1/sessions?tool=&limit=10`、`GET /v1/sessions/turns`：会话聚合列表与逐轮时间轴（含 5 分钟 TTL 失效标注）
+- `GET /v1/usage?days=7&tool=`、`GET /v1/analytics`、`GET /v1/export`：多维度用量卡片、24h 活跃分布、ROI 与 CSV/JSON 导出
+- `GET /v1/quota/history`、`GET /v1/incidents`：配额燃尽历史快照、重置周期统计与官方 Statuspage 事件
+- `GET /v1/receipt?date=&scope=day&groupBy=model&format=json|ascii|svg`：每日/周期热敏小票数据、纯文本与 SVG
+- `GET / POST /v1/config`、`POST /v1/cursor/sync-local`、`POST /v1/claude/sync-local`：读取与更新配置、同步本机 Cookie/凭据
+- `GET / POST / DELETE /v1/accounts`、`POST /v1/alerts/test`：多账号配置/配额缓存与 Webhook 连通性测试
+- `GET /v1/pricing`、`POST /v1/pricing/refresh`、`POST /v1/pricing/init-custom`：定价源查询、刷新与模板初始化
+- `GET /v1/providers`、`GET /v1/providers/templates`、`POST /v1/providers/templates/install`、`POST /v1/providers/import`、`POST /v1/providers/reload`、`DELETE /v1/providers`、`POST / DELETE /v1/providers/auth`：外部数据源插件与鉴权管理
+- `GET /v1/fingerprint/overview`、`POST /v1/fingerprint/run`、`POST / DELETE /v1/fingerprint/endpoints`：模型指纹与自定义端点管理
+- `GET / POST /v1/claude/statusline`、`GET /v1/remote/ssh-info`、`GET /v1/match`：statusLine、Remote-SSH 生成与 IDE 窗口匹配
+- `POST /v1/ingest`、`POST /v1/ingest/cursor-hook`：单条/批量轮次及 Cursor Hook 上报（支持独立 `ingest.token`）
+
+</details>
+
+---
+
+## 安全与隐私
+
+- **仅限本地回环监听**：守护进程只监听 `127.0.0.1`，所有请求强制校验 `Host` 并拒绝携带浏览器 `Origin` 或跨站 `Sec-Fetch-Site` 头的访问。
+- **双令牌分级鉴权**：本地管理与查询接口要求 `~/.local/share/ai-turn-meter/daemon.token`（`X-ATM-Token`）；Remote-SSH 场景提供作用域更小的独立 `ingest.token`，仅授权数据上报端点。
+- **macOS Keychain 凭证托管**：Cookie、API Key、Webhook 密钥与外部插件凭证默认通过苹果签名的 `/usr/bin/security -i`（标准输入写入，不暴露在进程命令行参数中）存入系统钥匙串；针对 `security -i` 的 4095 字节单行缓冲限制，自动执行 gzip 压缩与分片存储并在写入后回读校验，并在设置页如实展示 `Keychain` / `部分文件 0600` / `文件 0600`。
+- **全局隐私 / 录屏模式（`⌘⇧P`）**：开启后立即对菜单栏、弹窗、仪表盘、最近轮次与每日小票中的金额、Token、邮箱、工作区路径及回复预览脱敏。
+- **严格目录与文件权限**：运行数据目录（`~/.local/share/ai-turn-meter`）与 `meter.db`、`config.json`、`provider-credentials.json` 等文件启动时自动收敛为 `0700` / `0600`。
+
+---
+
+## 架构与目录
+
+```text
+  Antigravity Logs + RPC ───────────────────────┐
+  Codex JSONL (.codex/sessions) ────────────────┤
+  Claude Code / Magpie JSONL ───────────────────┤
+  Cursor Hooks (本地 / Remote-SSH) ─────────────┼─▶ Daemon (127.0.0.1:47831)
+  CodeBuddy IDE & CLI / Devin SQLite ───────────┤     ├─ TurnStore & quota_snapshots (SQLite)
+  OpenCode / Gemini CLI / Cline / Roo Code ─────┤     ├─ Pricing (models.dev + LiteLLM + custom)
+  外部 .mjs 插件 (Worker 隔离) ─────────────────┘     ├─ Keychain / Webhook Alerts / Statuspage
+                                                      ├─ Receipt (ASCII / SVG) & lmfpd 检测
+                                                      ├─ HTTP + SSE (/v1/*, /events) & MCP Server
+                                                      └─ CdpInlineInjector (WebSocket :47921-:47925)
+```
+
+<details>
+<summary>核心源码目录映射</summary>
+
+- 守护进程与服务入口：[packages/daemon/bin/daemon.mjs](packages/daemon/bin/daemon.mjs)、[packages/daemon/bin/cli.mjs](packages/daemon/bin/cli.mjs)、[packages/daemon/src/server.mjs](packages/daemon/src/server.mjs)
+- 存储、定价与配额引擎：[packages/daemon/src/store.mjs](packages/daemon/src/store.mjs)、[packages/daemon/src/pricing.mjs](packages/daemon/src/pricing.mjs)、[packages/daemon/src/pricing-feed.mjs](packages/daemon/src/pricing-feed.mjs)、[packages/daemon/src/quota.mjs](packages/daemon/src/quota.mjs)、[packages/daemon/src/format.mjs](packages/daemon/src/format.mjs)
+- 安全、通知与状态监测：[packages/daemon/src/keychain.mjs](packages/daemon/src/keychain.mjs)、[packages/daemon/src/alerts.mjs](packages/daemon/src/alerts.mjs)、[packages/daemon/src/statuspage.mjs](packages/daemon/src/statuspage.mjs)
+- 小票、终端与 MCP：[packages/daemon/src/receipt.mjs](packages/daemon/src/receipt.mjs)、[packages/daemon/src/statusline.mjs](packages/daemon/src/statusline.mjs)、[packages/daemon/src/mcp-server.mjs](packages/daemon/src/mcp-server.mjs)
+- 模型指纹检测：[packages/daemon/src/fingerprint.mjs](packages/daemon/src/fingerprint.mjs)、[packages/daemon/src/vendor/lmfpd-sdk.mjs](packages/daemon/src/vendor/lmfpd-sdk.mjs)
+- 客户端适配器与官方插件模板：[packages/daemon/src/adapters/](packages/daemon/src/adapters/)、[examples/providers/](examples/providers/)
+- CDP 注入与本机安装器：[packages/daemon/src/cdp-injector.mjs](packages/daemon/src/cdp-injector.mjs)、[packages/daemon/src/installer.mjs](packages/daemon/src/installer.mjs)、[packages/daemon/src/apps.mjs](packages/daemon/src/apps.mjs)
+- 原生 macOS 应用（SwiftPM）：[packages/desktop-macos/](packages/desktop-macos/)（`AITurnMeterCore` + `AITurnMeterApp` + `AITurnMeterCoreTests`）
+- IDE 状态栏与 Claude 插件：[packages/vscode-extension/](packages/vscode-extension/)、[packages/claude-plugin/](packages/claude-plugin/)
+- 安装、打包脚本与 Homebrew Formula：[scripts/](scripts/)、[packaging/homebrew/ai-turn-meter.rb](packaging/homebrew/ai-turn-meter.rb)
+
+</details>
+
+---
+
+## 开发与打包
+
+发布构建脚本默认对齐 `.nvmrc`（Node `24.12.0`）：
+
+```bash
+npm run check:static      # 检查全部 JS 文件语法
+npm test                  # 运行 Node 单元测试
+npm run test:swift        # 运行 Swift Core 单元测试
+npm run test:all          # 运行 Node + Swift 全量测试
+npm run verify:local      # 只读扫描本机历史日志并在内存库校验口径
+npm run build:macos       # 编译 Release arm64 macOS 应用
+npm run package:vsix      # 打包 dist/ai-turn-meter.vsix
+npm run release:dmg       # 编译原生应用并生成免 Node 的 arm64 DMG
+npm run release:tarball   # 生成发布包并自动更新 Homebrew Formula sha256
+npm run check:release     # 发布前一致性与干净工作区校验
+```
+
+---
+
+## 更新日志与贡献
+
+- 版本演进与修复明细见 [CHANGELOG.md](CHANGELOG.md) 与 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases)。
+- 欢迎通过 Issue 反馈适配问题或提交 Pull Request。
+- 注：仓库当前尚未添加独立 `LICENSE` 文件。

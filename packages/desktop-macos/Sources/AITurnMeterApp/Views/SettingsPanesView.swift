@@ -2210,7 +2210,7 @@ private struct GeneralAdvancedSettingsSection: View {
             HStack(spacing: 6) {
               Text("凭证存储安全")
                 .font(.system(size: 12.5))
-              Text(vm.secretStorage == "keychain" ? "Keychain" : "文件 0600")
+              Text(vm.secretStorage == "keychain" ? "Keychain" : (vm.secretStorage == "partial" ? "部分文件 0600" : "文件 0600"))
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 1.5)
