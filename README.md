@@ -1,11 +1,11 @@
 <div align="center">
 
-# AI Turn Meter
+# Wick
 
 **面向 macOS 的统一本地 AI 编程工具用量、配额与性能监控工具**
 
-[![Release](https://img.shields.io/github/v/release/shadow-qw/AI-Turn-Meter?display_name=tag)](https://github.com/shadow-qw/AI-Turn-Meter/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/shadow-qw/AI-Turn-Meter/ci.yml?branch=main&label=CI)](https://github.com/shadow-qw/AI-Turn-Meter/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/shadow-qw/wick?display_name=tag)](https://github.com/shadow-qw/wick/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/shadow-qw/wick/ci.yml?branch=main&label=CI)](https://github.com/shadow-qw/wick/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/macOS-13.5%2B%20%7C%20Apple%20Silicon-111827)
 ![Node](https://img.shields.io/badge/Node-%3E%3D%2022.5-339933)
 
@@ -15,13 +15,13 @@
 
 ---
 
-**AI Turn Meter** 将多个 AI 编程工具的本地会话日志、套餐配额与实时生成速度汇总到一套本地优先（Local-First）的监测体系中，零云端遥测，仅在需要时连接对应平台或官方 Statuspage。
+**Wick**（原名 AI Turn Meter）将多个 AI 编程工具的本地会话日志、套餐配额与实时生成速度汇总到一套本地优先（Local-First）的监测体系中，零云端遥测，仅在需要时连接对应平台或官方 Statuspage。
 
 整套工具由四个部分组成：
 
 - **本地守护进程**（`com.local.ai-turn-meter.daemon`，监听 `127.0.0.1:47831`）：扫描本地日志、存储 SQLite 历史、计算等效费用与配额燃尽，并通过 HTTP / SSE 对外提供服务。
-- **原生 macOS 控制台与菜单栏应用**（`AI Turn Meter.app`）：提供顶部菜单栏监控、多工具概览弹窗、深度分析仪表盘、每日 AI 账单小票与设置中心。
-- **统一 CLI 与只读 MCP Server**（`ai-turn-meter` / `ai-turn-meter mcp`）：支持状态查询、费用汇总、账单打印、Remote-SSH 配置、终端 `statusline` 与 MCP 查询。
+- **原生 macOS 控制台与菜单栏应用**（`Wick.app`）：提供顶部菜单栏监控、多工具概览弹窗、深度分析仪表盘、每日 AI 账单小票与设置中心。
+- **统一 CLI 与只读 MCP Server**（`wick` / `ai-turn-meter`，以及 `wick mcp`）：支持状态查询、费用汇总、账单打印、Remote-SSH 配置、终端 `statusline` 与 MCP 查询。
 - **通用 IDE 状态栏扩展**（`dist/ai-turn-meter.vsix`）：运行于 Cursor / CodeBuddy CN 本地 UI Extension Host，在右下角状态栏实时展示当前工作区最近轮次。
 
 ---
@@ -71,8 +71,8 @@
   - `active_model`：优先采用模型自身上报的活跃耗时（如 CodeBuddy `statsSnapshot.elapsedMs`）；
   - `e2e_minus_tools` / `e2e_turn`：从完整交互耗时中扣除 Shell / MCP 等工具等待时长。
 - **严格隔离**：SQLite `turns` 表以 `<tool>:<session>:<turn>` 为主键，会话累计按 `WHERE tool = ? AND session_id = ?` 聚合；IDE 右下角状态栏（[getMatchForIde](packages/daemon/src/store.mjs)）在指定 `tool` 时绝不跨软件串显。
-- **Claude 托管插件**：官方客户端禁用调试口，`ai-turn-meter install` 会将 [packages/claude-plugin](packages/claude-plugin) 部署到对应配置目录的 `plugins/turn-meter/` 并写入 `settings.json` 的 `env.CLAUDE_CODE_PLUGIN_DIRS`（`uninstall` 时仅清理自身托管目录，不误删已有同名插件）。
-- **程序坞启动器**：可在设置中为 Antigravity / Cursor 生成 `~/Applications/AI Turn Meter/` 启动器，或运行 `ai-turn-meter dock-launcher <app>` 获取路径并拖入 Dock。
+- **Claude 托管插件**：官方客户端禁用调试口，`wick install` 会将 [packages/claude-plugin](packages/claude-plugin) 部署到对应配置目录的 `plugins/turn-meter/` 并写入 `settings.json` 的 `env.CLAUDE_CODE_PLUGIN_DIRS`（`uninstall` 时仅清理自身托管目录，不误删已有同名插件）。
+- **程序坞启动器**：可在设置中为 Antigravity / Cursor 生成 `~/Applications/Wick/` 启动器，或运行 `wick dock-launcher <app>` 获取路径并拖入 Dock。
 
 </details>
 
@@ -91,30 +91,32 @@
 
 #### 方式一：下载桌面安装包（`.dmg`，推荐）
 
-1. 前往 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases) 下载最新版 `AI-Turn-Meter-<version>-arm64.dmg`。
-2. 打开 `.dmg`，将 **AI Turn Meter.app** 拖入「应用程序（`/Applications`）」。
+1. 前往 [GitHub Releases](https://github.com/shadow-qw/wick/releases) 下载最新版 `Wick-<version>-arm64.dmg`。
+2. 打开 `.dmg`，将 **Wick.app** 拖入「应用程序（`/Applications`）」。
 3. 若首次打开遇到未公证拦截，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或运行：
    ```bash
-   xattr -dr com.apple.quarantine "/Applications/AI Turn Meter.app"
+   xattr -dr com.apple.quarantine "/Applications/Wick.app"
    ```
-4. 双击启动即可自动完成 LaunchAgent、Hooks、Claude 插件、VSIX 与 `ai-turn-meter` CLI 的初始化安装。
+4. 双击启动即可自动完成 LaunchAgent、Hooks、Claude 插件、VSIX 与 `wick` / `ai-turn-meter` CLI 的初始化安装；原 `AI Turn Meter.app` 用户直接升级安装即可继承历史数据与钥匙串凭证。
 
 #### 方式二：通过 Homebrew 安装
+
+Homebrew Formula 名称保持为 `ai-turn-meter`，安装后同时提供 `wick` 与 `ai-turn-meter` 两条等价命令：
 
 ```bash
 brew tap shadow-qw/tap
 brew install ai-turn-meter
-ai-turn-meter install
-ai-turn-meter doctor
+wick install
+wick doctor
 ```
 
 #### 方式三：从源码运行
 
 ```bash
-git clone https://github.com/shadow-qw/AI-Turn-Meter.git
-cd AI-Turn-Meter
+git clone https://github.com/shadow-qw/wick.git
+cd wick
 npm run install:all
-ai-turn-meter doctor
+wick doctor
 ```
 
 ### 启用编辑器内嵌胶囊（可选）
@@ -122,18 +124,18 @@ ai-turn-meter doctor
 如果需要 Antigravity、Codex Desktop、Cursor、CodeBuddy CN 或 Devin 在回复旁直接挂载内嵌胶囊，请通过以下命令带调试端口启动对应客户端：
 
 ```bash
-ai-turn-meter open antigravity   # 或 codex / cursor / codebuddy / devin / all
+wick open antigravity   # 或 codex / cursor / codebuddy / devin / all
 ```
 
-> 安全约束：`ai-turn-meter open` 在目标应用已运行时仅通过 AppleScript 温和请求退出（最长等待 8 秒），绝不强制 `pkill`，也不会修改任何 `.app` 签名。
+> 安全约束：`wick open` 在目标应用已运行时仅通过 AppleScript 温和请求退出（最长等待 8 秒），绝不强制 `pkill`，也不会修改任何 `.app` 签名。
 
 ### 卸载
 
 ```bash
-ai-turn-meter uninstall
+wick uninstall
 ```
 
-该命令会清理 LaunchAgent、VSIX、托管的 Cursor Hooks、Claude `turn-meter` 插件与 CLI 软链接（保留个人数据与非托管配置）。
+该命令会清理 LaunchAgent、VSIX、托管的 Cursor Hooks、Claude `turn-meter` 插件与托管的 CLI 软链接（保留个人数据、非托管配置以及非 Wick 创建的同名二进制）。
 
 ---
 
@@ -141,13 +143,13 @@ ai-turn-meter uninstall
 
 ### 只读 MCP Server
 
-守护进程启动后，可将 `ai-turn-meter mcp` 接入任意支持 stdio MCP 的客户端（如 Claude Desktop、Cursor、Codex 等）：
+守护进程启动后，可将 `wick mcp`（或 `ai-turn-meter mcp`）接入任意支持 stdio MCP 的客户端（如 Claude Desktop、Cursor、Codex 等）：
 
 ```json
 {
   "mcpServers": {
-    "ai-turn-meter": {
-      "command": "ai-turn-meter",
+    "wick": {
+      "command": "wick",
       "args": ["mcp"]
     }
   }
@@ -165,10 +167,10 @@ ai-turn-meter uninstall
 
 ```bash
 # 查看当前终端状态行
-ai-turn-meter statusline
+wick statusline
 
 # 自动写入 ~/.claude/settings.json 的 statusLine 配置
-ai-turn-meter statusline --install-claude
+wick statusline --install-claude
 ```
 
 ### Remote-SSH 远端开发机上报
@@ -177,10 +179,10 @@ ai-turn-meter statusline --install-claude
 
 ```bash
 # 查看对应工具的 ~/.ssh/config 与远端上报配置（cursor / claude / codex / all）
-ai-turn-meter ssh-info dev-server.example.com --tool=all
+wick ssh-info dev-server.example.com --tool=all
 
 # 自动将 RemoteForward 47831 写入本机 ~/.ssh/config（加 --remote 可同步写入远端配置）
-ai-turn-meter ssh-apply dev-server.example.com --remote
+wick ssh-apply dev-server.example.com --remote
 ```
 
 VSIX 扩展已在 [packages/vscode-extension/package.json](packages/vscode-extension/package.json) 声明 `"extensionKind": ["ui"]`，确保始终运行在 Mac 本地 UI Extension Host，直接读取本机 `127.0.0.1:47831`；远端 Hook 通过独立 `ingest.token` 上报到 `/v1/ingest` 或 `/v1/ingest/cursor-hook`。
@@ -190,8 +192,8 @@ VSIX 扩展已在 [packages/vscode-extension/package.json](packages/vscode-exten
 守护进程会自动拉取 `models.dev` 与 LiteLLM 定价源缓存；遇到未收录的模型或私有部署折扣价时，可查看路径并生成模板：
 
 ```bash
-ai-turn-meter pricing             # 查看定价源、未定价模型与 custom-pricing.json 路径
-ai-turn-meter pricing --refresh   # 立即从 models.dev + LiteLLM 同步最新价格表
+wick pricing             # 查看定价源、未定价模型与 custom-pricing.json 路径
+wick pricing --refresh   # 立即从 models.dev + LiteLLM 同步最新价格表
 ```
 
 ### 外部数据源插件（`.mjs`）
@@ -203,7 +205,7 @@ ai-turn-meter pricing --refresh   # 立即从 models.dev + LiteLLM 同步最新�
 可在桌面端「**插件**」页拖拽导入、一键安装官方模板，或通过命令行安装：
 
 ```bash
-ai-turn-meter providers import ~/.local/share/ai-turn-meter/providers/my-gateway.mjs
+wick providers import ~/.local/share/ai-turn-meter/providers/my-gateway.mjs
 ```
 
 插件运行在独立 worker 中（按 `mtime` 自动热加载，单插件 8s 超时保护与 15 分钟缓存兜底）。
@@ -246,29 +248,31 @@ export default {
 
 ### 常用 CLI 命令
 
+> `ai-turn-meter` 与 `wick` 完全等价，均支持以下所有子命令：
+
 ```bash
 # 状态、诊断与统计
-ai-turn-meter status                       # 查看守护进程与各客户端最新轮次状态
-ai-turn-meter cost [--days=7]              # 查看今日 / 本周 / 历史 Token 与等效费用
-ai-turn-meter search [--q=...]             # 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
-ai-turn-meter export [--format=csv]        # 导出数据（--granularity=daily|sessions|turns --days=30 --out=path）
-ai-turn-meter receipt [--date=...]         # 输出每日 AI 账单（--scope=day|week|month --currency=both|usd|cny --theme=paper|dark --svg=out.svg）
-ai-turn-meter doctor                       # 诊断 Node、LaunchAgent、Hooks、Claude 插件、VSIX 与 CDP 状态
+wick status                       # 查看守护进程与各客户端最新轮次状态
+wick cost [--days=7]              # 查看今日 / 本周 / 历史 Token 与等效费用
+wick search [--q=...]             # 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
+wick export [--format=csv]        # 导出数据（--granularity=daily|sessions|turns --days=30 --out=path）
+wick receipt [--date=...]         # 输出每日 AI 账单（--scope=day|week|month --currency=both|usd|cny --theme=paper|dark --svg=out.svg）
+wick doctor                       # 诊断 Node、LaunchAgent、Hooks、Claude 插件、VSIX 与 CDP 状态
 
 # 配额源、定价与指纹检测
-ai-turn-meter providers [import|remove]    # 管理外部数据源插件（列表 / 导入 .mjs / 移除）
-ai-turn-meter pricing [--refresh]          # 查看与刷新模型定价源、未定价模型与 custom-pricing.json 路径
-ai-turn-meter fingerprint [--target=...]   # 手动触发 3 轮 lmfpd 模型指纹降智检测
+wick providers [import|remove]    # 管理外部数据源插件（列表 / 导入 .mjs / 移除）
+wick pricing [--refresh]          # 查看与刷新模型定价源、未定价模型与 custom-pricing.json 路径
+wick fingerprint [--target=...]   # 手动触发 3 轮 lmfpd 模型指纹降智检测
 
 # 终端、SSH 与系统管理
-ai-turn-meter statusline [--install-claude] # 输出单行状态栏或配置 Claude Code statusLine
-ai-turn-meter mcp                          # 以只读 stdio MCP Server 模式运行
-ai-turn-meter install / uninstall          # 安装或清理 LaunchAgent、Hooks、插件与 VSIX
-ai-turn-meter open <app|all>               # 带调试端口启动目标客户端
-ai-turn-meter dock-launcher <app>          # 获取程序坞启动器路径
-ai-turn-meter ssh-info / ssh-apply <host>  # 生成或写入 Remote-SSH 隧道与远端上报配置
-ai-turn-meter app-autostart <enable|disable|status> # 管理菜单栏应用开机自启
-ai-turn-meter daemon [--port=47831]        # 前台运行守护进程（支持 --once --json，另有 start-daemon / stop-daemon）
+wick statusline [--install-claude] # 输出单行状态栏或配置 Claude Code statusLine
+wick mcp                          # 以只读 stdio MCP Server 模式运行
+wick install / uninstall          # 安装或清理 LaunchAgent、Hooks、插件与 VSIX
+wick open <app|all>               # 带调试端口启动目标客户端
+wick dock-launcher <app>          # 获取程序坞启动器路径
+wick ssh-info / ssh-apply <host>  # 生成或写入 Remote-SSH 隧道与远端上报配置
+wick app-autostart <enable|disable|status> # 管理菜单栏应用开机自启
+wick daemon [--port=47831]        # 前台运行守护进程（支持 --once --json，另有 start-daemon / stop-daemon）
 ```
 
 <details>
@@ -300,7 +304,7 @@ ai-turn-meter daemon [--port=47831]        # 前台运行守护进程（支持 -
 
 - **仅限本地回环监听**：守护进程只监听 `127.0.0.1`，所有请求强制校验 `Host` 并拒绝携带浏览器 `Origin` 或跨站 `Sec-Fetch-Site` 头的访问。
 - **双令牌分级鉴权**：本地管理与查询接口要求 `~/.local/share/ai-turn-meter/daemon.token`（`X-ATM-Token`）；Remote-SSH 场景提供作用域更小的独立 `ingest.token`，仅授权数据上报端点。
-- **macOS Keychain 凭证托管**：Cookie、API Key、Webhook 密钥与外部插件凭证默认通过苹果签名的 `/usr/bin/security -i`（标准输入写入，不暴露在进程命令行参数中）存入系统钥匙串；针对 `security -i` 的 4095 字节单行缓冲限制，自动执行 gzip 压缩与分片存储并在写入后回读校验，并在设置页如实展示 `Keychain` / `部分文件 0600` / `文件 0600`。
+- **macOS Keychain 凭证托管**：Cookie、API Key、Webhook 密钥与外部插件凭证默认通过苹果签名的 `/usr/bin/security -i`（标准输入写入，不暴露在进程命令行参数中）存入系统钥匙串（service: `com.local.ai-turn-meter`）；针对 `security -i` 的 4095 字节单行缓冲限制，自动执行 gzip 压缩与分片存储并在写入后回读校验，并在设置页如实展示 `Keychain` / `部分文件 0600` / `文件 0600`。
 - **全局隐私 / 录屏模式（`⌘⇧P`）**：开启后立即对菜单栏、弹窗、仪表盘、最近轮次与每日小票中的金额、Token、邮箱、工作区路径及回复预览脱敏。
 - **严格目录与文件权限**：运行数据目录（`~/.local/share/ai-turn-meter`）与 `meter.db`、`config.json`、`provider-credentials.json` 等文件启动时自动收敛为 `0700` / `0600`。
 
@@ -360,6 +364,6 @@ npm run check:release     # 发布前一致性与干净工作区校验
 
 ## 更新日志与贡献
 
-- 版本演进与修复明细见 [CHANGELOG.md](CHANGELOG.md) 与 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases)。
+- 版本演进与修复明细见 [CHANGELOG.md](CHANGELOG.md) 与 [GitHub Releases](https://github.com/shadow-qw/wick/releases)。
 - 欢迎通过 Issue 反馈适配问题或提交 Pull Request。
 - 注：仓库当前尚未添加独立 `LICENSE` 文件。

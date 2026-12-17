@@ -4,9 +4,11 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
@@ -762,6 +764,70 @@ export function removeLegacyApps({
   }
 }
 
+function isManagedWickLink(wickDst) {
+  try {
+    const st = lstatSync(wickDst);
+    if (st.isSymbolicLink()) {
+      const target = readlinkSync(wickDst);
+      return (
+        target === 'ai-turn-meter' ||
+        target.endsWith('/ai-turn-meter') ||
+        target.endsWith('/cli.mjs')
+      );
+    }
+    if (st.isFile() && st.size <= 4096) {
+      const content = readFileSync(wickDst, 'utf8');
+      return content.includes('AI_TURN_METER_STABLE_ROOT') && content.includes('cli.mjs');
+    }
+  } catch {}
+  return false;
+}
+
+function installWickAlias(binDir, { dryRun = false, log = defaultLog(dryRun) } = {}) {
+  const wickDst = join(binDir, 'wick');
+  let exists = false;
+  try {
+    lstatSync(wickDst);
+    exists = true;
+  } catch {}
+  if (exists && !isManagedWickLink(wickDst)) {
+    log(`Skip CLI alias (existing non-Wick binary): ${wickDst}`);
+    return null;
+  }
+  log(`Link CLI alias: ${wickDst} -> ai-turn-meter`);
+  if (!dryRun) {
+    mkdirSync(binDir, { recursive: true });
+    try {
+      unlinkSync(wickDst);
+    } catch {}
+    symlinkSync('ai-turn-meter', wickDst);
+  }
+  return wickDst;
+}
+
+export function uninstallCliLink({
+  dryRun = false,
+  homeDir = homedir(),
+  log = defaultLog(dryRun),
+} = {}) {
+  const binDir = join(homeDir, '.local', 'bin');
+  const cliDst = join(binDir, 'ai-turn-meter');
+  let cliExists = false;
+  try {
+    lstatSync(cliDst);
+    cliExists = true;
+  } catch {}
+  if (cliExists) {
+    log(`Remove ${cliDst}`);
+    if (!dryRun) unlinkSync(cliDst);
+  }
+  const wickDst = join(binDir, 'wick');
+  if (isManagedWickLink(wickDst)) {
+    log(`Remove ${wickDst}`);
+    if (!dryRun) unlinkSync(wickDst);
+  }
+}
+
 export function installCliLink({
   dryRun = false,
   root = resolvePackageRoot(),
@@ -774,7 +840,8 @@ export function installCliLink({
     return null;
   }
   const cliSrc = join(root, 'packages', 'daemon', 'bin', 'cli.mjs');
-  const cliDst = join(homeDir, '.local', 'bin', 'ai-turn-meter');
+  const binDir = join(homeDir, '.local', 'bin');
+  const cliDst = join(binDir, 'ai-turn-meter');
   if (
     (process.env.AI_TURN_METER_STABLE_ROOT && process.env.AI_TURN_METER_NODE_BIN) ||
     root.includes('.app/Contents/Resources/runtime')
@@ -793,6 +860,7 @@ exec ${quoteShellArg(nodeBin)}${sqliteFlag} --disable-warning=ExperimentalWarnin
 `;
       writeFileSync(cliDst, wrapper, { mode: 0o755 });
     }
+    installWickAlias(binDir, { dryRun, log });
     return cliDst;
   }
 
@@ -805,6 +873,7 @@ exec ${quoteShellArg(nodeBin)}${sqliteFlag} --disable-warning=ExperimentalWarnin
     rmSync(cliDst, { force: true });
     symlinkSync(cliSrc, cliDst);
   }
+  installWickAlias(binDir, { dryRun, log });
   return cliDst;
 }
 
@@ -975,6 +1044,8 @@ export function uninstallLaunchAgent({
 
 export function resolveInstalledAppExe(homeDir = homedir()) {
   const candidates = [
+    '/Applications/Wick.app/Contents/MacOS/AITurnMeter',
+    join(homeDir, 'Applications', 'Wick.app', 'Contents', 'MacOS', 'AITurnMeter'),
     '/Applications/AI Turn Meter.app/Contents/MacOS/AITurnMeter',
     join(homeDir, 'Applications', 'AI Turn Meter.app', 'Contents', 'MacOS', 'AITurnMeter'),
   ];
@@ -1411,11 +1482,7 @@ export function uninstallAll({ dryRun = false, homeDir = homedir(), log = defaul
   uninstallLaunchAgent({ dryRun, homeDir, log });
   setAppAutostart(false, { dryRun, homeDir, log });
   uninstallVsix({ dryRun, homeDir, log });
-  const cliDst = join(homeDir, '.local', 'bin', 'ai-turn-meter');
-  if (existsSync(cliDst)) {
-    log(`Remove ${cliDst}`);
-    if (!dryRun) rmSync(cliDst, { force: true });
-  }
+  uninstallCliLink({ dryRun, homeDir, log });
   removeLegacyApps({ dryRun, homeDir, log });
   log('Uninstall complete.');
 }

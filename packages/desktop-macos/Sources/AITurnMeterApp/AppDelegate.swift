@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         backing: .buffered,
         defer: false
       )
-      win.title = "AI Turn Meter 设置"
+      win.title = "Wick 设置"
       win.center()
       win.isReleasedWhenClosed = false
       win.contentView = NSHostingView(rootView: view)
@@ -84,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     let appMenuItem = NSMenuItem()
     let appMenu = NSMenu()
-    appMenu.addItem(withTitle: "关于 AI Turn Meter", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    appMenu.addItem(withTitle: "关于 Wick", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
     appMenu.addItem(NSMenuItem.separator())
     let openItem = NSMenuItem(title: "设置…", action: #selector(openControlPanelFromMenu), keyEquivalent: ",")
     openItem.target = self
@@ -94,13 +94,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     privacyItem.target = self
     appMenu.addItem(privacyItem)
     appMenu.addItem(NSMenuItem.separator())
-    appMenu.addItem(withTitle: "隐藏 AI Turn Meter", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    appMenu.addItem(withTitle: "隐藏 Wick", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
     hideOthers.keyEquivalentModifierMask = [.command, .option]
     appMenu.addItem(hideOthers)
     appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
     appMenu.addItem(NSMenuItem.separator())
-    appMenu.addItem(withTitle: "退出 AI Turn Meter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appMenu.addItem(withTitle: "退出 Wick", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appMenuItem.submenu = appMenu
     mainMenu.addItem(appMenuItem)
 

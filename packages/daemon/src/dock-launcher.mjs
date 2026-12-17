@@ -20,16 +20,16 @@ on run
   try
     set workspace to current application's NSWorkspace's sharedWorkspace()
     set meter to workspace's URLForApplicationWithBundleIdentifier:"com.local.ai-turn-meter.app"
-    if meter is missing value then error "请先将 AI Turn Meter 安装到应用程序。"
+    if meter is missing value then error "请先将 Wick 安装到应用程序。"
     set runtimePath to (meter's |path|() as text) & "/Contents/Resources/runtime/"
     do shell script (quoted form of (runtimePath & "node")) & " " & (quoted form of (runtimePath & "packages/daemon/bin/cli.mjs")) & " open ${tool} --no-restart --respect-settings"
   on error detail
-    display alert "AI Turn Meter" message detail as warning
+    display alert "Wick" message detail as warning
   end try
 end run`;
 }
 
-export function createDockLauncher(tool, { directory = join(homedir(), 'Applications', 'AI Turn Meter'), resolveClient = resolveAppPaths } = {}) {
+export function createDockLauncher(tool, { directory = join(homedir(), 'Applications', 'Wick'), resolveClient = resolveAppPaths } = {}) {
   if (!clients.has(tool)) throw new Error('请选择 Antigravity、Cursor 或 Devin。');
   const client = resolveClient(APP_SPECS[tool]);
   if (!client.appPath) throw new Error(`请先安装 ${client.name}。`);

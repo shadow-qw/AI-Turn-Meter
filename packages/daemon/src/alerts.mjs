@@ -86,7 +86,7 @@ export function formatWebhookPayload(webhookUrl, event) {
     pathname = u.pathname.toLowerCase();
   } catch {}
 
-  const title = String(event?.title || 'AI Turn Meter 提醒');
+  const title = String(event?.title || 'Wick 提醒');
   const body = String(event?.body || '');
   const fullText = body ? `${title}\n${body}` : title;
 
@@ -116,7 +116,7 @@ export function formatWebhookPayload(webhookUrl, event) {
     return {
       title,
       body,
-      group: 'AI Turn Meter',
+      group: 'Wick',
     };
   }
   return {

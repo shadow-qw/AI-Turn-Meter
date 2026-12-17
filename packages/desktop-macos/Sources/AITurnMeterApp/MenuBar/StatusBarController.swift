@@ -260,7 +260,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(menuOpenSettings), keyEquivalent: "")
     settingsItem.target = self
     menu.addItem(settingsItem)
-    let quitItem = NSMenuItem(title: "退出 AI Turn Meter", action: #selector(menuQuitApp), keyEquivalent: "q")
+    let quitItem = NSMenuItem(title: "退出 Wick", action: #selector(menuQuitApp), keyEquivalent: "q")
     quitItem.target = self
     menu.addItem(quitItem)
     statusItem?.menu = menu
@@ -316,7 +316,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
       nextTitle = " \(summary)"
       nextPos = .imageLeft
     }
-    let nextTooltip = vm.privacyMode ? "AI Turn Meter（隐私模式）" : buildTooltip()
+    let nextTooltip = vm.privacyMode ? "Wick（隐私模式）" : buildTooltip()
     let sig = AppearanceSignature(
       appearsDisabled: appearsDisabled,
       privacyMode: vm.privacyMode,
@@ -436,7 +436,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
   }
 
   private func buildTooltip() -> String {
-    var lines = ["AI Turn Meter v\(vm.version)"]
+    var lines = ["Wick v\(vm.version)"]
     for key in vm.orderedAllProviderKeys {
       if vm.isExternalProvider(key) {
         guard let meta = vm.externalProviderMeta(for: key), vm.isToolEnabled(key) else { continue }

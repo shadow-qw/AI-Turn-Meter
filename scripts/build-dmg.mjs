@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Build standalone macOS `AI Turn Meter.app` (Apple Silicon arm64) and package into
- * `dist/AI-Turn-Meter-<version>-arm64.dmg` with self-contained Node >= 22.5 runtime.
+ * Build standalone macOS `Wick.app` (Apple Silicon arm64) and package into
+ * `dist/Wick-<version>-arm64.dmg` with self-contained Node >= 22.5 runtime.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -308,18 +308,18 @@ function main() {
   const distDir = join(ROOT, 'dist');
   mkdirSync(distDir, { recursive: true });
   for (const f of readdirSync(distDir)) {
-    if (/^AI-Turn-Meter-.*\.dmg(\.sha256)?$/.test(f)) {
+    if (/^(?:AI-Turn-Meter|Wick)-.*\.dmg(\.sha256)?$/.test(f)) {
       rmSync(join(distDir, f), { force: true });
     }
   }
   const stageDir = join(distDir, '.dmg-stage');
-  const appDir = join(stageDir, 'AI Turn Meter.app');
+  const appDir = join(stageDir, 'Wick.app');
   const contentsDir = join(appDir, 'Contents');
   const macosDir = join(contentsDir, 'MacOS');
   const resDir = join(contentsDir, 'Resources');
   const runtimeDir = join(resDir, 'runtime');
   const iconsetDir = join(distDir, '.AppIcon.iconset');
-  const outDmg = join(distDir, `AI-Turn-Meter-${version}-arm64.dmg`);
+  const outDmg = join(distDir, `Wick-${version}-arm64.dmg`);
 
   rmSync(stageDir, { recursive: true, force: true });
   rmSync(iconsetDir, { recursive: true, force: true });
@@ -366,7 +366,7 @@ function main() {
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>AI Turn Meter</string>
+  <string>Wick</string>
   <key>CFBundleExecutable</key>
   <string>AITurnMeter</string>
   <key>CFBundleIconFile</key>
@@ -376,7 +376,7 @@ function main() {
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>AI Turn Meter</string>
+  <string>Wick</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -463,7 +463,7 @@ function main() {
   const imageMiB = Math.ceil(stageKiB / 1024) + 64;
   execFileSync(
     '/usr/bin/hdiutil',
-    ['create', '-size', `${imageMiB}m`, '-volname', 'AI Turn Meter', '-srcfolder', stageDir, '-ov', '-format', 'UDZO', outDmg],
+    ['create', '-size', `${imageMiB}m`, '-volname', 'Wick', '-srcfolder', stageDir, '-ov', '-format', 'UDZO', outDmg],
     { stdio: 'inherit' }
   );
 

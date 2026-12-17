@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified CLI for AI Turn Meter:
+ * Unified CLI for Wick (formerly AI Turn Meter):
  *   ai-turn-meter status
  *   ai-turn-meter cost [--days=1|7|30|all] [--tool=<tool>] [--json]
  *   ai-turn-meter doctor
@@ -189,33 +189,35 @@ function readLocalPublicConfig() {
 }
 
 function printHelp() {
-  console.log(`ai-turn-meter v${getPkgVersion()}
+  console.log(`wick (ai-turn-meter) v${getPkgVersion()}
 
 Usage:
-  ai-turn-meter [status]                查看后台守护进程、CDP 与各客户端最近一轮指标
-  ai-turn-meter providers [import|remove] 管理本地外部数据源插件（列表、导入 .mjs 或移除）
-  ai-turn-meter cost [--days=7]         查看今日/本周/历史 Token 用量与 API 等效费用估算
-  ai-turn-meter search [--q=...]        检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
-  ai-turn-meter statusline [--format=]  输出单行终端状态栏（支持 Claude Code stdin JSON 及 --install-claude）
-  ai-turn-meter mcp                     以只读 stdio MCP Server 模式运行
-  ai-turn-meter pricing [--refresh]     查看定价源状态、未定价模型与 custom-pricing.json 路径
-  ai-turn-meter export [--format=csv]   导出数据（--granularity=daily|sessions|turns --days=30 --out=path）
-  ai-turn-meter receipt [--date=...]    打印超市小票风每日账单（支持 --scope=day|week|month --group=model|tool|project --currency=both|usd|cny --rate=7 --svg=out.svg）
-  ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<id>] [--model=.]  通过 lm.ikale.io 指纹引擎发送 3 次请求检测模型真伪
-  ai-turn-meter doctor                  检查 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态
-  ai-turn-meter install                 安装或更新 LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CLI 软链
+  wick [status]                         查看后台守护进程、CDP 与各客户端最近一轮指标
+  wick providers [import|remove]        管理本地外部数据源插件（列表、导入 .mjs 或移除）
+  wick cost [--days=7]                  查看今日/本周/历史 Token 用量与 API 等效费用估算
+  wick search [--q=...]                 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
+  wick statusline [--format=]           输出单行终端状态栏（支持 Claude Code stdin JSON 及 --install-claude）
+  wick mcp                              以只读 stdio MCP Server 模式运行
+  wick pricing [--refresh]              查看定价源状态、未定价模型与 custom-pricing.json 路径
+  wick export [--format=csv]            导出数据（--granularity=daily|sessions|turns --days=30 --out=path）
+  wick receipt [--date=...]             打印超市小票风每日账单（支持 --scope=day|week|month --group=model|tool|project --currency=both|usd|cny --rate=7 --svg=out.svg）
+  wick fingerprint [--target=codex|claude|codebuddy|cursor|<id>] [--model=.]  通过 lm.ikale.io 指纹引擎发送 3 次请求检测模型真伪
+  wick doctor                           检查 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态
+  wick install                          安装或更新 LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CLI 软链
     --dry-run                           仅预览安装步骤，不写入文件
-    --no-link                           跳过 ~/.local/bin/ai-turn-meter 软链
+    --no-link                           跳过 ~/.local/bin/{ai-turn-meter,wick} 软链
     --no-daemon                         跳过 LaunchAgent 注册与拉起
-  ai-turn-meter uninstall [--dry-run]   卸载 LaunchAgent、VSIX、Cursor Hooks、Claude 插件与 CLI 软链
-  ai-turn-meter open <target|all>       带调试口打开客户端，可用 --no-restart 保留正在运行的实例
-  ai-turn-meter dock-launcher <target>  创建或定位 Antigravity、Cursor、Devin 的程序坞启动器
-  ai-turn-meter open <target...|all> --pending  批量重开已运行、启用消息旁 TPS 且尚未接入的客户端
-  ai-turn-meter ssh-info [host]         输出 Remote-SSH 所需的 RemoteForward、Cursor/Claude/Codex 配置命令 (--tool=)
-  ai-turn-meter ssh-apply <host>        一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端）
-  ai-turn-meter app-autostart <action>  管理菜单栏应用开机自启 (enable|disable|status)
-  ai-turn-meter daemon [--port=47831]   在前台直接启动守护进程
-  ai-turn-meter daemon --once [--json]  启动一次并输出状态后退出（--json 时 stdout 只保留 JSON）`);
+  wick uninstall [--dry-run]            卸载 LaunchAgent、VSIX、Cursor Hooks、Claude 插件与 CLI 软链
+  wick open <target|all>                带调试口打开客户端，可用 --no-restart 保留正在运行的实例
+  wick dock-launcher <target>           创建或定位 Antigravity、Cursor、Devin 的程序坞启动器
+  wick open <target...|all> --pending   批量重开已运行、启用消息旁 TPS 且尚未接入的客户端
+  wick ssh-info [host]                  输出 Remote-SSH 所需的 RemoteForward、Cursor/Claude/Codex 配置命令 (--tool=)
+  wick ssh-apply <host>                 一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端）
+  wick app-autostart <action>           管理菜单栏应用开机自启 (enable|disable|status)
+  wick daemon [--port=47831]            在前台直接启动守护进程
+  wick daemon --once [--json]           启动一次并输出状态后退出（--json 时 stdout 只保留 JSON）
+
+Note: \`ai-turn-meter\` remains available as a full compatibility alias.`);
 }
 
 async function cmdStatus(jsonMode = false) {
@@ -276,7 +278,7 @@ export function formatDoctorReport(report, cliVersion = getPkgVersion()) {
   const mark = (ok) => (ok ? 'OK  ' : 'FAIL');
   const resolvedCliVersion = report.cliVersion || cliVersion;
   const lines = [];
-  lines.push(`AI Turn Meter v${resolvedCliVersion} Doctor`);
+  lines.push(`Wick v${resolvedCliVersion} Doctor`);
   lines.push(`- [${mark(report.node.ok)}] Node.js v${report.node.version} (node:sqlite=${report.node.sqlite})`);
 
   const daemonVersion = report.daemon?.version || null;
@@ -740,7 +742,7 @@ async function cmdCost(flags, jsonMode = false) {
   const rangeLabel = days === 0 ? '全部历史' : days === 1 ? '今日' : `近 ${days} 天`;
   const t = usage.totals;
   const cacheStr = t.cacheRatePct !== null && t.cacheRatePct !== undefined ? `${t.cacheRatePct}%` : '--';
-  console.log(`AI Turn Meter 用量与费用汇总（${rangeLabel}${tool ? ` · ${tool}` : ''}）`);
+  console.log(`Wick 用量与费用汇总（${rangeLabel}${tool ? ` · ${tool}` : ''}）`);
   console.log(
     `周期合计: ${t.turnCount} 轮 / ${t.callCount} 次调用 | 输入 ${formatTokens(t.totalInputTokens)} (缓存 ${cacheStr}) | 输出 ${formatTokens(t.outputTokens)} | 均速 ${formatTps(t.avgTps)}`
   );
@@ -952,7 +954,7 @@ async function cmdStatusline(flags, jsonMode = false) {
     if (jsonMode) {
       console.log(JSON.stringify({ ok: true, ...status }));
     } else {
-      console.log(status.removed ? `已从 ${status.settingsPath} 移除 AI Turn Meter statusLine` : '未发现由 AI Turn Meter 管理的 statusLine 配置');
+      console.log(status.removed ? `已从 ${status.settingsPath} 移除 Wick statusLine` : '未发现由 Wick 管理的 statusLine 配置');
     }
     return;
   }

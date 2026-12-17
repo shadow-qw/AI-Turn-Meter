@@ -246,6 +246,8 @@ export function resolveAppHelperBin() {
     const srcDir = dirname(fileURLToPath(import.meta.url));
     candidates.push(join(srcDir, '..', '..', '..', '..', 'MacOS', 'AITurnMeter'));
   } catch {}
+  candidates.push('/Applications/Wick.app/Contents/MacOS/AITurnMeter');
+  candidates.push(join(homedir(), 'Applications', 'Wick.app', 'Contents/MacOS/AITurnMeter'));
   candidates.push('/Applications/AI Turn Meter.app/Contents/MacOS/AITurnMeter');
   candidates.push(join(homedir(), 'Applications', 'AI Turn Meter.app', 'Contents/MacOS', 'AITurnMeter'));
   try {
@@ -821,7 +823,7 @@ export async function httpRequestRaw(
       latencyMs: Date.now() - startedAt,
       errorKind: 'network',
       errorMessage: pacMissingHelper
-        ? '检测到系统 PAC 代理但缺少原生 Helper，请安装 AI Turn Meter.app 或显式配置代理地址'
+        ? '检测到系统 PAC 代理但缺少原生 Helper，请安装 Wick.app 或显式配置代理地址'
         : '代理连接失败，已阻止直连',
     };
   }

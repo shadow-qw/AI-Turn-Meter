@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import Module from 'node:module';
 import { tmpdir } from 'node:os';
@@ -20,7 +20,9 @@ import {
   needsExperimentalSqliteFlag,
   patchCursorHooks,
   readInstalledVsixVersion,
+  resolveInstalledAppExe,
   runDoctor,
+  uninstallCliLink,
   VSIX_EXT_ID,
 } from '../packages/daemon/src/installer.mjs';
 import {
@@ -1105,6 +1107,35 @@ test('Node 22.5-22.14 compatibility: dynamic zstd fallback, sqlite flag detectio
     });
     const wrapper = readFileSync(cliDst, 'utf8');
     assert.match(wrapper, /--disable-warning=ExperimentalWarning/);
+    const wickDst = join(tmpCliHome, '.local', 'bin', 'wick');
+    assert.equal(lstatSync(wickDst).isSymbolicLink(), true);
+    assert.equal(readlinkSync(wickDst), 'ai-turn-meter');
+
+    uninstallCliLink({ dryRun: false, homeDir: tmpCliHome, log: () => {} });
+    assert.equal(existsSync(cliDst), false);
+    assert.throws(() => lstatSync(wickDst));
+
+    // Pre-existing non-Wick binary at ~/.local/bin/wick must not be overwritten or uninstalled
+    writeFileSync(wickDst, '#!/bin/sh\necho foreign\n', { mode: 0o755 });
+    installCliLink({
+      root: '/Applications/AI Turn Meter.app/Contents/Resources/runtime',
+      nodeBin: process.execPath,
+      homeDir: tmpCliHome,
+      log: () => {},
+    });
+    assert.equal(lstatSync(wickDst).isSymbolicLink(), false);
+    assert.match(readFileSync(wickDst, 'utf8'), /echo foreign/);
+    uninstallCliLink({ dryRun: false, homeDir: tmpCliHome, log: () => {} });
+    assert.equal(existsSync(wickDst), true);
+
+    assert.equal(
+      resolveInstalledAppExe(tmpCliHome),
+      existsSync('/Applications/Wick.app/Contents/MacOS/AITurnMeter')
+        ? '/Applications/Wick.app/Contents/MacOS/AITurnMeter'
+        : existsSync('/Applications/AI Turn Meter.app/Contents/MacOS/AITurnMeter')
+          ? '/Applications/AI Turn Meter.app/Contents/MacOS/AITurnMeter'
+          : '/Applications/Wick.app/Contents/MacOS/AITurnMeter'
+    );
   } finally {
     rmSync(tmpCliHome, { recursive: true, force: true });
   }

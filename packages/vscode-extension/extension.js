@@ -113,7 +113,7 @@ function buildTooltip(turn) {
   const md = new vscode.MarkdownString(undefined, true);
   md.isTrusted = false;
   if (!turn) {
-    md.appendMarkdown('**AI Turn Meter**\n\n等待本窗口完成首轮对话。');
+    md.appendMarkdown('**Wick**\n\n等待本窗口完成首轮对话。');
     return md;
   }
 
@@ -368,7 +368,7 @@ function activate(context) {
           (t) => t && t.host !== 'cursor-cloud'
         );
         if (turns.length === 0) {
-          vscode.window.showInformationMessage('AI Turn Meter: 暂无记录，等待新一轮对话完成。');
+          vscode.window.showInformationMessage('Wick: 暂无记录，等待新一轮对话完成。');
           return;
         }
         const items = turns.map((t) => ({
@@ -384,11 +384,11 @@ function activate(context) {
           detail: `新 ${fmtTokens(t.uncachedInputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${t.tpsMethodLabel ? ` · ${t.tpsMethodLabel}` : ''}${t.sessionTotal ? ` · 会话(${t.sessionTotal.turnCount}轮): 输入 ${fmtTokens(t.sessionTotal.totalInputTokens)} / 输出 ${fmtTokens(t.sessionTotal.outputTokens)}` : ''}`,
         }));
         await vscode.window.showQuickPick(items, {
-          title: 'AI Turn Meter — 最近轮次明细',
+          title: 'Wick — 最近轮次明细',
           placeHolder: '按 Esc 关闭',
         });
       } catch {
-        vscode.window.showWarningMessage(`AI Turn Meter: 无法连接本机 Daemon (${baseUrl})`);
+        vscode.window.showWarningMessage(`Wick: 无法连接本机 Daemon (${baseUrl})`);
       }
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {

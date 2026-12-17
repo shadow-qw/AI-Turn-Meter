@@ -86,7 +86,7 @@ struct ContentView: View {
         HStack(spacing: 10) {
           Image(systemName: "externaldrive.badge.exclamationmark")
             .foregroundColor(.orange)
-          Text("请先将「AI Turn Meter.app」拖入「应用程序」")
+          Text("请先将「Wick.app」拖入「应用程序」")
             .font(.system(size: 12))
           Spacer()
           Button("打开应用程序") { vm.openApplicationsFolder() }

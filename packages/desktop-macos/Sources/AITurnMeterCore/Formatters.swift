@@ -182,9 +182,9 @@ public enum CookieUtils {
       return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x2E || v == 0x2D || v == 0x5F
     }).trimmingCharacters(in: CharacterSet(charactersIn: ".-_"))
     if !cleanVer.isEmpty && !cleanVer.contains("..") {
-      return "AI-Turn-Meter-\(cleanVer).dmg"
+      return "Wick-\(cleanVer).dmg"
     }
-    return "AI-Turn-Meter-update.dmg"
+    return "Wick-update.dmg"
   }
 
   public static func isAllowedExternalUrl(_ url: URL) -> Bool {

@@ -55,7 +55,7 @@ struct RemoteSshSheetView: View {
         .pickerStyle(.segmented)
         .frame(width: 260)
       }
-      Text("通过 SSH RemoteForward 将远端 Cursor Hooks、Claude Code Stop Hook 与 Codex CLI 会话批处理上报到本机 AI Turn Meter。")
+      Text("通过 SSH RemoteForward 将远端 Cursor Hooks、Claude Code Stop Hook 与 Codex CLI 会话批处理上报到本机 Wick。")
         .font(.system(size: 12))
         .foregroundColor(.secondary)
 

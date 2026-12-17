@@ -1878,7 +1878,7 @@ struct AboutSettingsPaneView: View {
       Image(systemName: "gauge.with.dots.needle.67percent")
         .font(.system(size: 34, weight: .medium))
         .foregroundColor(.secondary)
-      Text("AI Turn Meter")
+      Text("Wick")
         .font(.system(size: 16, weight: .semibold))
       Text("v\(vm.version)")
         .font(.system(size: 12))
@@ -1897,7 +1897,7 @@ struct AboutSettingsPaneView: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
 
-        if let url = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter") {
+        if let url = URL(string: "https://github.com/shadow-qw/wick") {
           Link("GitHub", destination: url)
             .font(.system(size: 12))
         }
@@ -2438,7 +2438,7 @@ private struct ChangelogSheetView: View {
           .padding(.vertical, 2)
           .background(Capsule().fill(Color.secondary.opacity(0.12)))
         Spacer()
-        if let url = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter/releases") {
+        if let url = URL(string: "https://github.com/shadow-qw/wick/releases") {
           Link("GitHub Releases ↗", destination: url)
             .font(.system(size: 12))
         }
@@ -2465,7 +2465,7 @@ private struct ChangelogSheetView: View {
           Text("未在当前安装包内找到 CHANGELOG.md")
             .font(.callout)
             .foregroundColor(.secondary)
-          if let url = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter/releases") {
+          if let url = URL(string: "https://github.com/shadow-qw/wick/releases") {
             Link("前往 GitHub Releases 查看更新记录 ↗", destination: url)
           }
           Spacer()

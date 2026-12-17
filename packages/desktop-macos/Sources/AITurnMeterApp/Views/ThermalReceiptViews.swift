@@ -259,7 +259,7 @@ private struct ThermalReceiptCardView: View {
           .font(.system(size: 20, weight: .bold))
           .tracking(2.0)
           .foregroundColor(inkColor)
-        Text("由 AI Turn Meter 统计")
+        Text("由 Wick 统计")
           .font(.system(size: 10.5))
           .foregroundColor(mutedColor)
       }
@@ -423,7 +423,7 @@ private struct ThermalReceiptCardView: View {
 
       // Section 6: Clean Centered Footer
       VStack(spacing: 3) {
-        Text("AI Turn Meter · \(receipt.receiptNo)")
+        Text("Wick · \(receipt.receiptNo)")
           .font(.system(size: 10, design: .monospaced))
           .foregroundColor(subtleColor)
         Text("在 macOS 上统计每个 Agent 的 AI 用量")
@@ -514,7 +514,7 @@ struct DailyReceiptSectionView: View {
     }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.png]
-    panel.nameFieldStringValue = "ai-turn-meter-receipt-\(receipt.date).png"
+    panel.nameFieldStringValue = "wick-receipt-\(receipt.date).png"
     if panel.runModal() == .OK, let url = panel.url {
       do {
         try rendered.png.write(to: url, options: .atomic)

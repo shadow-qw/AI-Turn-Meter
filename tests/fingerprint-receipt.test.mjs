@@ -398,7 +398,7 @@ test('Daily thermal receipt aggregates items, currency conversion (1:7 & custom)
     const svg = renderReceiptSvg(receipt, { theme: 'dark', currency: 'both', usdToCny: 7.2, hideProjects: false });
     assert.ok(svg.startsWith('<svg '));
     assert.ok(svg.includes('每日 AI 账单'));
-    assert.ok(svg.includes('AI Turn Meter'));
+    assert.ok(svg.includes('Wick'));
     assert.ok(svg.includes('ATM-20261119-002'));
     assert.ok(svg.includes('1:7.2'));
 

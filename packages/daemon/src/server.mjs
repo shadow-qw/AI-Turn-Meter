@@ -2399,8 +2399,8 @@ export function createMeterServer({
               {
                 type: 'test',
                 dedupeKey: `test:${Date.now()}`,
-                title: 'AI Turn Meter 测试通知',
-                body: '这是一条来自 AI Turn Meter 的 Webhook 连通性测试消息。',
+                title: 'Wick 测试通知',
+                body: '这是一条来自 Wick 的 Webhook 连通性测试消息。',
                 timestampMs: nowFn(),
               },
               { secret: targetSecret }

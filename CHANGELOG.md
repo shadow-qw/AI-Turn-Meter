@@ -1,6 +1,13 @@
 # 更新日志
 
-本文件记录 AI Turn Meter 的功能演进与问题修复。完整发布包与各版本归档也可查看 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases)。
+本文件记录 Wick（原名 AI Turn Meter）的功能演进与问题修复。完整发布包与各版本归档也可查看 [GitHub Releases](https://github.com/shadow-qw/wick/releases)。
+
+## [0.3.2] - 2026-12-17
+
+### 变更与新增
+- **项目更名为 Wick**：GitHub 仓库更名为 [shadow-qw/wick](https://github.com/shadow-qw/wick)，macOS 桌面应用、安装包与界面文案统一更名为 `Wick.app`、`Wick-<version>-arm64.dmg`、小票抬头 `WICK` 及更新通道。
+- **新增 `wick` CLI 别名**：`package.json`、`~/.local/bin/wick` 与 Homebrew Formula 均同步提供 `wick` 命令别名，并安全跳过已存在的非 Wick 同名程序；原 `ai-turn-meter` 命令保持完全可用。
+- **零迁移升级兼容**：保留内部 Bundle ID（`com.local.ai-turn-meter.app`）、LaunchAgent 标签、macOS Keychain 服务名（`com.local.ai-turn-meter`）与 `~/.local/share/ai-turn-meter` 数据目录不变，旧版 `AI Turn Meter.app` 用户直接将 `Wick.app` 拖入「应用程序」即可无缝继承全部历史记录与钥匙串凭证。
 
 ## [0.3.1] - 2026-12-17
 
@@ -83,4 +90,4 @@
 - 修复 Claude 跨会话文件调用去重与陈旧文件重采问题，补充 Claude 5.x 定价表。
 
 ---
-> 更早版本（`v0.2.35` 及以前）请参阅 [GitHub Releases](https://github.com/shadow-qw/AI-Turn-Meter/releases)。
+> 更早版本（`v0.2.35` 及以前）请参阅 [GitHub Releases](https://github.com/shadow-qw/wick/releases)。

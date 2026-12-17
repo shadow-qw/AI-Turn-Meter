@@ -1,8 +1,8 @@
 class AiTurnMeter < Formula
-  desc "Unified local daemon, menu bar & MCP meter for Antigravity, Codex, Claude, Cursor, CodeBuddy, Devin, OpenCode, Gemini CLI, and Cline"
-  homepage "https://github.com/shadow-qw/AI-Turn-Meter"
-  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.3.1/ai-turn-meter-0.3.1.tar.gz"
-  sha256 "bcd8eac505e5a39049fdc5b038e2b45a05c15288fae81226dc60ebbaf3b5a7a5"
+  desc "Wick — Unified local daemon, menu bar & MCP meter for Antigravity, Codex, Claude, Cursor, CodeBuddy, Devin, OpenCode, Gemini CLI, and Cline"
+  homepage "https://github.com/shadow-qw/wick"
+  url "https://github.com/shadow-qw/wick/releases/download/v0.3.2/ai-turn-meter-0.3.2.tar.gz"
+  sha256 "974e95e20d54995df9b028b3958c6ee25f75e5b5838b190ae28765fe742d33a0"
 
   depends_on :macos
   depends_on "node"
@@ -18,6 +18,7 @@ class AiTurnMeter < Formula
       exec "#{Formula["node"].opt_bin}/node" "#{libexec}/packages/daemon/bin/cli.mjs" "$@"
     SH
     chmod 0755, bin/"ai-turn-meter"
+    bin.install_symlink bin/"ai-turn-meter" => "wick"
   end
 
   def caveats
@@ -29,9 +30,9 @@ class AiTurnMeter < Formula
       the LaunchAgent daemon and upgrade the VSIX extension:
         ai-turn-meter install
 
-      Verify installation and CDP status:
-        ai-turn-meter doctor
-        ai-turn-meter status
+      Verify installation and CDP status (`wick` is installed as a CLI alias):
+        wick doctor
+        wick status
 
       Clean up LaunchAgent, VSIX, and Cursor hooks before uninstalling:
         ai-turn-meter uninstall
@@ -39,6 +40,7 @@ class AiTurnMeter < Formula
   end
 
   test do
+    assert_match version.to_s, shell_output("#{bin}/wick --version")
     assert_match version.to_s, shell_output("#{bin}/ai-turn-meter --version")
     assert_match "RemoteForward 47831", shell_output("#{bin}/ai-turn-meter ssh-info example.com")
   end

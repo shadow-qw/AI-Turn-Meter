@@ -1,8 +1,8 @@
 {
   "name": "ai-turn-meter",
-  "displayName": "AI Turn Meter",
-  "description": "Auto-updating per-turn input/output tokens, cache hit rate, and TPS in the status bar via local AI Turn Meter daemon.",
-  "version": "0.3.1",
+  "displayName": "Wick",
+  "description": "Auto-updating per-turn input/output tokens, cache hit rate, and TPS in the status bar via local Wick daemon.",
+  "version": "0.3.2",
   "publisher": "local-ai-turn-meter",
   "extensionKind": [
     "ui"
@@ -21,21 +21,21 @@
     "commands": [
       {
         "command": "aiTurnMeter.refresh",
-        "title": "AI Turn Meter: Refresh Now"
+        "title": "Wick: Refresh Now"
       },
       {
         "command": "aiTurnMeter.showRecent",
-        "title": "AI Turn Meter: Show Recent Turns"
+        "title": "Wick: Show Recent Turns"
       }
     ],
     "configuration": {
-      "title": "AI Turn Meter",
+      "title": "Wick",
       "properties": {
         "aiTurnMeter.daemonUrl": {
           "type": "string",
           "scope": "application",
           "default": "http://127.0.0.1:47831",
-          "description": "Local AI Turn Meter daemon base URL."
+          "description": "Local Wick daemon base URL."
         },
         "aiTurnMeter.toolFilter": {
           "type": "string",

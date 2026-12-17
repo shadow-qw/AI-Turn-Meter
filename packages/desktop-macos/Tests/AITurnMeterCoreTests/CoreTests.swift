@@ -112,10 +112,10 @@ struct AITurnMeterCoreTests {
     #expect(UpdateChecker.compareSemver("0.2.31-beta.2", "0.2.31-beta.1") == 1)
     #expect(UpdateChecker.compareSemver("0.2.31+build1", "0.2.31") == 0)
 
-    let latestUrl = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter/releases/latest")!
+    let latestUrl = URL(string: "https://github.com/shadow-qw/wick/releases/latest")!
     #expect(
       UpdateChecker.githubApiLatestUrl(from: latestUrl)?.absoluteString
-        == "https://api.github.com/repos/shadow-qw/AI-Turn-Meter/releases/latest"
+        == "https://api.github.com/repos/shadow-qw/wick/releases/latest"
     )
     let customFeed = URL(string: "https://updates.example.com/latest.json")!
     #expect(UpdateChecker.githubApiLatestUrl(from: customFeed) == nil)
@@ -124,76 +124,78 @@ struct AITurnMeterCoreTests {
   @Test("parseReleaseJson picks arm64 dmg and matching sha256 asset")
   func parseReleaseJsonPicksArm64DmgAndSha256() throws {
     let payload: [String: Any] = [
-      "tag_name": "v0.2.26",
-      "html_url": "https://github.com/shadow-qw/AI-Turn-Meter/releases/tag/v0.2.26",
-      "url": "https://api.github.com/repos/shadow-qw/AI-Turn-Meter/releases/987654",
+      "tag_name": "v0.3.2",
+      "html_url": "https://github.com/shadow-qw/wick/releases/tag/v0.3.2",
+      "url": "https://api.github.com/repos/shadow-qw/wick/releases/987654",
       "body": "- Fix SSE reconnect\n- Add SHA-256 check",
       "assets": [
         [
-          "name": "ai-turn-meter-0.2.26.tar.gz",
-          "browser_download_url": "https://example.com/ai-turn-meter-0.2.26.tar.gz",
+          "name": "ai-turn-meter-0.3.2.tar.gz",
+          "browser_download_url": "https://example.com/ai-turn-meter-0.3.2.tar.gz",
         ],
         [
-          "name": "AI-Turn-Meter-0.2.26-x86_64.dmg",
-          "browser_download_url": "https://example.com/AI-Turn-Meter-0.2.26-x86_64.dmg",
+          "name": "Wick-0.3.2-x86_64.dmg",
+          "browser_download_url": "https://example.com/Wick-0.3.2-x86_64.dmg",
         ],
         [
-          "name": "AI-Turn-Meter-0.2.26-arm64.dmg",
+          "name": "Wick-0.3.2-arm64.dmg",
           "size": 48_555_137,
-          "browser_download_url": "https://example.com/AI-Turn-Meter-0.2.26-arm64.dmg",
+          "browser_download_url": "https://example.com/Wick-0.3.2-arm64.dmg",
         ],
         [
-          "name": "AI-Turn-Meter-0.2.26-arm64.dmg.sha256",
-          "browser_download_url": "https://example.com/AI-Turn-Meter-0.2.26-arm64.dmg.sha256",
+          "name": "Wick-0.3.2-arm64.dmg.sha256",
+          "browser_download_url": "https://example.com/Wick-0.3.2-arm64.dmg.sha256",
         ],
       ],
     ]
     let data = try JSONSerialization.data(withJSONObject: payload)
-    let outcome = UpdateChecker.parseReleaseJson(data, currentVersion: "0.2.25")
+    let outcome = UpdateChecker.parseReleaseJson(data, currentVersion: "0.3.1")
     guard case .updateAvailable(let info) = outcome else {
       Issue.record("Expected .updateAvailable, got \(outcome)")
       return
     }
-    #expect(info.version == "0.2.26")
-    #expect(info.downloadUrl == "https://example.com/AI-Turn-Meter-0.2.26-arm64.dmg")
-    #expect(info.sha256Url == "https://example.com/AI-Turn-Meter-0.2.26-arm64.dmg.sha256")
+    #expect(info.version == "0.3.2")
+    #expect(info.downloadUrl == "https://example.com/Wick-0.3.2-arm64.dmg")
+    #expect(info.sha256Url == "https://example.com/Wick-0.3.2-arm64.dmg.sha256")
     #expect(info.notes == "- Fix SSE reconnect\n- Add SHA-256 check")
     #expect(info.assetSizeBytes == 48_555_137)
-    #expect(info.releasePageUrl == "https://github.com/shadow-qw/AI-Turn-Meter/releases/tag/v0.2.26")
+    #expect(info.releasePageUrl == "https://github.com/shadow-qw/wick/releases/tag/v0.3.2")
 
     let flatPayload: [String: Any] = [
-      "version": "0.2.27",
+      "version": "0.3.3",
       "url": "https://example.com/app.dmg",
     ]
     let flatData = try JSONSerialization.data(withJSONObject: flatPayload)
-    let flatOutcome = UpdateChecker.parseReleaseJson(flatData, currentVersion: "0.2.26")
-    guard case .updateAvailable(let flatInfo) = flatOutcome else {
+    let flatOutcome = UpdateChecker.parseReleaseJson(flatData, currentVersion: "0.3.2")
+    guard case .updateAvailable(let flatInfo) = outcomeOrFlat(flatOutcome) else {
       Issue.record("Expected .updateAvailable for flat feed, got \(flatOutcome)")
       return
     }
-    #expect(flatInfo.version == "0.2.27")
+    #expect(flatInfo.version == "0.3.3")
     #expect(flatInfo.downloadUrl == "https://example.com/app.dmg")
 
-    let upToDate = UpdateChecker.parseReleaseJson(data, currentVersion: "0.2.26")
-    #expect(upToDate == .upToDate(currentVersion: "0.2.26"))
+    let upToDate = UpdateChecker.parseReleaseJson(data, currentVersion: "0.3.2")
+    #expect(upToDate == .upToDate(currentVersion: "0.3.2"))
   }
+
+  private func outcomeOrFlat(_ o: UpdateCheckOutcome) -> UpdateCheckOutcome { o }
 
   @Test("parseSha256Checksum handles single-file and SHA256SUMS.txt and sha256Hex matches")
   func parseSha256ChecksumAndHashing() throws {
     let hashA = String(repeating: "a", count: 64)
     let hashB = String(repeating: "b", count: 64)
 
-    let singleLine = "\(hashA)  AI-Turn-Meter-0.2.26-arm64.dmg\n"
+    let singleLine = "\(hashA)  Wick-0.3.2-arm64.dmg\n"
     #expect(
-      UpdateChecker.parseSha256Checksum(from: singleLine, filename: "AI-Turn-Meter-0.2.26-arm64.dmg") == hashA
+      UpdateChecker.parseSha256Checksum(from: singleLine, filename: "Wick-0.3.2-arm64.dmg") == hashA
     )
 
     let sumsTxt = """
-    \(hashA)  ai-turn-meter-0.2.26.tar.gz
-    \(hashB) *AI-Turn-Meter-0.2.26-arm64.dmg
+    \(hashA)  ai-turn-meter-0.3.2.tar.gz
+    \(hashB) *Wick-0.3.2-arm64.dmg
     """
     #expect(
-      UpdateChecker.parseSha256Checksum(from: sumsTxt, filename: "AI-Turn-Meter-0.2.26-arm64.dmg") == hashB
+      UpdateChecker.parseSha256Checksum(from: sumsTxt, filename: "Wick-0.3.2-arm64.dmg") == hashB
     )
     #expect(
       UpdateChecker.parseSha256Checksum(from: hashA.uppercased(), filename: "anything.dmg") == hashA
@@ -1360,9 +1362,9 @@ struct AITurnMeterCoreTests {
     #expect(CookieUtils.hostMatches("claude.ai.evil.com", domain: "claude.ai") == false)
     #expect(CookieUtils.hostMatches("evil-cursor.com", domain: "cursor.com") == false)
 
-    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "../../etc/passwd", version: "../../1.0") == "AI-Turn-Meter-1.0.dmg")
-    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "bad", version: "../../../") == "AI-Turn-Meter-update.dmg")
-    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "AI-Turn-Meter-0.2.40-arm64.dmg", version: "0.2.40") == "AI-Turn-Meter-0.2.40-arm64.dmg")
+    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "../../etc/passwd", version: "../../1.0") == "Wick-1.0.dmg")
+    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "bad", version: "../../../") == "Wick-update.dmg")
+    #expect(CookieUtils.sanitizedDmgFilename(urlLastPathComponent: "Wick-0.3.2-arm64.dmg", version: "0.3.2") == "Wick-0.3.2-arm64.dmg")
 
     let httpPayload: [String: Any] = [
       "version": "9.9.9",

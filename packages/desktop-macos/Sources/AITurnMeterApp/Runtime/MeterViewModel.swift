@@ -93,7 +93,7 @@ final class MeterViewModel: ObservableObject {
     static let privacyMode = "aiTurnMeter.privacyMode"
   }
 
-  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.1"
+  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.2"
   @Published var daemonVersion: String? = nil
   @Published var updateFeedUrl: String? = nil
   @Published var daemonOnline: Bool = false
@@ -3590,7 +3590,7 @@ export default {
 
     if let ghApiUrl = UpdateChecker.githubApiLatestUrl(from: url) {
       var apiReq = URLRequest(url: ghApiUrl, timeoutInterval: 10)
-      apiReq.setValue("AI-Turn-Meter/\(curVersion)", forHTTPHeaderField: "User-Agent")
+      apiReq.setValue("Wick/\(curVersion)", forHTTPHeaderField: "User-Agent")
       apiReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
       URLSession.shared.dataTask(with: apiReq) { [weak self] data, resp, _ in
         DispatchQueue.main.async { [weak self] in
@@ -3625,7 +3625,7 @@ export default {
 
   private func checkUpdateFallback(url: URL, curVersion: String) {
     var req = URLRequest(url: url, timeoutInterval: 10)
-    req.setValue("AI-Turn-Meter/\(curVersion)", forHTTPHeaderField: "User-Agent")
+    req.setValue("Wick/\(curVersion)", forHTTPHeaderField: "User-Agent")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
     let trimmedPath = url.path.hasSuffix("/") && url.path.count > 1
       ? String(url.path.dropLast())
@@ -3689,7 +3689,7 @@ export default {
             return
           }
           if UpdateChecker.compareSemver(remoteVer, curVersion) > 0 {
-            let dlUrl = "\(repoPrefix)/releases/download/\(cleanTag)/AI-Turn-Meter-\(remoteVer)-arm64.dmg"
+            let dlUrl = "\(repoPrefix)/releases/download/\(cleanTag)/Wick-\(remoteVer)-arm64.dmg"
             let sha256Url = "\(dlUrl).sha256"
             self.availableUpdate = UpdateReleaseInfo(
               version: remoteVer,
@@ -3736,7 +3736,7 @@ export default {
   func openUpdateReleasePage() {
     let raw = availableUpdate?.releasePageUrl
       ?? updateFeedUrl
-      ?? "https://github.com/shadow-qw/AI-Turn-Meter/releases/latest"
+      ?? "https://github.com/shadow-qw/wick/releases/latest"
     if let url = URL(string: raw), url.scheme?.lowercased() == "https" {
       NSWorkspace.shared.open(url)
     }
@@ -3796,7 +3796,7 @@ export default {
     let downloader = UpdateDownloader(
       url: url,
       destinationUrl: dest,
-      userAgent: "AI-Turn-Meter/\(self.version)",
+      userAgent: "Wick/\(self.version)",
       onProgress: { [weak self] written, expected, speed in
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.updateStage == .downloading else { return }
@@ -3940,7 +3940,7 @@ export default {
       let sem = DispatchSemaphore(value: 0)
       var fetchedText: String? = nil
       var req = URLRequest(url: shaUrl, timeoutInterval: 10)
-      req.setValue("AI-Turn-Meter/\(info.version)", forHTTPHeaderField: "User-Agent")
+      req.setValue("Wick/\(info.version)", forHTTPHeaderField: "User-Agent")
       let task = session.dataTask(with: req) { data, resp, _ in
         if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
            let data = data {
@@ -4032,7 +4032,6 @@ export default {
     let fm = FileManager.default
     let stageDir = fm.temporaryDirectory.appendingPathComponent("ai-turn-meter-upd-\(UUID().uuidString)", isDirectory: true)
     let mntDir = stageDir.appendingPathComponent("mnt", isDirectory: true)
-    let stagedApp = stageDir.appendingPathComponent("AI Turn Meter.app", isDirectory: true)
 
     do {
       try fm.createDirectory(at: mntDir, withIntermediateDirectories: true)
@@ -4046,14 +4045,21 @@ export default {
       return "挂载镜像失败"
     }
 
-    let srcApp = mntDir.appendingPathComponent("AI Turn Meter.app", isDirectory: true)
-    let srcIsSymlink = (try? srcApp.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-    guard !srcIsSymlink,
-          fm.fileExists(atPath: srcApp.appendingPathComponent("Contents/MacOS/AITurnMeter").path) else {
+    var resolvedSrcApp: URL? = nil
+    for appName in ["Wick.app", "AI Turn Meter.app"] {
+      let candidate = mntDir.appendingPathComponent(appName, isDirectory: true)
+      let isSymlink = (try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+      if !isSymlink && fm.fileExists(atPath: candidate.appendingPathComponent("Contents/MacOS/AITurnMeter").path) {
+        resolvedSrcApp = candidate
+        break
+      }
+    }
+    guard let srcApp = resolvedSrcApp else {
       detachDmg(at: mntDir.path)
       try? fm.removeItem(at: stageDir)
       return "安装包内未找到有效应用文件"
     }
+    let stagedApp = stageDir.appendingPathComponent(srcApp.lastPathComponent, isDirectory: true)
 
     let copyRc = runSync("/usr/bin/ditto", [srcApp.path, stagedApp.path])
     detachDmg(at: mntDir.path)

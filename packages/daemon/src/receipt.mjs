@@ -235,8 +235,8 @@ export function renderReceiptAscii(
   const lines = [
     '================================================',
     `                  ${title}`,
-    `              AI TURN METER · ${subtitleTag}`,
-    '               由 AI Turn Meter 统计',
+    `                    WICK · ${subtitleTag}`,
+    '                  由 Wick 统计',
     '',
     padRow('单号', receipt.receiptNo || '-', W),
     padRow('日期', dateDisplay, W),
@@ -458,7 +458,7 @@ export function renderReceiptSvg(
     spacing: '2',
   });
   y += 20;
-  addText(totalW / 2, y, '由 AI Turn Meter 统计', { size: 10.5, fill: muted, anchor: 'middle', family: sans });
+  addText(totalW / 2, y, '由 Wick 统计', { size: 10.5, fill: muted, anchor: 'middle', family: sans });
   y += 24;
 
   const dateText =
@@ -593,7 +593,7 @@ export function renderReceiptSvg(
 
   // Section 6: Clean Centered Footer
   y += 24;
-  addText(totalW / 2, y, `${receipt.receiptNo || 'AI TURN METER'} · AI Turn Meter`, {
+  addText(totalW / 2, y, `${receipt.receiptNo || 'WICK'} · Wick`, {
     size: 10,
     fill: subtle,
     anchor: 'middle',
