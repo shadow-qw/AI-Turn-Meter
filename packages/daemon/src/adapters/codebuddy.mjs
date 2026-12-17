@@ -459,6 +459,27 @@ export class CodeBuddyAdapter {
     this.watchers = [];
     this.timer = null;
     this.backfillTimer = null;
+    this.pending = null;
+    this._stopped = false;
+    this.scanErrorCount = 0;
+    this.lastScanError = null;
+  }
+
+  /**
+   * scan() is synchronous: an unexpected throw (SQLite transient error, parser bug) inside a
+   * timer callback would escape as an uncaught exception and crash the daemon. All internal
+   * call sites go through this guard instead.
+   */
+  scanGuarded(opts) {
+    try {
+      const result = this.scan(opts);
+      this.lastScanError = null;
+      return result;
+    } catch (err) {
+      this.scanErrorCount += 1;
+      this.lastScanError = String(err?.message || err || 'scan failed').slice(0, 240);
+      return [];
+    }
   }
 
   findIdeSessions() {
@@ -680,10 +701,12 @@ export class CodeBuddyAdapter {
   }
 
   start() {
-    this.scan({ maxRecent: 25 });
+    this._stopped = false;
+    this.scanGuarded({ maxRecent: 25 });
     this.backfillTimer = setTimeout(() => {
       this.backfillTimer = null;
-      this.scan({ maxRecent: Infinity });
+      if (this._stopped) return;
+      this.scanGuarded({ maxRecent: Infinity });
     }, 250);
     this.backfillTimer.unref?.();
     for (const dir of [this.extDataDir, this.cliProjectsDir]) {
@@ -697,23 +720,37 @@ export class CodeBuddyAdapter {
       }
     }
     const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
-    this.timer = setInterval(() => this.scan({ maxRecent: 10 }), pollMs);
+    this.timer = setInterval(() => {
+      if (!this._stopped) this.scanGuarded({ maxRecent: 10 });
+    }, pollMs);
     this.timer.unref?.();
   }
 
   scheduleScan() {
-    if (this.pending) return;
+    if (this._stopped || this.pending) return;
     this.pending = setTimeout(() => {
       this.pending = null;
-      this.scan({ maxRecent: 10 });
+      if (this._stopped) return;
+      this.scanGuarded({ maxRecent: 10 });
     }, 150);
+    this.pending.unref?.();
   }
 
   stop() {
+    this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
-    if (this.timer) clearInterval(this.timer);
-    if (this.backfillTimer) clearTimeout(this.backfillTimer);
-    if (this.pending) clearTimeout(this.pending);
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.backfillTimer) {
+      clearTimeout(this.backfillTimer);
+      this.backfillTimer = null;
+    }
+    if (this.pending) {
+      clearTimeout(this.pending);
+      this.pending = null;
+    }
   }
 }

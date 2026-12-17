@@ -12,6 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,7 +45,7 @@ import {
   resetQuotaCacheForTests,
 } from '../packages/daemon/src/quota.mjs';
 import { renderReceiptAscii, renderReceiptSvg } from '../packages/daemon/src/receipt.mjs';
-import { createMeterServer } from '../packages/daemon/src/server.mjs';
+import { createMeterServer, installDaemonErrorGuards } from '../packages/daemon/src/server.mjs';
 import { TurnStore } from '../packages/daemon/src/store.mjs';
 
 function makeTmpDir(prefix = 'atm-core-fix-') {
@@ -994,7 +995,7 @@ test('store: creates idx_turns_tool_session_completed, caches recentSessions wit
     assert.equal(merged.record.replyPreview, 'Merged preview text');
     assert.ok(merged.record.estimatedCostUsd > 0, 'merged record cost must use preserved model');
 
-    // 3. recentSessions cache keyed by writeGeneration + 15s TTL -> 0 SQLite queries on warm getUsageSummary
+    // 3. recentSessions cache keyed by writeGeneration + 10min TTL safety rail -> 0 SQLite queries on warm getUsageSummary
     const u1 = store.getUsageSummary({ days: 7, nowMs });
     assert.equal(u1.cards.all.recentSessions.length, 1);
 
@@ -1005,19 +1006,26 @@ test('store: creates idx_turns_tool_session_completed, caches recentSessions wit
       return origPrepare(...args);
     };
     try {
-      // Warm hit within 15s -> 0 SQLite prepare calls even with fresh sessionTitles!
+      // Warm hit within 10min safety rail -> 0 SQLite prepare calls even with fresh sessionTitles!
       const titles = new Map([['sess-merge', { title: 'Fresh Cached Overlay', workspacePath: null, updatedAtMs: nowMs }]]);
       const u2 = store.getUsageSummary({ days: 7, nowMs: nowMs + 5_000, sessionTitles: titles });
       assert.equal(prepareCount, 0, 'warm getUsageSummary must execute 0 SQLite queries for cached base + recentSessions');
       assert.equal(u2.cards.antigravity.recentSessions[0].title, 'Fresh Cached Overlay');
 
-      // Past 15s TTL -> refreshes recentSessions from SQLite
-      store.getRecentSessions({ limit: 5, nowMs: nowMs + 20_000 });
-      assert.ok(prepareCount > 0, 'recentSessions cache must expire after 15s TTL');
+      // Well past the old 15s TTL but within the 10min safety rail -> still a cache hit:
+      // base items depend only on turns rows (writeGeneration) and parent edges (parentEdgeSig),
+      // so usage polls arriving every 30-45s must not recompute the grouping scan every time.
+      prepareCount = 0;
+      store.getRecentSessions({ limit: 5, nowMs: nowMs + 120_000 });
+      assert.equal(prepareCount, 0, 'recentSessions cache must survive beyond 15s within the 10min safety rail');
+
+      // Past the 10min safety rail -> refreshes recentSessions from SQLite
+      store.getRecentSessions({ limit: 5, nowMs: nowMs + 601_000 });
+      assert.ok(prepareCount > 0, 'recentSessions cache must expire after the 10min safety rail');
 
       // Write invalidation immediately clears cache
       prepareCount = 0;
-      store.getRecentSessions({ limit: 5, nowMs: nowMs + 21_000 });
+      store.getRecentSessions({ limit: 5, nowMs: nowMs + 602_000 });
       assert.equal(prepareCount, 0, 'recentSessions should hit cache again right after refresh');
     } finally {
       store.db.prepare = origPrepare;
@@ -1037,6 +1045,276 @@ test('store: creates idx_turns_tool_session_completed, caches recentSessions wit
     assert.equal(afterWrite.length, 2, 'writeGeneration bump must invalidate recentSessions cache');
   } finally {
     store.close();
+  }
+});
+
+test('store: getRecentTurns/getTurnsByUid are memoized per writeGeneration and invalidated on writes', () => {
+  const store = new TurnStore(':memory:');
+  try {
+    const nowMs = Date.UTC(2026, 10, 23, 14, 0, 0);
+    for (let i = 0; i < 5; i += 1) {
+      store.upsertTurn({
+        turnUid: `claude:sess-c1:turn-${i}`,
+        tool: 'claude',
+        host: 'claude-code',
+        sessionId: 'sess-c1',
+        turnId: `turn-${i}`,
+        model: 'claude-opus-4-6',
+        completedAtMs: nowMs - i * 1000,
+        totalInputTokens: 1000 + i,
+        uncachedInputTokens: 500,
+        cacheReadTokens: 500,
+        cacheWriteTokens: 0,
+        outputTokens: 100,
+        callCount: 1,
+        tpsMethod: 'e2e',
+      });
+    }
+
+    let prepareCount = 0;
+    const origPrepare = store.db.prepare.bind(store.db);
+    store.db.prepare = (...args) => {
+      prepareCount += 1;
+      return origPrepare(...args);
+    };
+    try {
+      const first = store.getRecentTurns(60, 'claude');
+      assert.equal(first.length, 5);
+      const prepareAfterFirst = prepareCount;
+      assert.ok(prepareAfterFirst > 0, 'cold read must hit SQLite');
+
+      // Warm hit: same params within the same write generation -> zero SQLite work,
+      // identical object references (consumers only serialize the rows).
+      prepareCount = 0;
+      const second = store.getRecentTurns(60, 'claude');
+      assert.equal(prepareCount, 0, 'warm getRecentTurns must not touch SQLite');
+      assert.equal(second, first, 'warm hit returns the memoized array');
+
+      // A different param shape is a different cache entry.
+      prepareCount = 0;
+      store.getRecentTurns(60, 'claude', { excludeHosts: ['x'] });
+      assert.ok(prepareCount > 0, 'distinct excludeHosts must miss the cache');
+
+      // getTurnsByUid memoizes too.
+      prepareCount = 0;
+      const uids = first.map((t) => t.turnUid);
+      const byUid1 = store.getTurnsByUid(uids);
+      assert.ok(prepareCount > 0, 'cold getTurnsByUid must hit SQLite');
+      assert.equal(byUid1.length, 5);
+      prepareCount = 0;
+      const byUid2 = store.getTurnsByUid(uids);
+      assert.equal(prepareCount, 0, 'warm getTurnsByUid must not touch SQLite');
+      assert.equal(byUid2, byUid1);
+    } finally {
+      store.db.prepare = origPrepare;
+    }
+
+    // A write invalidates both caches.
+    store.upsertTurn({
+      turnUid: 'claude:sess-c1:turn-9',
+      tool: 'claude',
+      host: 'claude-code',
+      sessionId: 'sess-c1',
+      turnId: 'turn-9',
+      model: 'claude-opus-4-6',
+      completedAtMs: nowMs + 1000,
+      totalInputTokens: 1000,
+      uncachedInputTokens: 500,
+      cacheReadTokens: 500,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+      callCount: 1,
+      tpsMethod: 'e2e',
+    });
+    let prepareCount2 = 0;
+    const origPrepare2 = store.db.prepare.bind(store.db);
+    store.db.prepare = (...args) => {
+      prepareCount2 += 1;
+      return origPrepare2(...args);
+    };
+    try {
+      const third = store.getRecentTurns(60, 'claude');
+      assert.ok(prepareCount2 > 0, 'post-write read must requery SQLite');
+      assert.equal(third.length, 6, 'write invalidation must surface the new turn');
+
+      prepareCount2 = 0;
+      const byUidAfter = store.getTurnsByUid(third.slice(0, 5).map((t) => t.turnUid));
+      assert.ok(prepareCount2 > 0, 'post-write getTurnsByUid must requery SQLite');
+      assert.equal(byUidAfter.length, 5);
+    } finally {
+      store.db.prepare = origPrepare2;
+    }
+
+    // upsertTurnsBatch({ enrichChanged: true }) must NOT pollute _turnsByUidCache.
+    const batchRes = store.upsertTurnsBatch(
+      [
+        {
+          turnUid: 'claude:sess-c1:turn-10',
+          tool: 'claude',
+          host: 'claude-code',
+          sessionId: 'sess-c1',
+          turnId: 'turn-10',
+          model: 'claude-opus-4-6',
+          completedAtMs: nowMs + 2000,
+          totalInputTokens: 1000,
+          uncachedInputTokens: 500,
+          cacheReadTokens: 500,
+          cacheWriteTokens: 0,
+          outputTokens: 100,
+          callCount: 1,
+          tpsMethod: 'e2e',
+        },
+      ],
+      { enrichChanged: true }
+    );
+    assert.equal(batchRes.changedRecords.length, 1);
+    let prepareCountBatch = 0;
+    const origPrepareBatch = store.db.prepare.bind(store.db);
+    store.db.prepare = (...args) => {
+      prepareCountBatch += 1;
+      return origPrepareBatch(...args);
+    };
+    try {
+      const fetchedAfterBatch = store.getTurnsByUid(['claude:sess-c1:turn-10']);
+      assert.equal(fetchedAfterBatch.length, 1);
+      assert.ok(prepareCountBatch > 0, 'upsertTurnsBatch must not pre-populate _turnsByUidCache');
+    } finally {
+      store.db.prepare = origPrepareBatch;
+    }
+
+    // A no-change upsert (identical row) must NOT invalidate: writeGeneration only bumps
+    // when rows actually change, otherwise polling reads would never stay warm.
+    const genBefore = store.writeGeneration;
+    const dup = store.upsertTurn({
+      turnUid: 'claude:sess-c1:turn-9',
+      tool: 'claude',
+      host: 'claude-code',
+      sessionId: 'sess-c1',
+      turnId: 'turn-9',
+      model: 'claude-opus-4-6',
+      completedAtMs: nowMs + 1000,
+      totalInputTokens: 1000,
+      uncachedInputTokens: 500,
+      cacheReadTokens: 500,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+      callCount: 1,
+      tpsMethod: 'e2e',
+    });
+    assert.equal(dup.changed, false);
+    assert.equal(store.writeGeneration, genBefore, 'no-change upsert must not bump writeGeneration');
+
+    // _recentTurnsCache uses LRU eviction (hot key refreshed mid-way survives 32 distinct misses).
+    const hot = store.getRecentTurns(1, 'claude');
+    for (let lim = 2; lim <= 18; lim += 1) store.getRecentTurns(lim, 'claude');
+    const hotMid = store.getRecentTurns(1, 'claude');
+    assert.equal(hotMid, hot);
+    for (let lim = 19; lim <= 34; lim += 1) store.getRecentTurns(lim, 'claude');
+    let prepareCountLru = 0;
+    const origPrepareLru = store.db.prepare.bind(store.db);
+    store.db.prepare = (...args) => {
+      prepareCountLru += 1;
+      return origPrepareLru(...args);
+    };
+    try {
+      const hotAfter = store.getRecentTurns(1, 'claude');
+      assert.equal(prepareCountLru, 0, 'refreshed hot key must survive LRU eviction');
+      assert.equal(hotAfter, hot);
+
+      prepareCountLru = 0;
+      store.getRecentTurns(2, 'claude');
+      assert.ok(prepareCountLru > 0, 'untouched older key must be evicted by LRU');
+    } finally {
+      store.db.prepare = origPrepareLru;
+    }
+  } finally {
+    store.close();
+  }
+
+  // Results exceeding 200 rows (e.g. getTurnsForSession with limit=-1) must not be cached.
+  const largeStore = new TurnStore(':memory:');
+  try {
+    const nowMs = Date.UTC(2026, 10, 23, 14, 0, 0);
+    const bulk = [];
+    for (let i = 0; i < 205; i += 1) {
+      bulk.push({
+        turnUid: `claude:sess-big:turn-${i}`,
+        tool: 'claude',
+        host: 'claude-code',
+        sessionId: 'sess-big',
+        turnId: `turn-${i}`,
+        model: 'claude-opus-4-6',
+        completedAtMs: nowMs - i * 1000,
+        totalInputTokens: 1000,
+        uncachedInputTokens: 500,
+        cacheReadTokens: 500,
+        cacheWriteTokens: 0,
+        outputTokens: 100,
+        callCount: 1,
+        tpsMethod: 'e2e',
+      });
+    }
+    largeStore.upsertTurnsBatch(bulk);
+    let largePrep = 0;
+    const origLargePrep = largeStore.db.prepare.bind(largeStore.db);
+    largeStore.db.prepare = (...args) => {
+      largePrep += 1;
+      return origLargePrep(...args);
+    };
+    try {
+      const r1 = largeStore.getRecentTurns(-1, 'claude');
+      assert.equal(r1.length, 205);
+      assert.equal(largeStore._recentTurnsCache.size, 0, 'oversized >200 row result must not be cached');
+      largePrep = 0;
+      const r2 = largeStore.getRecentTurns(-1, 'claude');
+      assert.equal(r2.length, 205);
+      assert.ok(largePrep > 0, 'uncached >200 row query must requery SQLite');
+    } finally {
+      largeStore.db.prepare = origLargePrep;
+    }
+  } finally {
+    largeStore.close();
+  }
+});
+
+test('server: installDaemonErrorGuards deduplicates/rate-limits unhandledRejection and triggers onFatal once on uncaughtException', () => {
+  const proc = new EventEmitter();
+  const logs = [];
+  let fatalCalls = 0;
+  let fakeNow = 1000;
+  const uninstall = installDaemonErrorGuards({
+    proc,
+    ts: () => '2026-12-17T00:00:00.000Z',
+    logError: (msg) => logs.push(msg),
+    onFatal: () => {
+      fatalCalls += 1;
+    },
+    windowMs: 60_000,
+    maxRejectionsPerWindow: 2,
+    nowFn: () => fakeNow,
+  });
+  try {
+    proc.emit('unhandledRejection', new Error('dup-error'));
+    proc.emit('unhandledRejection', new Error('dup-error'));
+    proc.emit('unhandledRejection', new Error('second-error'));
+    proc.emit('unhandledRejection', new Error('third-error-over-cap'));
+    assert.equal(logs.length, 2, 'must dedupe identical error and enforce maxRejectionsPerWindow');
+    assert.match(logs[0], /dup-error/);
+    assert.match(logs[1], /second-error/);
+
+    fakeNow += 60_001;
+    proc.emit('unhandledRejection', new Error('after-window'));
+    assert.equal(logs.length, 4, 'new window emits suppressed summary plus new rejection');
+    assert.match(logs[2], /suppressed 2 duplicate\/excess/);
+    assert.match(logs[3], /after-window/);
+
+    proc.emit('uncaughtException', new Error('fatal-one'));
+    proc.emit('uncaughtException', new Error('fatal-two'));
+    assert.equal(fatalCalls, 1, 'onFatal must be called at most once');
+    assert.equal(logs.length, 5);
+    assert.match(logs[4], /uncaughtException \(exiting\):.*fatal-one/);
+  } finally {
+    uninstall();
   }
 });
 

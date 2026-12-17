@@ -13,7 +13,7 @@ if (
 ) {
   const child = spawn(
     process.execPath,
-    ['--experimental-sqlite', ...process.execArgv, ...process.argv.slice(1)],
+    ['--experimental-sqlite', '--disable-warning=ExperimentalWarning', ...process.execArgv, ...process.argv.slice(1)],
     {
       stdio: 'inherit',
       env: { ...process.env, AI_TURN_METER_SQLITE_REEXEC: '1' },
@@ -37,7 +37,7 @@ if (
     process.exit(code ?? 1);
   });
 } else {
-  const { createMeterServer } = await import('../src/server.mjs');
+  const { createMeterServer, installDaemonErrorGuards } = await import('../src/server.mjs');
 
   const args = new Set(process.argv.slice(2));
   const portArg = process.argv.find((a) => a.startsWith('--port='));
@@ -50,7 +50,8 @@ if (
   const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 47831;
 
   const ts = () => new Date().toISOString();
-  const jsonMode = args.has('--once') && args.has('--json');
+  const onceMode = args.has('--once');
+  const jsonMode = onceMode && args.has('--json');
   const logLine = jsonMode ? console.error : console.log;
 
   // Cap launchd-managed stdout/stderr logs: they are opened in append mode, so
@@ -80,7 +81,13 @@ if (
     logLine(`[ai-turn-meter] mem rss=${Math.round(mem.rss / 1048576)}MB heap=${Math.round(mem.heapUsed / 1048576)}MB ext=${Math.round(mem.external / 1048576)}MB`);
   }, 15 * 60 * 1000).unref();
 
-  const meter = createMeterServer({ port, pricingFeed: true });
+  let meter;
+  try {
+    meter = createMeterServer({ port, pricingFeed: true });
+  } catch (err) {
+    console.error(`[${ts()}] [ai-turn-meter] failed to initialize daemon: ${err?.stack || err}`);
+    process.exit(1);
+  }
 
   let fatalHandled = false;
   function handleServerError(err) {
@@ -102,14 +109,16 @@ if (
   meter.server.on('error', handleServerError);
 
   let shuttingDown = false;
-  async function shutdown(sig) {
+  async function shutdown(sig, exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
+    const forceExitTimer = setTimeout(() => process.exit(exitCode || 1), 2000);
+    forceExitTimer.unref?.();
     logLine(`[${ts()}] [ai-turn-meter] received ${sig}, shutting down daemon (pid ${process.pid})...`);
     try {
       await meter.stop();
       logLine(`[${ts()}] [ai-turn-meter] daemon stopped cleanly.`);
-      process.exit(0);
+      process.exit(exitCode);
     } catch (err) {
       console.error(`[${ts()}] [ai-turn-meter] error during shutdown: ${err?.message || err}`);
       process.exit(1);
@@ -128,13 +137,33 @@ if (
     handleServerError(err);
   }
 
-  logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
-
-  if (args.has('--once')) {
-    const state = meter.store.getState(5);
-    console.log(JSON.stringify(state, null, 2));
-    await meter.stop();
-    logLine(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
-    process.exit(0);
+  if (onceMode) {
+    logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
+    try {
+      const state = meter.store.getState(5);
+      console.log(JSON.stringify(state, null, 2));
+      await meter.stop();
+      logLine(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
+      process.exit(0);
+    } catch (err) {
+      console.error(`[${ts()}] [ai-turn-meter] daemon --once failed: ${err?.stack || err}`);
+      const forceExitTimer = setTimeout(() => process.exit(1), 2000);
+      forceExitTimer.unref?.();
+      try {
+        await meter.stop();
+      } catch {}
+      process.exit(1);
+    }
+  } else {
+    installDaemonErrorGuards({
+      ts,
+      onFatal: () => {
+        if (shuttingDown) {
+          process.exit(1);
+        }
+        shutdown('uncaughtException', 1);
+      },
+    });
+    logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
   }
 }

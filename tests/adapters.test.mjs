@@ -3340,3 +3340,66 @@ test('Injected runtime mounts pills on all completed Antigravity turns without d
   assert.match(popFallbackText, /302k tok · 200 tok\/s/);
   assert.doesNotMatch(popFallbackText, /2次|4次/);
 });
+
+test('scanGuarded absorbs synchronous scan failures instead of crashing the daemon', async () => {
+  const { ClaudeCodeAdapter } = await import('../packages/daemon/src/adapters/claude-code.mjs');
+  const { CodeBuddyAdapter } = await import('../packages/daemon/src/adapters/codebuddy.mjs');
+
+  const tmpDirs = [];
+  const makeTmp = (prefix) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tmpDirs.push(dir);
+    return dir;
+  };
+
+  try {
+    for (const makeAdapter of [
+      () => new ClaudeCodeAdapter({ store: new TurnStore(':memory:'), onTurns: null, claudeRoot: join(makeTmp('atm-cl-'), 'root') }),
+      () => new CodeBuddyAdapter({ store: new TurnStore(':memory:'), onTurns: null, extDataDir: join(makeTmp('atm-cb-'), 'ext'), cliProjectsDir: join(makeTmp('atm-cb2-'), 'cli') }),
+    ]) {
+      const adapter = makeAdapter();
+      try {
+        const origScan = adapter.scan.bind(adapter);
+        adapter.scan = () => { throw new Error('simulated sqlite transient failure'); };
+        const before = adapter.scanErrorCount;
+        const result = adapter.scanGuarded({ maxRecentFiles: 1 });
+        assert.deepEqual(result, [], 'scanGuarded must swallow scan exceptions');
+        assert.equal(adapter.scanErrorCount, before + 1);
+        assert.match(adapter.lastScanError, /simulated sqlite transient failure/);
+
+        // Subsequent successful scan clears lastScanError.
+        adapter.scan = origScan;
+        const recovered = adapter.scanGuarded({ maxRecentFiles: 1 });
+        assert.deepEqual(recovered, []);
+        assert.equal(adapter.lastScanError, null);
+
+        // start() arms timers; stop() cancels them and suppresses post-stop scheduleScan(); start() recovers.
+        adapter.start();
+        assert.ok(adapter.timer, 'start() must arm polling timer');
+        assert.ok(adapter.backfillTimer, 'start() must arm backfillTimer');
+        adapter.stop();
+        assert.equal(adapter.timer, null, 'stop() must clear polling timer');
+        assert.equal(adapter.backfillTimer, null, 'stop() must clear backfillTimer');
+        assert.equal(adapter.pending, null, 'stop() must clear pending timer');
+
+        adapter.scheduleScan();
+        assert.equal(adapter.pending, null, 'scheduleScan must be a no-op once stopped');
+
+        adapter.start();
+        assert.ok(adapter.timer, 'restart via start() must re-arm polling timer');
+        adapter.stop();
+      } finally {
+        try {
+          adapter.stop();
+        } catch {}
+        try {
+          adapter.store?.close?.();
+        } catch {}
+      }
+    }
+  } finally {
+    for (const dir of tmpDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

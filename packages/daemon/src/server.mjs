@@ -1733,13 +1733,13 @@ export function createMeterServer({
                   codexAdapter.scan({ maxRecentFiles: 12 }).catch(() => {});
                 }
                 if (becameEnabled('claude')) {
-                  try { claudeCodeAdapter.scan({ maxRecentFiles: 12 }); } catch {}
+                  claudeCodeAdapter.scanGuarded({ maxRecentFiles: 12 });
                 }
                 if (becameEnabled('antigravity')) {
                   antigravityAdapter.scan({ maxRecentFiles: 8 }).catch(() => {});
                 }
                 if (becameEnabled('codebuddy')) {
-                  try { codeBuddyAdapter.scan({ maxRecent: 10 }); } catch {}
+                  codeBuddyAdapter.scanGuarded({ maxRecent: 10 });
                 }
                 if (becameEnabled('devin')) {
                   devinAdapter.scan({ maxRecentSessions: 20 }).catch(() => {});
@@ -1853,8 +1853,10 @@ export function createMeterServer({
       await antigravityAdapter.start();
       codeBuddyAdapter.start();
       spoolTimer = setInterval(() => {
-        const drained = drainCursorSpoolIfEnabled();
-        if (drained.length > 0) onTurnsChanged(drained);
+        try {
+          const drained = drainCursorSpoolIfEnabled();
+          if (drained.length > 0) onTurnsChanged(drained);
+        } catch {}
       }, 2500);
       spoolTimer.unref?.();
     }
@@ -1930,5 +1932,78 @@ export function createMeterServer({
     antigravityAdapter,
     codeBuddyAdapter,
     triggerCursorHistorySync,
+  };
+}
+
+/**
+ * Install process-level uncaughtException / unhandledRejection guards for long-lived daemons.
+ * - `uncaughtException` logs once and triggers `onFatal` (never keeps a possibly corrupted process alive).
+ * - `unhandledRejection` deduplicates and rate-limits log lines per time window so daemon.err.log
+ *   cannot grow unbounded on repeating timer/network errors.
+ */
+export function installDaemonErrorGuards({
+  proc = process,
+  ts = () => new Date().toISOString(),
+  logError = (...a) => console.error(...a),
+  onFatal = () => proc.exit(1),
+  windowMs = 60_000,
+  maxRejectionsPerWindow = 20,
+  nowFn = () => Date.now(),
+} = {}) {
+  let fatalTriggered = false;
+  let windowStartMs = 0;
+  let loggedInWindow = 0;
+  let suppressedInWindow = 0;
+  const seenKeys = new Set();
+
+  const onUncaughtException = (err) => {
+    if (fatalTriggered) return;
+    fatalTriggered = true;
+    try {
+      logError(`[${ts()}] [ai-turn-meter] uncaughtException (exiting): ${err?.stack || err}`);
+    } catch {}
+    try {
+      onFatal(err);
+    } catch {
+      try {
+        proc.exit(1);
+      } catch {}
+    }
+  };
+
+  const onUnhandledRejection = (reason) => {
+    const now = nowFn();
+    if (windowStartMs === 0 || now - windowStartMs >= windowMs) {
+      if (suppressedInWindow > 0) {
+        try {
+          logError(
+            `[${ts()}] [ai-turn-meter] suppressed ${suppressedInWindow} duplicate/excess unhandledRejection log(s) in previous ${Math.round(windowMs / 1000)}s`
+          );
+        } catch {}
+      }
+      windowStartMs = now;
+      loggedInWindow = 0;
+      suppressedInWindow = 0;
+      seenKeys.clear();
+    }
+    const text = String(reason?.stack || reason || 'unknown rejection');
+    const key = text.split('\n')[0].slice(0, 200);
+    if (seenKeys.has(key) || loggedInWindow >= maxRejectionsPerWindow) {
+      suppressedInWindow += 1;
+      return;
+    }
+    seenKeys.add(key);
+    loggedInWindow += 1;
+    try {
+      logError(`[${ts()}] [ai-turn-meter] unhandledRejection (daemon kept alive): ${text}`);
+    } catch {}
+  };
+
+  proc.on('uncaughtException', onUncaughtException);
+  proc.on('unhandledRejection', onUnhandledRejection);
+
+  return () => {
+    proc.off('uncaughtException', onUncaughtException);
+    proc.off('unhandledRejection', onUnhandledRejection);
   };
 }

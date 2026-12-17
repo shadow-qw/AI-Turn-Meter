@@ -1342,6 +1342,26 @@ export class ClaudeCodeAdapter {
     this.backfillTimer = null;
     this.pending = null;
     this.readFileCallsForTests = 0;
+    this._stopped = false;
+    this.scanErrorCount = 0;
+    this.lastScanError = null;
+  }
+
+  /**
+   * scan() is synchronous: an unexpected throw (SQLite transient error, parser bug) inside a
+   * timer callback would escape as an uncaught exception and crash the daemon. All internal
+   * call sites go through this guard instead.
+   */
+  scanGuarded(opts) {
+    try {
+      const result = this.scan(opts);
+      this.lastScanError = null;
+      return result;
+    } catch (err) {
+      this.scanErrorCount += 1;
+      this.lastScanError = String(err?.message || err || 'scan failed').slice(0, 240);
+      return [];
+    }
   }
 
   _listSessionFilesInRoot({ projectsDir, host, tool }) {
@@ -1630,10 +1650,12 @@ export class ClaudeCodeAdapter {
   }
 
   start() {
-    this.scan({ maxRecentFiles: this.store.ingestResetPending ? Infinity : 24 });
+    this._stopped = false;
+    this.scanGuarded({ maxRecentFiles: this.store.ingestResetPending ? Infinity : 24 });
     this.backfillTimer = setTimeout(() => {
       this.backfillTimer = null;
-      this.scan({ maxRecentFiles: Infinity });
+      if (this._stopped) return;
+      this.scanGuarded({ maxRecentFiles: Infinity });
     }, 200);
     this.backfillTimer.unref?.();
 
@@ -1653,20 +1675,24 @@ export class ClaudeCodeAdapter {
     }
 
     const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
-    this.timer = setInterval(() => this.scan({ maxRecentFiles: 12 }), pollMs);
+    this.timer = setInterval(() => {
+      if (!this._stopped) this.scanGuarded({ maxRecentFiles: 12 });
+    }, pollMs);
     this.timer.unref?.();
   }
 
   scheduleScan() {
-    if (this.pending) return;
+    if (this._stopped || this.pending) return;
     this.pending = setTimeout(() => {
       this.pending = null;
-      this.scan({ maxRecentFiles: 12 });
+      if (this._stopped) return;
+      this.scanGuarded({ maxRecentFiles: 12 });
     }, 150);
     this.pending.unref?.();
   }
 
   stop() {
+    this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
     if (this.timer) {

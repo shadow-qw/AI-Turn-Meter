@@ -789,7 +789,7 @@ export function installCliLink({
       const wrapper = `#!/bin/sh
 export AI_TURN_METER_NODE_BIN=${quoteShellArg(nodeBin)}
 export AI_TURN_METER_STABLE_ROOT=${quoteShellArg(root)}
-exec ${quoteShellArg(nodeBin)}${sqliteFlag} ${quoteShellArg(cliSrc)} "$@"
+exec ${quoteShellArg(nodeBin)}${sqliteFlag} --disable-warning=ExperimentalWarning ${quoteShellArg(cliSrc)} "$@"
 `;
       writeFileSync(cliDst, wrapper, { mode: 0o755 });
     }
@@ -828,6 +828,9 @@ export function buildLaunchAgentPlist({
   const sqliteArg = needsExperimentalSqliteFlag(nodeVersion || detectNodeVersion(nodeBin))
     ? `\n    <string>--experimental-sqlite</string>`
     : '';
+  // node:sqlite is still experimental in every supported runtime and would otherwise spam
+  // daemon.err.log twice per (re)start. --disable-warning exists on all Node >= 21.3.
+  const suppressWarningsArg = `\n    <string>--disable-warning=ExperimentalWarning</string>`;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -837,7 +840,7 @@ export function buildLaunchAgentPlist({
   <string>${LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${xmlEscape(nodeBin)}</string>${sqliteArg}
+    <string>${xmlEscape(nodeBin)}</string>${sqliteArg}${suppressWarningsArg}
     <string>${xmlEscape(daemonBin)}</string>
   </array>
   <key>EnvironmentVariables</key>

@@ -26,6 +26,14 @@ function buildEnabledToolsKey(enabledTools) {
     .join(',');
 }
 
+function getBoundedCache(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
 function setBoundedCache(map, key, val, maxSize = 16) {
   if (map.has(key)) map.delete(key);
   while (map.size >= maxSize) {
@@ -69,7 +77,11 @@ const CARD_WINDOW_TITLES = ['当前窗口', '上一窗口', '2 个窗口前', '3
 const CARD_TOOL_KEYS = ['codex', 'claude', 'cursor', 'antigravity', 'codebuddy', 'devin'];
 const UNBOUND_WORKSPACE_LABEL = '未关联工作区';
 const ACTIVE_SESSION_WINDOW_MS = 90_000;
-const RECENT_SESSIONS_CACHE_TTL_MS = 15_000;
+const RECENT_SESSIONS_CACHE_TTL_MS = 600_000;
+const RECENT_TURNS_CACHE_MAX_ENTRIES = 32;
+const RECENT_TURNS_CACHE_MAX_ROWS = 200;
+const TURNS_BY_UID_CACHE_MAX_ENTRIES = 16;
+const TURNS_BY_UID_CACHE_MAX_ROWS = 500;
 
 /**
  * Revision of what the session-file adapters extract per turn. Bump it whenever a parser starts
@@ -808,6 +820,8 @@ export class TurnStore {
     this._receiptCache = new Map();
     this._recentSessionsCache = new Map();
     this._stateCache = new Map();
+    this._recentTurnsCache = new Map();
+    this._turnsByUidCache = new Map();
 
     this.upsertStmt = this.db.prepare(`
       INSERT INTO turns (
@@ -1046,6 +1060,8 @@ export class TurnStore {
     this.writeGeneration += 1;
     this._recentSessionsCache.clear();
     this._stateCache.clear();
+    this._recentTurnsCache.clear();
+    this._turnsByUidCache.clear();
   }
 
   _recordSqliteOperation(name, startedAt, { rows = null, error = null, work = true } = {}) {
@@ -1559,7 +1575,7 @@ export class TurnStore {
     }
 
     const changedRecords =
-      enrichChanged && changedUids.length > 0 ? this._getTurnsByUidInternal(changedUids) : [];
+      enrichChanged && changedUids.length > 0 ? this._getTurnsByUidInternal(changedUids, { cache: false }) : [];
     return { changedCount, changedRecords, total: rawTurns.length };
   }
 
@@ -2094,6 +2110,19 @@ export class TurnStore {
     const excluded = Array.isArray(excludeHosts)
       ? excludeHosts.filter((h) => typeof h === 'string' && h.length > 0)
       : [];
+    // Reads vastly outnumber writes (CDP pushes poll every few seconds per tool), so results
+    // are memoized per write generation. Consumers only serialize the rows, never mutate them.
+    const cacheKey = JSON.stringify([
+      this.writeGeneration,
+      this.getPricingVersionTag(),
+      limit,
+      tool || null,
+      sessionId || null,
+      [...excluded].sort(),
+      includeAutomation === true,
+    ]);
+    const cached = getBoundedCache(this._recentTurnsCache, cacheKey);
+    if (cached) return cached;
     const clauses = [];
     const params = [];
     if (tool) {
@@ -2115,7 +2144,11 @@ export class TurnStore {
     const rows = this.db
       .prepare(`SELECT * FROM turns ${whereSql} ORDER BY completed_at_ms DESC LIMIT ?`)
       .all(...params, limit);
-    return this.batchEnrichRows(rows);
+    const enriched = this.batchEnrichRows(rows);
+    if (enriched.length <= RECENT_TURNS_CACHE_MAX_ROWS) {
+      setBoundedCache(this._recentTurnsCache, cacheKey, enriched, RECENT_TURNS_CACHE_MAX_ENTRIES);
+    }
+    return enriched;
   }
 
   searchTurns(...args) {
@@ -2195,16 +2228,26 @@ export class TurnStore {
     };
   }
 
-  getTurnsByUid(...args) {
+  getTurnsByUid(turnUids) {
     return this._measureSqliteOperation(
       'getTurnsByUid',
-      () => this._getTurnsByUidInternal(...args),
+      () => this._getTurnsByUidInternal(turnUids),
       (result) => ({ rows: Array.isArray(result) ? result.length : 0 })
     );
   }
 
-  _getTurnsByUidInternal(turnUids) {
+  _getTurnsByUidInternal(turnUids, { cache = true } = {}) {
     if (!Array.isArray(turnUids) || turnUids.length === 0) return [];
+    // Same write-generation memoization as getRecentTurns: CDP pushes re-fetch the same uid
+    // list every few seconds while the underlying rows rarely change.
+    const useCache = cache !== false && turnUids.length <= TURNS_BY_UID_CACHE_MAX_ROWS;
+    const cacheKey = useCache
+      ? JSON.stringify([this.writeGeneration, this.getPricingVersionTag(), turnUids])
+      : null;
+    if (useCache) {
+      const cached = getBoundedCache(this._turnsByUidCache, cacheKey);
+      if (cached) return cached;
+    }
     const rowByUid = new Map();
     const chunkSize = 500;
     for (let i = 0; i < turnUids.length; i += chunkSize) {
@@ -2217,7 +2260,11 @@ export class TurnStore {
       for (const r of rows) rowByUid.set(r.turn_uid, r);
     }
     const orderedRows = turnUids.map((uid) => rowByUid.get(uid)).filter(Boolean);
-    return this.batchEnrichRows(orderedRows);
+    const enriched = this.batchEnrichRows(orderedRows);
+    if (useCache && enriched.length <= TURNS_BY_UID_CACHE_MAX_ROWS) {
+      setBoundedCache(this._turnsByUidCache, cacheKey, enriched, TURNS_BY_UID_CACHE_MAX_ENTRIES);
+    }
+    return enriched;
   }
 
   /**
@@ -2281,7 +2328,6 @@ export class TurnStore {
 
     const pricingVer = this.getPricingVersionTag();
     const cacheKey = `${this.writeGeneration}|${pricingVer}|${effectiveTool || ''}|${resolvedLimit}|${disabledTools.join(',')}|${parentEdgeSig}`;
-    const nowWallMs = Date.now();
 
     const applyOverlay = (baseItems) => {
       return baseItems.map((item) => {
@@ -2325,9 +2371,13 @@ export class TurnStore {
     };
 
     const cached = this._recentSessionsCache.get(cacheKey);
+    // Base items derive only from turns rows and parent edges — both already covered by the
+    // writeGeneration / parentEdgeSig key parts — while the time-dependent bits (isActive,
+    // titles) are re-applied per call in applyOverlay. The TTL is a safety rail against
+    // invalidation bugs, not a correctness requirement, so it can be generous: usage polls
+    // arrive every 30-45s and a 15s TTL was guaranteeing a miss on every single call.
     if (
       cached &&
-      nowWallMs - cached.cachedAtMs < RECENT_SESSIONS_CACHE_TTL_MS &&
       Math.abs(nowMs - cached.nowMs) < RECENT_SESSIONS_CACHE_TTL_MS
     ) {
       return applyOverlay(cached.items);
@@ -2360,7 +2410,7 @@ export class TurnStore {
       .all(...params, scanLimit);
 
     if (rawGrouped.length === 0) {
-      setBoundedCache(this._recentSessionsCache, cacheKey, { cachedAtMs: nowWallMs, nowMs, items: [] }, 32);
+      setBoundedCache(this._recentSessionsCache, cacheKey, { nowMs, items: [] }, 32);
       return [];
     }
 
@@ -2498,7 +2548,7 @@ export class TurnStore {
       };
     });
 
-    setBoundedCache(this._recentSessionsCache, cacheKey, { cachedAtMs: nowWallMs, nowMs, items: baseItems }, 32);
+    setBoundedCache(this._recentSessionsCache, cacheKey, { nowMs, items: baseItems }, 32);
     return applyOverlay(baseItems);
   }
 

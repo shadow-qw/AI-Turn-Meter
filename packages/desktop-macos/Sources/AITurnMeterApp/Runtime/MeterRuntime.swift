@@ -43,7 +43,7 @@ final class MeterRuntime: Sendable {
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: nodeBin)
-    proc.arguments = [cliScript] + args
+    proc.arguments = ["--disable-warning=ExperimentalWarning", cliScript] + args
 
     var env = ProcessInfo.processInfo.environment
     let tempCaKeys = [

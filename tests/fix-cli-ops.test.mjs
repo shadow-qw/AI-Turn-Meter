@@ -14,6 +14,7 @@ import {
   buildLaunchAgentPlist,
   CURSOR_EVENTS,
   installAll,
+  installCliLink,
   installVsix,
   LAUNCH_AGENT_LABEL,
   needsExperimentalSqliteFlag,
@@ -1090,6 +1091,22 @@ test('Node 22.5-22.14 compatibility: dynamic zstd fallback, sqlite flag detectio
   const plist24 = buildLaunchAgentPlist({ nodeBin: '/usr/local/bin/node', nodeVersion: '24.12.0' });
   assert.match(plist225, /<string>--experimental-sqlite<\/string>/);
   assert.doesNotMatch(plist24, /--experimental-sqlite/);
+  assert.match(plist225, /<string>--disable-warning=ExperimentalWarning<\/string>/);
+  assert.match(plist24, /<string>--disable-warning=ExperimentalWarning<\/string>/);
+
+  const tmpCliHome = mkdtempSync(join(tmpdir(), 'atm-cli-link-'));
+  try {
+    const cliDst = installCliLink({
+      root: '/Applications/AI Turn Meter.app/Contents/Resources/runtime',
+      nodeBin: process.execPath,
+      homeDir: tmpCliHome,
+      log: () => {},
+    });
+    const wrapper = readFileSync(cliDst, 'utf8');
+    assert.match(wrapper, /--disable-warning=ExperimentalWarning/);
+  } finally {
+    rmSync(tmpCliHome, { recursive: true, force: true });
+  }
 });
 
 test('build-dmg Mach-O minos parsing and LSMinimumSystemVersion compatibility enforcement', () => {
@@ -1222,5 +1239,61 @@ test('readInstalledVsixVersion reads extensions.json/folders without spawning CL
     assert.equal(readInstalledVsixVersion('codebuddy', { homeDir: tmpHome }), '0.2.41');
   } finally {
     rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('daemon.mjs exits non-zero on startup failure and --once failure without hanging', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'atm-daemon-fail-'));
+  const probe = http.createServer((_req, res) => res.end('ok'));
+  try {
+    const freePort = await listenServer(probe);
+    await closeServer(probe);
+
+    const blockingFile = join(tmpDir, 'not-a-dir');
+    writeFileSync(blockingFile, 'blocker');
+    const badDbEnv = {
+      ...process.env,
+      HOME: tmpDir,
+      AI_TURN_METER_DB: join(blockingFile, 'meter.db'),
+      AI_TURN_METER_STATE_DIR: tmpDir,
+      AI_TURN_METER_DISABLE_CDP: '1',
+    };
+
+    const failRun = await runSubprocessAsync(process.execPath, [DAEMON_BIN, `--port=${freePort}`], {
+      env: badDbEnv,
+      timeoutMs: 8000,
+    });
+    assert.equal(failRun.code, 1, `expected exit 1 on startup failure, stderr:\n${failRun.stderr}`);
+    assert.doesNotMatch(failRun.stderr, /daemon kept alive/);
+
+    const failOnceRun = await runSubprocessAsync(process.execPath, [DAEMON_BIN, '--once', `--port=${freePort}`], {
+      env: badDbEnv,
+      timeoutMs: 8000,
+    });
+    assert.equal(failOnceRun.code, 1, `expected exit 1 on --once startup failure, stderr:\n${failOnceRun.stderr}`);
+    assert.doesNotMatch(failOnceRun.stderr, /daemon kept alive/);
+
+    const okOnceRun = await runSubprocessAsync(
+      process.execPath,
+      [DAEMON_BIN, '--once', '--json', `--port=${freePort}`],
+      {
+        env: {
+          ...process.env,
+          HOME: tmpDir,
+          AI_TURN_METER_DB: join(tmpDir, 'ok.db'),
+          AI_TURN_METER_STATE_DIR: tmpDir,
+          AI_TURN_METER_DISABLE_CDP: '1',
+        },
+        timeoutMs: 12000,
+      }
+    );
+    assert.equal(okOnceRun.code, 0, okOnceRun.stderr);
+    const parsed = JSON.parse(okOnceRun.stdout);
+    assert.ok(Array.isArray(parsed.recent));
+  } finally {
+    try {
+      await closeServer(probe);
+    } catch {}
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });
