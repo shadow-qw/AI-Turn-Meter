@@ -42,6 +42,9 @@ enum ToolGlyph {
     case "cursor": return "cursorarrow.rays"
     case "codebuddy": return "chevron.left.forwardslash.chevron.right"
     case "devin": return "infinity"
+    case "opencode": return "terminal.fill"
+    case "gemini-cli": return "sparkles"
+    case "cline": return "wrench.and.screwdriver"
     default:
       if key.hasPrefix("ext:") { return "puzzlepiece.extension" }
       return "app"

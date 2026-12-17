@@ -1175,7 +1175,10 @@ struct AITurnMeterCoreTests {
 
   @Test("Built-in claude order, config payload, menu bar formatting, and alerts work end-to-end")
   func claudeBuiltInProviderCoreSupport() throws {
-    #expect(ProviderOrder.defaultBuiltIn == ["codex", "claude", "cursor", "antigravity", "codebuddy", "devin"])
+    #expect(ProviderOrder.defaultBuiltIn == [
+      "codex", "claude", "cursor", "antigravity", "codebuddy", "devin",
+      "opencode", "gemini-cli", "cline",
+    ])
 
     let cfgJson = """
     {
@@ -1428,5 +1431,120 @@ struct AITurnMeterCoreTests {
     #expect(legacyDecoded.providerTabVisibility.isEmpty)
     #expect(legacyDecoded.showsPopoverTab(for: "ext:corp-token", isExternal: true) == false)
     #expect(legacyDecoded.showsPopoverTab(for: "cursor", isExternal: false) == true)
+  }
+
+  @Test("PrivacyRedactor masks costs, tokens, emails, and workspace paths when enabled")
+  func privacyRedactorMasksSensitiveValues() {
+    #expect(PrivacyRedactor.redactCost("$12.34", enabled: false) == "$12.34")
+    #expect(PrivacyRedactor.redactCost("$12.34", enabled: true) == "$••")
+    #expect(PrivacyRedactor.redactCost("¥88.00", enabled: true) == "¥••")
+    #expect(PrivacyRedactor.redactCost("--", enabled: true) == "--")
+    #expect(PrivacyRedactor.redactTokens("12.4k", enabled: true) == "•••")
+    #expect(PrivacyRedactor.redactEmail("alice@example.com", enabled: true) == "a•••@•••")
+    #expect(PrivacyRedactor.redactEmail("alice@example.com", enabled: false) == "alice@example.com")
+    #expect(PrivacyRedactor.redactPath("/Users/alice/Project/secret", enabled: true) == "•••/••••")
+    #expect(PrivacyRedactor.redactText("fix auth bug", enabled: true) == "•••")
+  }
+
+  @Test("QuotaAlertEvaluator supports pace alerts, custom thresholds, quiet hours wrap, and preserves pace dedupe")
+  func quotaAlertEvaluatorPaceCustomAndQuietHours() throws {
+    let cal = Calendar(identifier: .gregorian)
+    let hour23 = cal.date(from: DateComponents(year: 2026, month: 4, day: 1, hour: 23, minute: 30))!
+    let hour02 = cal.date(from: DateComponents(year: 2026, month: 4, day: 2, hour: 2, minute: 0))!
+    let hour10 = cal.date(from: DateComponents(year: 2026, month: 4, day: 2, hour: 10, minute: 0))!
+    #expect(QuotaAlertEvaluator.isWithinQuietHours(now: hour23, startHour: 23, endHour: 8, calendar: cal) == true)
+    #expect(QuotaAlertEvaluator.isWithinQuietHours(now: hour02, startHour: 23, endHour: 8, calendar: cal) == true)
+    #expect(QuotaAlertEvaluator.isWithinQuietHours(now: hour10, startHour: 23, endHour: 8, calendar: cal) == false)
+
+    let cfg = QuotaAlertConfig(
+      quotaWarningPct: 25,
+      quotaCriticalPct: 8,
+      paceAlertEnabled: true,
+      paceMinElapsedRatio: 0.15,
+      paceMinDeficitPct: 10,
+      quietHoursStart: 23,
+      quietHoursEnd: 8
+    )
+    var eval = QuotaAlertEvaluator(cooldownSeconds: 0, config: cfg)
+
+    func makeCard(rem: Double, pace: Double?) -> CodexBarCardSnapshot {
+      CodexBarCardSnapshot(
+        accountEmail: "dev@example.com",
+        planTitle: "Pro",
+        quotaWindows: [CardQuotaWindow(id: "5h", title: "5h", remainingPct: rem, pacePct: pace)],
+        resetCreditsText: nil,
+        quotaHint: nil,
+        latestTpsText: nil,
+        latestCacheText: nil,
+        latestTurnSubline: nil,
+        today: CardTodayMetrics(costUsd: nil, totalTokens: 20, totalInputTokens: 10, outputTokens: 10, turnCount: 1, callCount: 1, cacheRatePct: nil, avgTps: nil, cacheSavingsUsd: nil),
+        currentWindow: CardWindowMetrics(costUsd: nil, totalTokens: 0, turnCount: 0),
+        days30: CardWindowMetrics(costUsd: nil, totalTokens: 0, turnCount: 0),
+        daily30: [],
+        projects: nil,
+        recentWindows: [],
+        topModel: nil
+      )
+    }
+
+    // Seed baseline
+    _ = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 80, pace: 80)]), apps: [:], now: hour10)
+    // Pace deficit: elapsed = 30% (pacePct 70), remaining = 55 -> deficit = 15 >= 10 -> triggers pace once
+    let pace1 = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 55, pace: 70)]), apps: [:], now: hour10)
+    #expect(pace1.map(\.dedupeKey) == ["pace:codex:5h"])
+    // Subsequent poll with same/slightly lower remainingPct > rearmPct must NOT re-emit pace
+    let pace2 = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 52, pace: 68)]), apps: [:], now: hour10)
+    #expect(pace2.isEmpty)
+    // Quiet hours suppresses custom warning threshold alert
+    let muted = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 22, pace: 60)]), apps: [:], now: hour23)
+    #expect(muted.isEmpty)
+  }
+
+  @Test("Decodes new analytics, quota history, session timeline, incidents, and multi-account cards")
+  func decodesAnalyticsHistoryIncidentsAndAccounts() throws {
+    let json = #"""
+    {
+      "days": 7,
+      "today": { "turnCount": 2, "callCount": 2, "totalInputTokens": 100, "uncachedInputTokens": 100, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 50, "thinkingTokens": 0, "totalTokens": 150, "pricedTurnCount": 2, "unpricedTurnCount": 0 },
+      "totals": { "turnCount": 2, "callCount": 2, "totalInputTokens": 100, "uncachedInputTokens": 100, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 50, "thinkingTokens": 0, "totalTokens": 150, "pricedTurnCount": 2, "unpricedTurnCount": 0 },
+      "byTool": [],
+      "byModel": [],
+      "daily": [],
+      "roi": {
+        "total": { "planFeeUsd": 20.0, "apiCostUsd": 68.0, "multiplier": 3.4, "netSavingsUsd": 48.0 },
+        "byTool": {
+          "antigravity": { "planFeeUsd": 20.0, "apiCostUsd": 68.0, "multiplier": 3.4, "netSavingsUsd": 48.0 }
+        }
+      },
+      "cards": {
+        "antigravity": {
+          "accountEmail": "work@example.com",
+          "planTitle": "AI Ultra",
+          "quotaWindows": [
+            { "id": "gemini", "title": "Gemini", "remainingPct": 85.0, "pacePct": 90.0, "windowSeconds": 18000 }
+          ],
+          "today": { "totalTokens": 150, "totalInputTokens": 100, "outputTokens": 50, "turnCount": 2, "callCount": 2 },
+          "currentWindow": { "totalTokens": 150, "turnCount": 2 },
+          "days30": { "totalTokens": 150, "turnCount": 2 },
+          "daily30": [],
+          "recentWindows": [],
+          "accounts": [
+            { "id": "a1", "accountEmail": "work@example.com", "label": "工作", "isActive": true, "stale": false },
+            { "id": "a2", "accountEmail": "me@example.com", "label": "个人", "isActive": false, "stale": true }
+          ]
+        }
+      }
+    }
+    """#
+    let decoded = try JSONDecoder().decode(UsageSummaryResponse.self, from: Data(json.utf8))
+    #expect(decoded.roi?.total.multiplier == 3.4)
+    #expect(decoded.cards?["antigravity"]?.accounts?.count == 2)
+    #expect(decoded.cards?["antigravity"]?.accounts?[1].stale == true)
+    #expect(decoded.cards?["antigravity"]?.quotaWindows?[0].windowSeconds == 18000)
+
+    let analyticsJson = #"{"days":7,"turnCount":12,"activeMinutes":95.5,"activeHours":1.59,"activeDays":3,"avgMinutesPerActiveDay":31.8,"longestSessionMinutes":45.0,"hourly":[{"hour":10,"turnCount":4,"activeMinutes":30.0}],"cacheDiagnostics":{"avgCacheRatePct":78.5,"ttlDropCount":1,"totalCacheReadTokens":5000,"totalCacheWriteTokens":400,"uncachedAfterDropTokens":250}}"#
+    let analytics = try JSONDecoder().decode(UsageAnalyticsResponse.self, from: Data(analyticsJson.utf8))
+    #expect(analytics.activeHours == 1.59)
+    #expect(analytics.cacheDiagnostics.ttlDropCount == 1)
   }
 }

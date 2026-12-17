@@ -114,6 +114,7 @@ public struct ReceiptDataResponse: Decodable {
   public let availableDates: [ReceiptAvailableDate]
   public let barcodeSeed: String
   public let punchlines: [String]
+  public let roi: RoiEntrySnapshot?
 }
 
 public struct CodexConfigSummary: Decodable {
@@ -254,6 +255,7 @@ public struct FingerprintOverviewResponse: Decodable {
   public let cursor: LocalCliTargetSummary?
   public let endpoints: [FingerprintEndpointItem]
   public let runs: [FingerprintRunItem]
+  public let incidents: [String: ProviderIncidentStatus]?
   public let engine: LmfpdEngineSummary?
 }
 

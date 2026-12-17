@@ -294,7 +294,8 @@ async function main() {
   rmSync(stageRoot, { recursive: true, force: true });
   mkdirSync(join(stagePkg, 'dist'), { recursive: true });
 
-  for (const item of ['package.json', 'README.md', 'packages', 'scripts']) {
+  for (const item of ['package.json', 'README.md', 'CHANGELOG.md', 'packages', 'scripts', 'examples']) {
+    if (!existsSync(join(ROOT, item))) continue;
     cpSync(join(ROOT, item), join(stagePkg, item), {
       recursive: true,
       filter: (src) => {

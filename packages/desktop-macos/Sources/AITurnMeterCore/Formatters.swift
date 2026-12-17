@@ -210,3 +210,41 @@ public enum CookieUtils {
     ))
   }
 }
+
+public enum PrivacyRedactor {
+  public static func redactCost(_ text: String, enabled: Bool) -> String {
+    guard enabled else { return text }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed == "--" || trimmed == "N/A" { return text }
+    if trimmed.hasPrefix("¥") { return "¥••" }
+    return "$••"
+  }
+
+  public static func redactTokens(_ text: String, enabled: Bool) -> String {
+    guard enabled else { return text }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed == "--" || trimmed == "N/A" { return text }
+    return "•••"
+  }
+
+  public static func redactEmail(_ email: String?, enabled: Bool) -> String {
+    guard let email = email, !email.isEmpty else { return "" }
+    guard enabled else { return email }
+    guard let atIdx = email.firstIndex(of: "@") else {
+      return email.prefix(1) + "•••"
+    }
+    let local = email[..<atIdx]
+    let lead = local.isEmpty ? "" : String(local.prefix(1))
+    return "\(lead)•••@•••"
+  }
+
+  public static func redactPath(_ path: String?, enabled: Bool) -> String {
+    guard let path = path, !path.isEmpty else { return "" }
+    return enabled ? "•••/••••" : path
+  }
+
+  public static func redactText(_ text: String, enabled: Bool) -> String {
+    guard enabled, !text.isEmpty else { return text }
+    return "•••"
+  }
+}

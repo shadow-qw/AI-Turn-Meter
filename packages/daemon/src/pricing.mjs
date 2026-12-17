@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { MODEL_PRICING_PER_M, PRICING_DATA_SOURCE, PRICING_DATA_VERSION } from './pricing-data.mjs';
 import { getFeedPricingTable, getFeedMeta } from './pricing-feed.mjs';
 
@@ -16,7 +16,13 @@ export function getPricingDataMeta(customRates = null) {
     builtInModelCount: Object.keys(MODEL_PRICING_PER_M).length,
     customModelCount,
     feed: feed
-      ? { versionTag: feed.versionTag, modelCount: feed.modelCount, fetchedAtMs: feed.fetchedAtMs, source: 'models.dev' }
+      ? {
+          versionTag: feed.versionTag,
+          modelCount: feed.modelCount,
+          fetchedAtMs: feed.fetchedAtMs,
+          source: Array.isArray(feed.sources) && feed.sources.length > 0 ? feed.sources.join(' + ') : 'models.dev',
+          sources: Array.isArray(feed.sources) ? feed.sources : ['models.dev'],
+        }
       : null,
   };
 }
@@ -222,6 +228,19 @@ export function sanitizeUsageBuckets(raw) {
 
 export function defaultCustomPricingPath() {
   return join(homedir(), '.local', 'share', 'ai-turn-meter', 'custom-pricing.json');
+}
+
+export function writeCustomPricingTemplateIfMissing(filePath = defaultCustomPricingPath()) {
+  if (!filePath) return { created: false, path: null };
+  if (existsSync(filePath)) return { created: false, path: filePath };
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const template = {
+    _comment: 'Per-1M-token USD overrides. Model keys (lowercase) take precedence over built-in and auto-synced feeds.',
+    _exampleFormat: 'Add entries like "my-custom-model": { "input": 1.5, "cacheRead": 0.15, "cacheWrite": 1.875, "output": 6.0 }',
+  };
+  writeFileSync(filePath, `${JSON.stringify(template, null, 2)}\n`, { mode: 0o600 });
+  try { chmodSync(filePath, 0o600); } catch {}
+  return { created: true, path: filePath };
 }
 
 const customCache = new Map();

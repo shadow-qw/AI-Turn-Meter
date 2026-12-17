@@ -391,7 +391,7 @@ async function findNewestCodexRateLimits(codexHome, nowMs = Date.now()) {
 
 export async function fetchCodexQuota(
   nowMs = Date.now(),
-  { allowNetwork = true, fetchImpl = null } = {}
+  { allowNetwork = true, fetchImpl = null, codexHome: explicitCodexHome = null } = {}
 ) {
   const empty = {
     accountEmail: null,
@@ -403,7 +403,10 @@ export async function fetchCodexQuota(
     _errorKind: null,
   };
   try {
-    const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+    const codexHome =
+      (typeof explicitCodexHome === 'string' && explicitCodexHome.trim()) ||
+      process.env.CODEX_HOME?.trim() ||
+      join(homedir(), '.codex');
     const authPaths = resolveCodexAuthCandidatePaths(codexHome);
     let accessToken = null;
     let accountId = null;
@@ -592,7 +595,7 @@ function parseIsoMs(str) {
 
 export async function fetchAntigravityQuota(
   nowMs = Date.now(),
-  { inspectServers = inspectAntigravityLanguageServers } = {}
+  { inspectServers = inspectAntigravityLanguageServers, extraGeminiRoots = [] } = {}
 ) {
   const empty = {
     accountEmail: null,
@@ -600,11 +603,14 @@ export async function fetchAntigravityQuota(
     quotaWindows: [],
     resetCreditsText: null,
     quotaHint: null,
+    accounts: [],
     _ok: false,
     _errorKind: null,
   };
   try {
-    const inspected = await inspectServers();
+    const inspected = await inspectServers(
+      Array.isArray(extraGeminiRoots) && extraGeminiRoots.length > 0 ? { extraGeminiRoots } : undefined
+    );
     const servers = Array.isArray(inspected) ? inspected : inspected?.servers || [];
     const runningWithoutCsrfToken = Boolean(!Array.isArray(inspected) && inspected?.runningWithoutCsrfToken);
     const detectedVersion = !Array.isArray(inspected) ? inspected?.detectedVersion || null : null;
@@ -620,7 +626,8 @@ export async function fetchAntigravityQuota(
       };
     }
 
-    for (const srv of servers.slice(0, 3)) {
+    const byAccountKey = new Map();
+    const probeServer = async (srv) => {
       for (const { port, useHttps } of buildLanguageServerEndpoints(srv)) {
         try {
           const uRes = await postLocalLsJson(
@@ -656,7 +663,6 @@ export async function fetchAntigravityQuota(
                     typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction);
                   const hasResetTime = typeof b.resetTime === 'string' && b.resetTime.trim().length > 0;
                   if (!hasFrac && !hasResetTime) continue;
-                  // Proto3 omits zero-valued float scalars (`remainingFraction: 0`), leaving only `resetTime` when exhausted.
                   const normalizedBucket = hasFrac ? b : { ...b, remainingFraction: 0 };
                   bucketMap.set(normalizedBucket.bucketId || normalizedBucket.id, normalizedBucket);
                 }
@@ -764,7 +770,15 @@ export async function fetchAntigravityQuota(
             }
           }
 
-          return {
+          const accKey = accountEmail
+            ? accountEmail.toLowerCase()
+            : srv.pid
+              ? `pid:${srv.pid}`
+              : srv.geminiRoot
+                ? `root:${srv.geminiRoot}`
+                : 'default';
+          const cand = {
+            id: accKey,
             accountEmail,
             planTitle,
             quotaWindows,
@@ -773,12 +787,45 @@ export async function fetchAntigravityQuota(
               quotaWindows.length === 0
                 ? '暂无可用配额窗口 · 请在 Antigravity 内查看剩余额度'
                 : null,
-            _ok: true,
-            _errorKind: null,
+            isActive: true,
+            stale: false,
+            fetchedAtMs: nowMs,
+            source: srv.source || 'live',
+            geminiRoot: srv.geminiRoot || null,
+            _mtimeMs: Number(srv.mtimeMs) || 0,
           };
+          const prev = byAccountKey.get(accKey);
+          if (
+            !prev ||
+            cand.quotaWindows.length > prev.quotaWindows.length ||
+            (cand.quotaWindows.length === prev.quotaWindows.length && cand._mtimeMs > prev._mtimeMs)
+          ) {
+            byAccountKey.set(accKey, cand);
+          }
+          return;
         } catch {}
       }
+    };
+
+    for (const srv of servers.slice(0, 6)) {
+      await probeServer(srv);
     }
+
+    const accounts = Array.from(byAccountKey.values()).map(({ _mtimeMs, ...rest }) => rest);
+    if (accounts.length > 0) {
+      const primary = accounts[0];
+      return {
+        accountEmail: primary.accountEmail,
+        planTitle: primary.planTitle,
+        quotaWindows: primary.quotaWindows,
+        resetCreditsText: primary.resetCreditsText,
+        quotaHint: primary.quotaHint,
+        accounts,
+        _ok: true,
+        _errorKind: null,
+      };
+    }
+
     return {
       ...empty,
       quotaHint: runningWithoutCsrfToken
@@ -2838,26 +2885,76 @@ export function assembleAllQuotas(raw, enabledTools = null) {
       subtitle: dSub || null,
     });
   }
-  if (isEnabled('antigravity') && antigravity.quotaWindows.length > 0) {
-    const g5h =
-      antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-5h') ||
-      antigravity.quotaWindows[0];
-    const gWk =
-      antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-weekly' && w.id !== g5h.id) ||
-      (g5h.windowKind === '5h'
-        ? antigravity.quotaWindows.find(
-            (w) => w.id !== g5h.id && w.group && w.group === g5h.group && w.windowKind === 'weekly'
-          )
-        : null);
-    const agSub = [g5h.subtitle, gWk ? `每周 ${Math.round(gWk.remainingPct)}%` : null]
-      .filter(Boolean)
-      .join(' · ');
-    const { group: _agg, windowKind: _agwk, ...baseAg } = g5h;
-    overviewWindows.push({
-      ...baseAg,
-      id: 'overview-antigravity',
-      title: 'Antigravity',
-      subtitle: agSub || null,
+  if (isEnabled('antigravity')) {
+    const agAccounts = Array.isArray(antigravity.accounts) && antigravity.accounts.length > 0
+      ? antigravity.accounts.filter((a) => Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
+      : [];
+    if (agAccounts.length > 1) {
+      agAccounts.slice(0, 4).forEach((acc, idx) => {
+        const g5h =
+          acc.quotaWindows.find((w) => w.id === 'ag-gemini-5h') ||
+          acc.quotaWindows[0];
+        const gWk =
+          acc.quotaWindows.find((w) => w.id === 'ag-gemini-weekly' && w.id !== g5h.id) ||
+          (g5h.windowKind === '5h'
+            ? acc.quotaWindows.find(
+                (w) => w.id !== g5h.id && w.group && w.group === g5h.group && w.windowKind === 'weekly'
+              )
+            : null);
+        const agSub = [g5h.subtitle, gWk ? `每周 ${Math.round(gWk.remainingPct)}%` : null]
+          .filter(Boolean)
+          .join(' · ');
+        const { group: _agg, windowKind: _agwk, ...baseAg } = g5h;
+        const shortAcc = acc.label || (acc.accountEmail ? acc.accountEmail.split('@')[0] : `#${idx + 1}`);
+        overviewWindows.push({
+          ...baseAg,
+          id: `overview-antigravity-${idx}`,
+          title: `Antigravity (${shortAcc})`,
+          subtitle: agSub || null,
+        });
+      });
+    } else if (antigravity.quotaWindows.length > 0) {
+      const g5h =
+        antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-5h') ||
+        antigravity.quotaWindows[0];
+      const gWk =
+        antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-weekly' && w.id !== g5h.id) ||
+        (g5h.windowKind === '5h'
+          ? antigravity.quotaWindows.find(
+              (w) => w.id !== g5h.id && w.group && w.group === g5h.group && w.windowKind === 'weekly'
+            )
+          : null);
+      const agSub = [g5h.subtitle, gWk ? `每周 ${Math.round(gWk.remainingPct)}%` : null]
+        .filter(Boolean)
+        .join(' · ');
+      const { group: _agg, windowKind: _agwk, ...baseAg } = g5h;
+      overviewWindows.push({
+        ...baseAg,
+        id: 'overview-antigravity',
+        title: 'Antigravity',
+        subtitle: agSub || null,
+      });
+    }
+  }
+
+  for (const [toolKey, snap, labelPrefix] of [
+    ['codex', codex, 'Codex'],
+    ['claude', claude, 'Claude'],
+    ['cursor', cursor, 'Cursor'],
+  ]) {
+    if (!isEnabled(toolKey)) continue;
+    const extraAccs = Array.isArray(snap.accounts)
+      ? snap.accounts.filter((a, idx) => idx > 0 && Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
+      : [];
+    extraAccs.slice(0, 3).forEach((acc, idx) => {
+      const w = acc.quotaWindows[0];
+      const { group: _g, windowKind: _wk, ...baseW } = w;
+      const shortAcc = acc.label || (acc.accountEmail ? acc.accountEmail.split('@')[0] : `#${idx + 2}`);
+      overviewWindows.push({
+        ...baseW,
+        id: `overview-${toolKey}-acc-${idx + 1}`,
+        title: `${labelPrefix} (${shortAcc})`,
+      });
     });
   }
 
@@ -2868,7 +2965,11 @@ export function assembleAllQuotas(raw, enabledTools = null) {
     isEnabled('cursor') ? cursor : null,
     isEnabled('codebuddy') ? codebuddy : null,
     isEnabled('devin') ? devin : null,
-  ].filter((q) => q && q.accountEmail).length;
+  ].reduce((sum, q) => {
+    if (!q) return sum;
+    if (Array.isArray(q.accounts) && q.accounts.length > 0) return sum + q.accounts.length;
+    return sum + (q.accountEmail ? 1 : 0);
+  }, 0);
 
   const all = {
     accountEmail: activeAccounts > 0 ? `${activeAccounts} 个已登录账号` : null,
@@ -2923,6 +3024,7 @@ export async function getAllQuotas(
     claudeSafeStoragePasswords = [],
     claudeCliCredentials = [],
     enabledTools = null,
+    accountProfiles = [],
     stateDir = undefined,
     _fetchers = null,
   } = {}
@@ -2933,6 +3035,17 @@ export async function getAllQuotas(
     .join('');
   const hashSecret = (v) =>
     v ? createHash('sha256').update(String(v).trim()).digest('hex').slice(0, 16) : '';
+  const activeProfiles = Array.isArray(accountProfiles)
+    ? accountProfiles.filter((p) => p && p.enabled !== false)
+    : [];
+  const profilesKey =
+    activeProfiles.length > 0
+      ? hashSecret(
+          JSON.stringify(
+            activeProfiles.map((p) => [p.id, p.tool, p.geminiRoot, p.codexHome, hashSecret(p.cookie)])
+          )
+        )
+      : '';
   const cookieKey = hashSecret(cursorCookie);
   const claudeCookieKey = hashSecret(claudeCookie);
   const claudeProxyKey = hashSecret(claudeProxyUrl);
@@ -2944,7 +3057,7 @@ export async function getAllQuotas(
           .digest('hex')
           .slice(0, 16)
       : '';
-  const cacheKey = `${allowNetwork ? '1' : '0'}|${cookieKey}|${claudeCookieKey}|${claudeProxyKey}|${claudeQuotaKey}|${claudeCredsKey}|${enabledKey}`;
+  const cacheKey = `${allowNetwork ? '1' : '0'}|${cookieKey}|${claudeCookieKey}|${claudeProxyKey}|${claudeQuotaKey}|${claudeCredsKey}|${enabledKey}|${profilesKey}`;
 
   const customTtl = Number.isFinite(ttlMs) && ttlMs >= 5000 ? ttlMs : null;
   const effectiveTtlMs =
@@ -2983,9 +3096,60 @@ export async function getAllQuotas(
   const runCodeBuddy = _fetchers?.codebuddy || fetchCodeBuddyQuota;
   const runDevin = _fetchers?.devin || fetchDevinQuota;
 
+  const agExtraRoots = activeProfiles
+    .filter((p) => p.tool === 'antigravity' && typeof p.geminiRoot === 'string' && p.geminiRoot.trim())
+    .map((p) => p.geminiRoot.trim());
+  const extraCodexProfiles = activeProfiles.filter(
+    (p) => p.tool === 'codex' && typeof p.codexHome === 'string' && p.codexHome.trim()
+  );
+  const extraCursorProfiles = activeProfiles.filter(
+    (p) => p.tool === 'cursor' && typeof p.cookie === 'string' && p.cookie.trim()
+  );
+  const extraClaudeProfiles = activeProfiles.filter(
+    (p) => p.tool === 'claude' && typeof p.cookie === 'string' && p.cookie.trim()
+  );
+
+  const attachExtraAccounts = (primarySnap, extras, profiles) => {
+    if (!extras || extras.length === 0) return primarySnap;
+    const baseAcc = {
+      id: primarySnap.accountEmail ? primarySnap.accountEmail.toLowerCase() : 'default',
+      accountEmail: primarySnap.accountEmail || null,
+      planTitle: primarySnap.planTitle || null,
+      quotaWindows: primarySnap.quotaWindows || [],
+      resetCreditsText: primarySnap.resetCreditsText || null,
+      quotaHint: primarySnap.quotaHint || null,
+      isActive: true,
+      stale: Boolean(primarySnap.stale),
+      fetchedAtMs: nowMs,
+      source: 'primary',
+    };
+    const seen = new Set([baseAcc.id]);
+    const list = [baseAcc];
+    extras.forEach((snap, idx) => {
+      const prof = profiles[idx];
+      const accId = (snap?.accountEmail || prof?.email || prof?.id || `extra-${idx}`).toLowerCase();
+      if (seen.has(accId)) return;
+      seen.add(accId);
+      list.push({
+        id: prof?.id || accId,
+        label: prof?.label || null,
+        accountEmail: snap?.accountEmail || prof?.email || null,
+        planTitle: snap?.planTitle || null,
+        quotaWindows: snap?.quotaWindows || [],
+        resetCreditsText: snap?.resetCreditsText || null,
+        quotaHint: snap?.quotaHint || null,
+        isActive: true,
+        stale: Boolean(snap?.stale),
+        fetchedAtMs: nowMs,
+        source: 'profile',
+      });
+    });
+    return { ...primarySnap, accounts: list };
+  };
+
   let p;
   p = (async () => {
-    const [codexRaw, claudeRaw, antigravityRaw, cursorRaw] = await Promise.all([
+    const [codexRaw, claudeRaw, antigravityRaw, cursorRaw, extraCodexSnaps, extraCursorSnaps, extraClaudeSnaps] = await Promise.all([
       isEnabled('codex') ? runCodex(nowMs, { allowNetwork }) : Promise.resolve(emptySnap()),
       shouldProbeClaudeQuota
         ? runClaude(nowMs, {
@@ -2998,24 +3162,44 @@ export async function getAllQuotas(
             stateDir,
           })
         : Promise.resolve(isEnabled('claude') ? claudeOfflineSnap() : emptySnap()),
-      isEnabled('antigravity') ? runAntigravity(nowMs) : Promise.resolve(emptySnap()),
+      isEnabled('antigravity')
+        ? runAntigravity(nowMs, agExtraRoots.length > 0 ? { extraGeminiRoots: agExtraRoots } : undefined)
+        : Promise.resolve(emptySnap()),
       isEnabled('cursor') ? runCursor(nowMs, { allowNetwork, cursorCookie, stateDir }) : Promise.resolve(emptySnap()),
+      isEnabled('codex') && extraCodexProfiles.length > 0
+        ? Promise.all(extraCodexProfiles.map((prof) => runCodex(nowMs, { allowNetwork, codexHome: prof.codexHome }).catch(() => emptySnap())))
+        : Promise.resolve([]),
+      isEnabled('cursor') && extraCursorProfiles.length > 0
+        ? Promise.all(extraCursorProfiles.map((prof) => runCursor(nowMs, { allowNetwork, cursorCookie: prof.cookie, stateDir }).catch(() => emptySnap())))
+        : Promise.resolve([]),
+      shouldProbeClaudeQuota && extraClaudeProfiles.length > 0
+        ? Promise.all(
+            extraClaudeProfiles.map((prof) =>
+              runClaude(nowMs, { allowNetwork, forceRefresh, claudeCookie: prof.cookie, claudeProxyUrl, stateDir }).catch(() => emptySnap())
+            )
+          )
+        : Promise.resolve([]),
     ]);
     const devinRaw = isEnabled('devin') ? await runDevin(nowMs) : emptySnap();
     const codebuddy = isEnabled('codebuddy') ? runCodeBuddy() : emptySnap();
-    const codex = isEnabled('codex') ? reconcileWithStaleGrace('codex', codexRaw, nowMs) : emptySnap();
+    const codexBase = isEnabled('codex') ? reconcileWithStaleGrace('codex', codexRaw, nowMs) : emptySnap();
+    const codex = attachExtraAccounts(codexBase, extraCodexSnaps, extraCodexProfiles);
     if (!shouldProbeClaudeQuota) {
       lastGoodByTool.claude = null;
     }
-    const claude = shouldProbeClaudeQuota
+    const claudeBase = shouldProbeClaudeQuota
       ? reconcileWithStaleGrace('claude', claudeRaw, nowMs, `${claudeCookieKey}|${claudeCredsKey}`)
       : isEnabled('claude')
         ? claudeOfflineSnap()
         : emptySnap();
+    const claude = shouldProbeClaudeQuota
+      ? attachExtraAccounts(claudeBase, extraClaudeSnaps, extraClaudeProfiles)
+      : claudeBase;
     const antigravity = isEnabled('antigravity')
       ? reconcileWithStaleGrace('antigravity', antigravityRaw, nowMs)
       : emptySnap();
-    const cursor = isEnabled('cursor') ? reconcileWithStaleGrace('cursor', cursorRaw, nowMs, cookieKey) : emptySnap();
+    const cursorBase = isEnabled('cursor') ? reconcileWithStaleGrace('cursor', cursorRaw, nowMs, cookieKey) : emptySnap();
+    const cursor = attachExtraAccounts(cursorBase, extraCursorSnaps, extraCursorProfiles);
     const devin = isEnabled('devin') ? reconcileWithStaleGrace('devin', devinRaw, nowMs) : emptySnap();
 
     const anyTransientFailure = Boolean(

@@ -138,6 +138,7 @@ private struct MiniUsageBarsView: View {
   let cardHovered: Bool
   var currencySymbol: String = "$"
   var billingOnly: Bool = false
+  var privacyMode: Bool = false
   @State private var hovered: CardDailyPoint? = nil
 
   private var useCostScale: Bool {
@@ -152,11 +153,12 @@ private struct MiniUsageBarsView: View {
   private var peakLabel: String {
     if useCostScale {
       let peak = points.map { max(0, $0.costUsd ?? 0) }.max() ?? 0
-      if peak > 0 { return MeterFormat.compactMoney(peak, symbol: currencySymbol) }
-      return "\(currencySymbol)0"
+      let raw = peak > 0 ? MeterFormat.compactMoney(peak, symbol: currencySymbol) : "\(currencySymbol)0"
+      return PrivacyRedactor.redactCost(raw, enabled: privacyMode)
     }
     let peakTok = points.map(\.totalTokens).max() ?? 0
-    return peakTok > 0 ? MeterFormat.tokens(peakTok) : "0"
+    let raw = peakTok > 0 ? MeterFormat.tokens(peakTok) : "0"
+    return PrivacyRedactor.redactTokens(raw, enabled: privacyMode)
   }
 
   var body: some View {
@@ -165,9 +167,11 @@ private struct MiniUsageBarsView: View {
     VStack(spacing: 3) {
       HStack {
         if let pt = hovered {
+          let moneyStr = PrivacyRedactor.redactCost(MeterFormat.money(pt.costUsd, symbol: currencySymbol), enabled: privacyMode)
+          let tokStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(pt.totalTokens), enabled: privacyMode)
           let hoverText = (billingOnly && pt.totalTokens == 0)
-            ? "\(pt.label) · \(MeterFormat.money(pt.costUsd, symbol: currencySymbol))"
-            : "\(pt.label) · \(MeterFormat.money(pt.costUsd, symbol: currencySymbol)) · \(MeterFormat.tokens(pt.totalTokens))"
+            ? "\(pt.label) · \(moneyStr)"
+            : "\(pt.label) · \(moneyStr) · \(tokStr)"
           Text(hoverText)
             .font(.system(size: 10, weight: .medium))
             .monospacedDigit()
@@ -238,6 +242,7 @@ private struct CodexBarStyleCardView: View {
   let selection: String
   let card: CodexBarCardSnapshot
   var onLoginRequested: (String) -> Void = { _ in }
+  var onOpenSession: ((CardSessionSummary) -> Void)? = nil
   @State private var isCardHovered: Bool = false
 
   private var isAll: Bool { selection == "all" }
@@ -466,9 +471,19 @@ private struct CodexBarStyleCardView: View {
       // Card Header (CodexBar compact density: concise title + Email / Plan)
       HStack(alignment: .top) {
         VStack(alignment: .leading, spacing: 1.5) {
-          Text(headerTitle)
-            .font(.system(size: 13.5, weight: .bold))
-            .foregroundColor(primaryText)
+          HStack(spacing: 5) {
+            Text(headerTitle)
+              .font(.system(size: 13.5, weight: .bold))
+              .foregroundColor(primaryText)
+            if !isAll,
+               let inc = vm.incidentStatus(for: selection),
+               inc.indicator != "none" && inc.indicator != "unknown" {
+              Circle()
+                .fill(inc.indicator == "critical" || inc.indicator == "major" ? Color.red : Color.orange)
+                .frame(width: 6.5, height: 6.5)
+                .help("\(inc.description)\(inc.incidents.first.map { "：\($0.name)" } ?? "")")
+            }
+          }
           HStack(spacing: 5) {
             Text(selection == "cursor" && card.stale == true ? "上次成功查询" : vm.relativeUpdateLabel())
               .font(.system(size: 10))
@@ -498,7 +513,7 @@ private struct CodexBarStyleCardView: View {
         Spacer(minLength: 6)
 
         VStack(alignment: .trailing, spacing: 1.5) {
-          Text(displayEmail ?? statusLabel)
+          Text(displayEmail.map { PrivacyRedactor.redactEmail($0, enabled: vm.privacyMode) } ?? statusLabel)
             .font(.system(size: 11.5, weight: .semibold))
             .foregroundColor(primaryText)
             .lineLimit(1)
@@ -537,6 +552,40 @@ private struct CodexBarStyleCardView: View {
           }
           ForEach(overviewOnlyExternalAlerts, id: \.key) { item in
             overviewExternalStatusRow(key: item.key, meta: item.meta, card: item.card)
+          }
+          if !isAll, let accounts = card.accounts, accounts.count > 1 {
+            VStack(alignment: .leading, spacing: 4) {
+              Text("多账号（\(accounts.count)）")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundColor(secondaryText)
+              ForEach(accounts) { acc in
+                HStack(spacing: 6) {
+                  let rawName = (acc.label?.isEmpty == false ? acc.label : nil) ?? acc.accountEmail ?? acc.id
+                  Text(acc.label?.isEmpty == false ? rawName : PrivacyRedactor.redactEmail(rawName, enabled: vm.privacyMode))
+                    .font(.system(size: 10, weight: acc.isActive == true ? .semibold : .regular))
+                    .foregroundColor(primaryText)
+                    .lineLimit(1)
+                  if acc.stale == true {
+                    Text("缓存")
+                      .font(.system(size: 8.5, weight: .medium))
+                      .padding(.horizontal, 4)
+                      .padding(.vertical, 1)
+                      .background(Capsule().fill(Color.orange.opacity(0.22)))
+                      .foregroundColor(isCardHovered ? .white : .orange)
+                  }
+                  Spacer(minLength: 4)
+                  if let first = acc.quotaWindows?.first {
+                    let pct = Int(vm.quotaDisplayMode.displayPct(fromRemaining: first.remainingPct).rounded())
+                    Text("\(first.title) \(pct)%")
+                      .font(.system(size: 9.5, weight: .medium))
+                      .monospacedDigit()
+                      .foregroundColor(secondaryText)
+                      .lineLimit(1)
+                  }
+                }
+              }
+            }
+            .padding(.top, 2)
           }
         }
       } else {
@@ -660,7 +709,7 @@ private struct CodexBarStyleCardView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(primaryText)
               Spacer(minLength: 4)
-              Text(resetCredits)
+              Text(PrivacyRedactor.redactText(resetCredits, enabled: vm.privacyMode))
                 .font(.system(size: 11.5, weight: .medium))
                 .monospacedDigit()
                 .foregroundColor(primaryText)
@@ -679,7 +728,7 @@ private struct CodexBarStyleCardView: View {
             Text("限额重置额度")
               .font(.system(size: 11, weight: .semibold))
               .foregroundColor(primaryText)
-            Text(resetCredits)
+            Text(PrivacyRedactor.redactText(resetCredits, enabled: vm.privacyMode))
               .font(.system(size: 10.5))
               .foregroundColor(secondaryText)
               .lineLimit(1)
@@ -702,10 +751,14 @@ private struct CodexBarStyleCardView: View {
             }
           }
           HStack(spacing: 12) {
-            Text(String(format: "今日 $%.2f · %@", magpie.todayCostUsd, MeterFormat.tokens(Int(magpie.todayTokens))))
+            let todayCostStr = PrivacyRedactor.redactCost(String(format: "$%.2f", magpie.todayCostUsd), enabled: vm.privacyMode)
+            let weekCostStr = PrivacyRedactor.redactCost(String(format: "$%.2f", magpie.trailing7dCostUsd), enabled: vm.privacyMode)
+            let todayTokStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(Int(magpie.todayTokens)), enabled: vm.privacyMode)
+            let weekTokStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(Int(magpie.trailing7dTokens)), enabled: vm.privacyMode)
+            Text("今日 \(todayCostStr) · \(todayTokStr)")
               .font(.system(size: 10.5))
               .foregroundColor(secondaryText)
-            Text(String(format: "近 7 日 $%.2f · %@", magpie.trailing7dCostUsd, MeterFormat.tokens(Int(magpie.trailing7dTokens))))
+            Text("近 7 日 \(weekCostStr) · \(weekTokStr)")
               .font(.system(size: 10.5))
               .foregroundColor(secondaryText)
             Spacer(minLength: 4)
@@ -744,7 +797,7 @@ private struct CodexBarStyleCardView: View {
               Text("\(periodLabel)已消耗")
                 .font(.system(size: 10.5))
                 .foregroundColor(secondaryText)
-              Text(MeterFormat.money(used, symbol: curSym))
+              Text(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode))
                 .font(.system(size: 26, weight: .bold))
                 .monospacedDigit()
                 .foregroundColor(primaryText)
@@ -756,7 +809,7 @@ private struct CodexBarStyleCardView: View {
               Text("\(periodLabel)剩余余额")
                 .font(.system(size: 10.5))
                 .foregroundColor(secondaryText)
-              Text(MeterFormat.money(rem, symbol: curSym))
+              Text(PrivacyRedactor.redactCost(MeterFormat.money(rem, symbol: curSym), enabled: vm.privacyMode))
                 .font(.system(size: 26, weight: .bold))
                 .monospacedDigit()
                 .foregroundColor(primaryText)
@@ -767,15 +820,15 @@ private struct CodexBarStyleCardView: View {
         VStack(alignment: .leading, spacing: 6) {
           metricGridRow(
             leftLabel: "今日",
-            leftVal: MeterFormat.money(card.today.costUsd, symbol: curSym),
+            leftVal: PrivacyRedactor.redactCost(MeterFormat.money(card.today.costUsd, symbol: curSym), enabled: vm.privacyMode),
             rightLabel: "本月",
-            rightVal: MeterFormat.money(card.monthToDate.costUsd, symbol: curSym)
+            rightVal: PrivacyRedactor.redactCost(MeterFormat.money(card.monthToDate.costUsd, symbol: curSym), enabled: vm.privacyMode)
           )
           metricGridRow(
             leftLabel: "今日 token 用量",
-            leftVal: MeterFormat.tokens(card.today.totalTokens),
+            leftVal: PrivacyRedactor.redactTokens(MeterFormat.tokens(card.today.totalTokens), enabled: vm.privacyMode),
             rightLabel: "本月 token 用量",
-            rightVal: MeterFormat.tokens(card.monthToDate.totalTokens)
+            rightVal: PrivacyRedactor.redactTokens(MeterFormat.tokens(card.monthToDate.totalTokens), enabled: vm.privacyMode)
           )
         }
       }
@@ -786,7 +839,8 @@ private struct CodexBarStyleCardView: View {
           points: card.daily30,
           cardHovered: isCardHovered,
           currencySymbol: curSym,
-          billingOnly: isBillingOnlyExternal
+          billingOnly: isBillingOnlyExternal,
+          privacyMode: vm.privacyMode
         )
       }
 
@@ -805,7 +859,9 @@ private struct CodexBarStyleCardView: View {
                   .foregroundColor(primaryText)
                   .lineLimit(1)
                 Spacer()
-                Text("\(MeterFormat.money(win.costUsd, symbol: curSym)) · \(MeterFormat.tokens(win.totalTokens))")
+                let winMoney = PrivacyRedactor.redactCost(MeterFormat.money(win.costUsd, symbol: curSym), enabled: vm.privacyMode)
+                let winTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(win.totalTokens), enabled: vm.privacyMode)
+                Text("\(winMoney) · \(winTok)")
                   .font(.system(size: 11, weight: .semibold))
                   .monospacedDigit()
                   .foregroundColor(primaryText)
@@ -1202,7 +1258,7 @@ private struct CodexBarStyleCardView: View {
           }
 
           VStack(alignment: .leading, spacing: 1) {
-            Text(session.title)
+            Text(PrivacyRedactor.redactText(session.title, enabled: vm.privacyMode))
               .font(.system(size: 11, weight: .medium))
               .foregroundColor(primaryText)
               .lineLimit(1)
@@ -1219,11 +1275,15 @@ private struct CodexBarStyleCardView: View {
 
           Spacer(minLength: 4)
 
-          Text(MeterFormat.tokens(session.totalTokens))
+          Text(PrivacyRedactor.redactTokens(MeterFormat.tokens(session.totalTokens), enabled: vm.privacyMode))
             .font(.system(size: 10.5, weight: .semibold))
             .monospacedDigit()
             .foregroundColor(primaryText)
             .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+          onOpenSession?(session)
         }
       }
     }
@@ -1567,9 +1627,19 @@ struct MenuBarPopoverView: View {
                 vm.startPluginLogin(key)
               }
             }
+          },
+          onOpenSession: { session in
+            vm.selectedSessionForTimeline = SessionTimelineSelection(
+              tool: session.tool,
+              sessionId: session.sessionId,
+              title: session.title
+            )
+            onClosePopover()
+            onOpenMainTab(nil)
           }
         )
         .fixedSize(horizontal: false, vertical: true)
+        .animation(.easeInOut(duration: 0.14), value: vm.privacyMode)
         .background(
           GeometryReader { geo in
             Color.clear.preference(

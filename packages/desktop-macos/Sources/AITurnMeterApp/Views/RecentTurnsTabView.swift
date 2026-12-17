@@ -241,7 +241,7 @@ struct RecentTurnsTabView: View {
             HStack(spacing: 3) {
               Image(systemName: "folder")
                 .font(.system(size: 9.5))
-              Text(ws)
+              Text(PrivacyRedactor.redactPath(ws, enabled: vm.privacyMode))
                 .lineLimit(1)
             }
             .font(.system(size: 10.5))
@@ -251,7 +251,7 @@ struct RecentTurnsTabView: View {
           Spacer()
 
           if let cost = t.estimatedCostUsd {
-            Text(MeterFormat.usd(cost))
+            Text(PrivacyRedactor.redactCost(MeterFormat.usd(cost), enabled: vm.privacyMode))
               .font(.system(size: 11, weight: .semibold))
               .monospacedDigit()
               .foregroundColor(CodexBarPalette.accentBlue)
@@ -259,7 +259,7 @@ struct RecentTurnsTabView: View {
               .padding(.vertical, 1.5)
               .background(CodexBarPalette.accentBlue.opacity(0.10))
               .clipShape(Capsule())
-              .help(costBreakdownText(t) ?? "估算成本")
+              .help(vm.privacyMode ? "隐私模式" : (costBreakdownText(t) ?? "估算成本"))
           }
 
           Text(MeterFormat.timeText(t.completedAtMs))
@@ -271,25 +271,25 @@ struct RecentTurnsTabView: View {
         if let inTok = t.totalInputTokens, let outTok = t.outputTokens {
           HStack(spacing: 6) {
             metricPill(
-              "输入 \(MeterFormat.tokens(inTok))" +
+              "输入 \(PrivacyRedactor.redactTokens(MeterFormat.tokens(inTok), enabled: vm.privacyMode))" +
               (t.cacheRatePct != nil ? " (\(MeterFormat.pct(t.cacheRatePct)))" : "")
             )
-            metricPill("输出 \(MeterFormat.tokens(outTok))")
+            metricPill("输出 \(PrivacyRedactor.redactTokens(MeterFormat.tokens(outTok), enabled: vm.privacyMode))")
             if let tps = t.tps, tps > 0 {
               metricPill(MeterFormat.tps(tps))
             }
             if let saved = t.cacheSavingsUsd, saved > 0 {
-              metricPill("省 \(MeterFormat.usd(saved))")
+              metricPill("省 \(PrivacyRedactor.redactCost(MeterFormat.usd(saved), enabled: vm.privacyMode))")
             }
           }
         } else if let inline = t.inlineText {
-          Text(inline)
+          Text(PrivacyRedactor.redactText(inline, enabled: vm.privacyMode))
             .font(.system(size: 11.5))
             .monospacedDigit()
         }
 
         if let preview = t.replyPreview, !preview.isEmpty {
-          Text(preview)
+          Text(PrivacyRedactor.redactText(preview, enabled: vm.privacyMode))
             .font(.system(size: 11))
             .foregroundColor(.secondary)
             .lineLimit(2)
@@ -300,9 +300,23 @@ struct RecentTurnsTabView: View {
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
 
-        if hasWorkspacePath || appPath != nil {
+        if hasWorkspacePath || appPath != nil || (t.sessionId?.isEmpty == false) {
           HStack(spacing: 8) {
             Spacer()
+            if let sid = t.sessionId, !sid.isEmpty, !toolKey.isEmpty {
+              Button {
+                vm.selectedSessionForTimeline = SessionTimelineSelection(
+                  tool: toolKey,
+                  sessionId: sid,
+                  title: wsName ?? modelName
+                )
+              } label: {
+                Label("时间轴", systemImage: "list.bullet.below.rectangle")
+                  .font(.system(size: 10.5))
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+            }
             if let ws = workspacePath, !ws.isEmpty {
               Button {
                 openWorkspacePath(ws)

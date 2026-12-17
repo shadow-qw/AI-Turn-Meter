@@ -1,14 +1,14 @@
 class AiTurnMeter < Formula
-  desc "Unified local daemon and inline token/TPS meter for Antigravity, Codex, Cursor, and CodeBuddy CN"
+  desc "Unified local daemon, menu bar & MCP meter for Antigravity, Codex, Claude, Cursor, CodeBuddy, Devin, OpenCode, Gemini CLI, and Cline"
   homepage "https://github.com/shadow-qw/AI-Turn-Meter"
-  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.2.44/ai-turn-meter-0.2.44.tar.gz"
-  sha256 "ad72d728d1358b0c88d471df42405bff11f58ca40123fbfe12459b2eda306c65"
+  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.3.0/ai-turn-meter-0.3.0.tar.gz"
+  sha256 "fcb31943cbf1f3d102e89c9a25b8a8437248387ca63f9d7e192b6935f14109c5"
 
   depends_on :macos
   depends_on "node"
 
   def install
-    libexec.install "package.json", "README.md", "packages", "scripts", "dist"
+    libexec.install "package.json", "README.md", "CHANGELOG.md", "packages", "scripts", "examples", "dist"
 
     (bin/"ai-turn-meter").write <<~SH
       #!/bin/bash

@@ -307,6 +307,10 @@ export function renderReceiptAscii(
   if (!usesTokens && typeof totals.cacheSavingsUsd === 'number' && totals.cacheSavingsUsd >= 0.00005) {
     lines.push(padRow('缓存节省', fmt(totals.cacheSavingsUsd), W));
   }
+  if (!usesTokens && receipt.roi && receipt.roi.planFeeUsd > 0 && typeof receipt.roi.multiplier === 'number') {
+    const roiTag = receipt.roi.prorated ? '订阅回本(折算)' : '订阅回本';
+    lines.push(padRow(roiTag, `${receipt.roi.multiplier.toFixed(1)}× (${fmtLine(receipt.roi.planFeeUsd)})`, W));
+  }
   if (!usesTokens && currency !== 'usd') {
     lines.push(padRow('折算汇率', `1 USD = ${rate} CNY`, W));
   }
@@ -401,12 +405,13 @@ export function renderReceiptSvg(
 
   const hasUnpriced = !usesTokens && (totals.unpricedTurnCount || 0) > 0;
   const hasSavings = !usesTokens && (totals.cacheSavingsUsd || 0) > 0;
+  const hasRoi = Boolean(!usesTokens && receipt.roi && receipt.roi.planFeeUsd > 0 && typeof receipt.roi.multiplier === 'number');
   const cardBodyH =
     126 + // Header + Date/Issued
     (heroSecondary ? 128 : 112) + // Hero total
     118 + // 4 summary metrics
     ledgerHeight +
-    126 + (hasSavings ? 22 : 0) + (hasUnpriced ? 20 : 0) + // Token summary
+    126 + (hasSavings ? 22 : 0) + (hasRoi ? 22 : 0) + (hasUnpriced ? 20 : 0) + // Token summary
     76; // Footer
 
   const bottomY = cardTop + cardBodyH;
@@ -569,6 +574,10 @@ export function renderReceiptSvg(
   ];
   if (hasSavings) {
     tokenRows.push(['缓存节省', fmtSingle(totals.cacheSavingsUsd)]);
+  }
+  if (hasRoi) {
+    const roiTitle = receipt.roi.prorated ? '订阅回本(折算)' : '订阅回本';
+    tokenRows.push([roiTitle, `${receipt.roi.multiplier.toFixed(1)}× (${fmtSingle(receipt.roi.planFeeUsd)})`]);
   }
   for (const [k, v] of tokenRows) {
     addText(padX, y, k, { size: 11.5, fill: muted, family: sans });

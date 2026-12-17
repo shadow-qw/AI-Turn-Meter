@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { URL } from 'node:url';
+import { pathToFileURL, URL } from 'node:url';
 import { CodexAdapter } from './adapters/codex.mjs';
 import { AntigravityAdapter, loadAntigravitySessionTitles } from './adapters/antigravity.mjs';
 import { ClaudeCodeAdapter } from './adapters/claude-code.mjs';
 import { DevinAdapter, loadDevinSessionTitles } from './adapters/devin.mjs';
 import { CodeBuddyAdapter } from './adapters/codebuddy.mjs';
+import { OpenCodeAdapter } from './adapters/opencode.mjs';
+import { GeminiCliAdapter } from './adapters/gemini-cli.mjs';
+import { ClineAdapter } from './adapters/cline.mjs';
 import { drainCursorSpool, processCursorHookPayload, syncCursorHistoryEvents } from './adapters/cursor.mjs';
 import { inspectAppsStatusAsync } from './apps.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -31,28 +34,51 @@ import {
   validateEndpointBaseUrl,
 } from './fingerprint.mjs';
 import {
+  buildRemoteToolSetup,
   CURSOR_EVENTS,
   getPackageMeta,
   inspectClaudePlugin,
+  inspectClaudeStatusline,
   installClaudePlugin,
+  installClaudeStatusline,
+  resolvePackageRoot,
   uninstallClaudePlugin,
+  uninstallClaudeStatusline,
 } from './installer.mjs';
 import { normalizeProxyUrl } from './net.mjs';
-import { getPricingDataMeta } from './pricing.mjs';
-import { fetchClaudeQuota, fetchCursorQuota, getAllQuotas, resolveClaudeProxyConfig } from './quota.mjs';
+import { getPricingDataMeta, loadCustomPricing, writeCustomPricingTemplateIfMissing } from './pricing.mjs';
+import { assembleAllQuotas, fetchClaudeQuota, fetchCursorQuota, getAllQuotas, resolveClaudeProxyConfig } from './quota.mjs';
+import { formatDurationZh } from './quota-format.mjs';
 import { renderReceiptAscii, renderReceiptSvg } from './receipt.mjs';
 import { TurnStore } from './store.mjs';
-import { initPricingFeed } from './pricing-feed.mjs';
+import { initPricingFeed, refreshPricingFeedNow, triggerFeedRefreshForUnpriced } from './pricing-feed.mjs';
+import { createKeychainStore, isDefaultKeychainEnabled, KEYCHAIN_REF } from './keychain.mjs';
+import { createStatuspageMonitor } from './statuspage.mjs';
+import { createAlertDispatcher, DEFAULT_ALERT_CONFIG, normalizeAlertConfig, sendWebhook, validateWebhookUrl } from './alerts.mjs';
+import { TOOL_LABELS } from './format.mjs';
 
-const TOOL_KEYS = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy', 'devin'];
+const TOOL_KEYS = [
+  'antigravity',
+  'codex',
+  'claude',
+  'cursor',
+  'codebuddy',
+  'devin',
+  'opencode',
+  'gemini-cli',
+  'cline',
+];
+const VALID_TEMPLATE_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.mjs$/;
 const FINGERPRINT_PROTOCOLS = new Set(['openai', 'responses', 'anthropic', 'gemini']);
 const CURSOR_EVENT_SET = new Set(CURSOR_EVENTS);
 const PROTECTED_ROUTES = new Set([
   'POST /v1/config',
   'POST /v1/cursor/sync-local',
   'POST /v1/claude/sync-local',
+  'POST /v1/claude/statusline',
   'POST /v1/providers/reload',
   'POST /v1/providers/import',
+  'POST /v1/providers/templates/install',
   'DELETE /v1/providers',
   'POST /v1/providers/auth',
   'POST /v1/providers/auth/resume',
@@ -61,27 +87,84 @@ const PROTECTED_ROUTES = new Set([
   'POST /v1/fingerprint/endpoints',
   'DELETE /v1/fingerprint/endpoints',
   'POST /v1/fingerprint/run',
+  'POST /v1/pricing/refresh',
+  'POST /v1/pricing/init-custom',
+  'POST /v1/alerts/test',
+  'GET /v1/accounts',
+  'POST /v1/accounts',
+  'DELETE /v1/accounts',
   'POST /v1/ingest',
 ]);
 
-function loadMeterConfig(configPath) {
+function hydrateOrMigrateSecret(rawVal, kcAccount, keychainStore, useKeychain) {
+  const canKc = Boolean(useKeychain && keychainStore?.isAvailable?.());
+  if (rawVal === KEYCHAIN_REF) {
+    if (canKc) {
+      const val = keychainStore.get(kcAccount);
+      return { value: typeof val === 'string' && val.trim() ? val.trim() : null, migrated: false };
+    }
+    return { value: null, migrated: false };
+  }
+  if (typeof rawVal === 'string' && rawVal.trim()) {
+    const clean = rawVal.trim();
+    if (canKc) {
+      const ok = keychainStore.set(kcAccount, clean);
+      return { value: clean, migrated: ok };
+    }
+    return { value: clean, migrated: false };
+  }
+  return { value: null, migrated: false };
+}
+
+function loadMeterConfig(configPath, { keychainStore = null } = {}) {
   const defaults = {
     enabled: true,
-    tools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
+    tools: {
+      antigravity: true,
+      codex: true,
+      claude: true,
+      cursor: true,
+      codebuddy: true,
+      devin: true,
+      opencode: true,
+      'gemini-cli': true,
+      cline: true,
+    },
     inlineEnabled: true,
-    inlineTools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
+    inlineTools: {
+      antigravity: true,
+      codex: true,
+      claude: true,
+      cursor: true,
+      codebuddy: true,
+      devin: true,
+      opencode: true,
+      'gemini-cli': true,
+      cline: true,
+    },
+    useKeychain: true,
     cursorCookie: null,
     claudeCookie: null,
     claudeProxyUrl: null,
     claudeQuotaEnabled: false,
+    alerts: { ...DEFAULT_ALERT_CONFIG },
+    webhookUrl: null,
+    webhookSecret: null,
+    costBudgetDailyUsd: null,
+    costBudgetWeeklyUsd: null,
+    costBudgetMonthlyUsd: null,
+    toolBudgets: {},
+    planFeesUsd: {},
+    accountProfiles: [],
     fingerprintEndpoints: [],
   };
-  if (!configPath || !existsSync(configPath)) return defaults;
+  if (!configPath || !existsSync(configPath)) return { config: defaults, migrated: false };
   try {
     chmodSync(configPath, 0o600);
   } catch {}
   try {
     const raw = JSON.parse(readFileSync(configPath, 'utf8'));
+    const useKeychain = typeof raw?.useKeychain === 'boolean' ? raw.useKeychain : true;
     const tools = { ...defaults.tools };
     const inlineTools = { ...defaults.inlineTools };
     for (const k of TOOL_KEYS) {
@@ -95,66 +178,128 @@ function loadMeterConfig(configPath) {
         }
       }
     }
-    const cursorCookie =
-      typeof raw?.cursorCookie === 'string' && raw.cursorCookie.trim()
-        ? raw.cursorCookie.trim()
-        : null;
-    const claudeCookie =
-      typeof raw?.claudeCookie === 'string' && raw.claudeCookie.trim()
-        ? raw.claudeCookie.trim()
-        : null;
+    let migrated = false;
+    const curRes = hydrateOrMigrateSecret(raw?.cursorCookie, 'config:cursorCookie', keychainStore, useKeychain);
+    if (curRes.migrated) migrated = true;
+    const claudeRes = hydrateOrMigrateSecret(raw?.claudeCookie, 'config:claudeCookie', keychainStore, useKeychain);
+    if (claudeRes.migrated) migrated = true;
+    const webhookUrlRes = hydrateOrMigrateSecret(raw?.webhookUrl, 'config:webhookUrl', keychainStore, useKeychain);
+    if (webhookUrlRes.migrated) migrated = true;
+    const webhookSecRes = hydrateOrMigrateSecret(raw?.webhookSecret, 'config:webhookSecret', keychainStore, useKeychain);
+    if (webhookSecRes.migrated) migrated = true;
+    const cursorCookie = curRes.value;
+    const claudeCookie = claudeRes.value;
     const claudeProxyUrl = normalizeProxyUrl(raw?.claudeProxyUrl);
+    const toolBudgets = {};
+    if (raw?.toolBudgets && typeof raw.toolBudgets === 'object' && !Array.isArray(raw.toolBudgets)) {
+      for (const [tk, tb] of Object.entries(raw.toolBudgets)) {
+        if (!tb || typeof tb !== 'object') continue;
+        const entry = {};
+        if (Number.isFinite(Number(tb.dailyUsd)) && Number(tb.dailyUsd) > 0) entry.dailyUsd = Number(tb.dailyUsd);
+        if (Number.isFinite(Number(tb.weeklyUsd)) && Number(tb.weeklyUsd) > 0) entry.weeklyUsd = Number(tb.weeklyUsd);
+        if (Number.isFinite(Number(tb.monthlyUsd)) && Number(tb.monthlyUsd) > 0) entry.monthlyUsd = Number(tb.monthlyUsd);
+        if (Object.keys(entry).length > 0) toolBudgets[tk] = entry;
+      }
+    }
+    const planFeesUsd = {};
+    if (raw?.planFeesUsd && typeof raw.planFeesUsd === 'object' && !Array.isArray(raw.planFeesUsd)) {
+      for (const [tk, fee] of Object.entries(raw.planFeesUsd)) {
+        if (Number.isFinite(Number(fee)) && Number(fee) > 0) {
+          planFeesUsd[tk] = Number(fee);
+        }
+      }
+    }
+    const accountProfiles = Array.isArray(raw?.accountProfiles)
+      ? raw.accountProfiles
+          .filter((p) => p && typeof p === 'object' && typeof p.tool === 'string' && p.tool.trim())
+          .map((p) => {
+            const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `acc-${randomUUID().slice(0, 8)}`;
+            const secRes = hydrateOrMigrateSecret(p.cookie, `profile:${id}:secret`, keychainStore, useKeychain);
+            if (secRes.migrated) migrated = true;
+            return {
+              id,
+              tool: p.tool.trim(),
+              label: typeof p.label === 'string' && p.label.trim() ? p.label.trim().slice(0, 48) : null,
+              email: typeof p.email === 'string' && p.email.trim() ? p.email.trim() : null,
+              geminiRoot: typeof p.geminiRoot === 'string' && p.geminiRoot.trim() ? p.geminiRoot.trim() : null,
+              codexHome: typeof p.codexHome === 'string' && p.codexHome.trim() ? p.codexHome.trim() : null,
+              cookie: secRes.value || null,
+              enabled: typeof p.enabled === 'boolean' ? p.enabled : true,
+            };
+          })
+      : [];
     const fingerprintEndpoints = Array.isArray(raw?.fingerprintEndpoints)
       ? raw.fingerprintEndpoints
           .filter((ep) => ep && typeof ep === 'object' && typeof ep.baseUrl === 'string' && ep.baseUrl.trim())
-          .map((ep) => ({
-            id: typeof ep.id === 'string' && ep.id.trim() ? ep.id.trim() : `ep-${randomUUID().slice(0, 8)}`,
-            name: typeof ep.name === 'string' && ep.name.trim() ? ep.name.trim() : ep.model || '自定义端点',
-            protocol:
-              typeof ep.protocol === 'string' && FINGERPRINT_PROTOCOLS.has(ep.protocol.trim().toLowerCase())
-                ? ep.protocol.trim().toLowerCase()
-                : 'openai',
-            baseUrl: ep.baseUrl.trim(),
-            model: typeof ep.model === 'string' ? ep.model.trim() : '',
-            apiKey: typeof ep.apiKey === 'string' ? ep.apiKey.trim() : '',
-            createdAtMs: Number(ep.createdAtMs) || Date.now(),
-          }))
+          .map((ep) => {
+            const epId = typeof ep.id === 'string' && ep.id.trim() ? ep.id.trim() : `ep-${randomUUID().slice(0, 8)}`;
+            const keyRes = hydrateOrMigrateSecret(ep.apiKey, `fingerprint:${epId}:apiKey`, keychainStore, useKeychain);
+            if (keyRes.migrated) migrated = true;
+            return {
+              id: epId,
+              name: typeof ep.name === 'string' && ep.name.trim() ? ep.name.trim() : ep.model || '自定义端点',
+              protocol:
+                typeof ep.protocol === 'string' && FINGERPRINT_PROTOCOLS.has(ep.protocol.trim().toLowerCase())
+                  ? ep.protocol.trim().toLowerCase()
+                  : 'openai',
+              baseUrl: ep.baseUrl.trim(),
+              model: typeof ep.model === 'string' ? ep.model.trim() : '',
+              apiKey: keyRes.value || '',
+              createdAtMs: Number(ep.createdAtMs) || Date.now(),
+            };
+          })
       : [];
     return {
-      enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : true,
-      tools,
-      inlineEnabled: typeof raw?.inlineEnabled === 'boolean' ? raw.inlineEnabled : true,
-      inlineTools,
-      cursorCookie,
-      claudeCookie,
-      claudeProxyUrl,
-      claudeQuotaEnabled: typeof raw?.claudeQuotaEnabled === 'boolean' ? raw.claudeQuotaEnabled : false,
-      quotaRefreshSecs:
-        Number.isFinite(Number(raw?.quotaRefreshSecs)) && Number(raw.quotaRefreshSecs) >= 5
-          ? Math.min(3600, Math.round(Number(raw.quotaRefreshSecs)))
-          : null,
-      costBudgetDailyUsd:
-        Number.isFinite(Number(raw?.costBudgetDailyUsd)) && Number(raw.costBudgetDailyUsd) > 0
-          ? Number(raw.costBudgetDailyUsd)
-          : null,
-      costBudgetWeeklyUsd:
-        Number.isFinite(Number(raw?.costBudgetWeeklyUsd)) && Number(raw.costBudgetWeeklyUsd) > 0
-          ? Number(raw.costBudgetWeeklyUsd)
-          : null,
-      fingerprintEndpoints,
+      migrated,
+      config: {
+        enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : true,
+        tools,
+        inlineEnabled: typeof raw?.inlineEnabled === 'boolean' ? raw.inlineEnabled : true,
+        inlineTools,
+        useKeychain,
+        cursorCookie,
+        claudeCookie,
+        claudeProxyUrl,
+        claudeQuotaEnabled: typeof raw?.claudeQuotaEnabled === 'boolean' ? raw.claudeQuotaEnabled : false,
+        quotaRefreshSecs:
+          Number.isFinite(Number(raw?.quotaRefreshSecs)) && Number(raw.quotaRefreshSecs) >= 5
+            ? Math.min(3600, Math.round(Number(raw.quotaRefreshSecs)))
+            : null,
+        costBudgetDailyUsd:
+          Number.isFinite(Number(raw?.costBudgetDailyUsd)) && Number(raw.costBudgetDailyUsd) > 0
+            ? Number(raw.costBudgetDailyUsd)
+            : null,
+        costBudgetWeeklyUsd:
+          Number.isFinite(Number(raw?.costBudgetWeeklyUsd)) && Number(raw.costBudgetWeeklyUsd) > 0
+            ? Number(raw.costBudgetWeeklyUsd)
+            : null,
+        costBudgetMonthlyUsd:
+          Number.isFinite(Number(raw?.costBudgetMonthlyUsd)) && Number(raw.costBudgetMonthlyUsd) > 0
+            ? Number(raw.costBudgetMonthlyUsd)
+            : null,
+        alerts: normalizeAlertConfig(raw?.alerts),
+        webhookUrl: webhookUrlRes.value ? validateWebhookUrl(webhookUrlRes.value) : null,
+        webhookSecret: webhookSecRes.value || null,
+        toolBudgets,
+        planFeesUsd,
+        accountProfiles,
+        fingerprintEndpoints,
+      },
     };
   } catch {
-    return defaults;
+    return { config: defaults, migrated: false };
   }
 }
 
-function publicConfig(cfg) {
+function publicConfig(cfg, { secretStorage = 'file' } = {}) {
   const claudeProxy = resolveClaudeProxyConfig({ claudeProxyUrl: cfg.claudeProxyUrl });
   return {
     enabled: cfg.enabled,
     tools: cfg.tools,
     inlineEnabled: cfg.inlineEnabled !== false,
     inlineTools: cfg.inlineTools,
+    useKeychain: cfg.useKeychain !== false,
+    secretStorage,
     hasCursorCookie: Boolean(cfg.cursorCookie && cfg.cursorCookie.trim()),
     hasClaudeCookie: Boolean(cfg.claudeCookie && cfg.claudeCookie.trim()),
     claudeProxyUrl: cfg.claudeProxyUrl || null,
@@ -164,6 +309,18 @@ function publicConfig(cfg) {
     quotaRefreshSecs: Number.isFinite(cfg.quotaRefreshSecs) ? cfg.quotaRefreshSecs : null,
     costBudgetDailyUsd: Number.isFinite(cfg.costBudgetDailyUsd) ? cfg.costBudgetDailyUsd : null,
     costBudgetWeeklyUsd: Number.isFinite(cfg.costBudgetWeeklyUsd) ? cfg.costBudgetWeeklyUsd : null,
+    costBudgetMonthlyUsd: Number.isFinite(cfg.costBudgetMonthlyUsd) ? cfg.costBudgetMonthlyUsd : null,
+    alerts: normalizeAlertConfig(cfg.alerts),
+    hasWebhookUrl: Boolean(cfg.webhookUrl && cfg.webhookUrl.trim()),
+    hasWebhookSecret: Boolean(cfg.webhookSecret && cfg.webhookSecret.trim()),
+    toolBudgets: cfg.toolBudgets || {},
+    planFeesUsd: cfg.planFeesUsd || {},
+    accountProfiles: Array.isArray(cfg.accountProfiles)
+      ? cfg.accountProfiles.map(({ cookie, ...rest }) => ({
+          ...rest,
+          hasCookie: Boolean(cookie && cookie.trim()),
+        }))
+      : [],
   };
 }
 
@@ -183,13 +340,18 @@ export function createMeterServer({
   claudeRoot = undefined,
   magpieRoot = undefined,
   devinRoot = undefined,
+  opencodeRoot = undefined,
+  clineRoots = undefined,
   authToken = null,
   requireAuthToken = true,
   enableWatchers = true,
   enableCdp = process.env.AI_TURN_METER_DISABLE_CDP !== '1',
   enableAntigravityRpc = true,
   enableQuotaProbe = enableWatchers,
+  enableStatusProbe = enableQuotaProbe,
   enableExternalProviders = true,
+  keychain = undefined,
+  useKeychain = undefined,
   claudePluginHomeDir = homedir(),
   claudePluginRoot = undefined,
   enableClaudePluginSync = enableWatchers && claudeRoot === undefined && magpieRoot === undefined,
@@ -199,15 +361,9 @@ export function createMeterServer({
   nowFn = () => Date.now(),
   pricingFeed = false,
 } = {}) {
-  if (pricingFeed === true) {
-    initPricingFeed({
-      stateDir:
-        stateDir ||
-        (dbPath && dbPath !== ':memory:' ? dirname(dbPath) : undefined) ||
-        defaultStateDir(),
-    });
-  }
-  const store = new TurnStore(dbPath);
+  const store = new TurnStore(dbPath, {
+    ...(stateDir ? { customPricingPath: join(stateDir, 'custom-pricing.json') } : {}),
+  });
   const effectiveDbPath = dbPath !== undefined ? dbPath : store.dbPath;
   const hookStateDir =
     stateDir || (effectiveDbPath && effectiveDbPath !== ':memory:' ? dirname(effectiveDbPath) : undefined);
@@ -216,13 +372,308 @@ export function createMeterServer({
   const eldMonitor = monitorEventLoopDelay({ resolution: 50 });
   eldMonitor.enable();
   const configPath = hookStateDir ? join(hookStateDir, 'config.json') : null;
+  const keychainStore =
+    keychain ??
+    createKeychainStore({
+      enabled: useKeychain ?? isDefaultKeychainEnabled(hookStateDir),
+    });
+  const loadedCfg = loadMeterConfig(configPath, { keychainStore });
+  let config = loadedCfg.config;
   const resolvedProvidersDir = providersDir || defaultExternalProvidersDir(hookStateDir);
-  const externalProviders = new ExternalProviderRegistry({ providersDir: resolvedProvidersDir });
-  let config = loadMeterConfig(configPath);
+  const externalProviders = new ExternalProviderRegistry({
+    providersDir: resolvedProvidersDir,
+    keychain: keychainStore,
+    useKeychain: config.useKeychain !== false,
+  });
+  const statusMonitor = createStatuspageMonitor();
+  const alertDispatcher = createAlertDispatcher({ toolLabels: TOOL_LABELS });
   // Keychain material handed over by「读取本机」. Kept in memory only (never persisted), so a
   // one-time keychain approval keeps quota sync working until the daemon restarts.
   let claudeLocalCreds = { passwords: [], cliCredentials: [] };
-  const pricingMeta = getPricingDataMeta();
+  function currentPricingMeta() {
+    const customRates = store.customPricingPath ? loadCustomPricing(store.customPricingPath) : null;
+    return getPricingDataMeta(customRates);
+  }
+  function currentSecretStorage() {
+    return config.useKeychain !== false && keychainStore.isAvailable() ? 'keychain' : 'file';
+  }
+  function currentPublicConfig() {
+    return publicConfig(config, { secretStorage: currentSecretStorage() });
+  }
+
+  function computeCostBudgets(nowMs = nowFn()) {
+    try {
+      const magpieUsage =
+        typeof store.getHostUsageBudget === 'function'
+          ? store.getHostUsageBudget({ host: 'claude-magpie', nowMs })
+          : null;
+      const hasMagpie = Boolean(magpieUsage && magpieUsage.trailing7dTurns > 0);
+      const toolBudgetKeys = Object.keys(config.toolBudgets || {});
+      const hasGlobalLimits =
+        (Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
+        (Number.isFinite(config.costBudgetWeeklyUsd) && config.costBudgetWeeklyUsd > 0) ||
+        (Number.isFinite(config.costBudgetMonthlyUsd) && config.costBudgetMonthlyUsd > 0);
+      const hasLimits = hasGlobalLimits || toolBudgetKeys.length > 0;
+      if (!hasLimits && !hasMagpie) return null;
+      const mk = (limit, used) =>
+        Number.isFinite(limit) && limit > 0
+          ? {
+              limitUsd: limit,
+              usedUsd: Number((used || 0).toFixed(4)),
+              pct: Number(Math.min(999, ((used || 0) / limit) * 100).toFixed(1)),
+              exceeded: (used || 0) >= limit,
+            }
+          : null;
+      const usage = hasLimits ? store.getCostBudgetUsage({ nowMs }) : null;
+      const byTool = {};
+      if (usage?.byTool && toolBudgetKeys.length > 0) {
+        for (const tk of toolBudgetKeys) {
+          const tb = config.toolBudgets[tk];
+          const tu = usage.byTool[tk] || { todayCostUsd: 0, trailing7dCostUsd: 0, monthCostUsd: 0 };
+          const d = mk(tb?.dailyUsd, tu.todayCostUsd);
+          const w = mk(tb?.weeklyUsd, tu.trailing7dCostUsd);
+          const m = mk(tb?.monthlyUsd, tu.monthCostUsd);
+          if (d || w || m) {
+            byTool[tk] = { ...(d ? { daily: d } : {}), ...(w ? { weekly: w } : {}), ...(m ? { monthly: m } : {}) };
+          }
+        }
+      }
+      return {
+        daily: hasGlobalLimits ? mk(config.costBudgetDailyUsd, usage?.todayCostUsd) : null,
+        weekly: hasGlobalLimits ? mk(config.costBudgetWeeklyUsd, usage?.trailing7dCostUsd) : null,
+        ...(hasGlobalLimits && Number.isFinite(config.costBudgetMonthlyUsd) && config.costBudgetMonthlyUsd > 0
+          ? { monthly: mk(config.costBudgetMonthlyUsd, usage?.monthCostUsd) }
+          : {}),
+        ...(Object.keys(byTool).length > 0 ? { byTool } : {}),
+        ...(hasMagpie
+          ? {
+              magpie: {
+                ...magpieUsage,
+                daily: mk(config.costBudgetDailyUsd, magpieUsage.todayCostUsd),
+                weekly: mk(config.costBudgetWeeklyUsd, magpieUsage.trailing7dCostUsd),
+              },
+            }
+          : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function computeUsageRoi(usageSummary) {
+    const fees = config.planFeesUsd || {};
+    const feeEntries = Object.entries(fees).filter(
+      ([tk, val]) => Number.isFinite(val) && val > 0 && config.tools[tk] !== false
+    );
+    if (feeEntries.length === 0) return null;
+    let totalFee = 0;
+    let totalApi = 0;
+    const byTool = {};
+    for (const [tk, fee] of feeEntries) {
+      const apiCost = usageSummary?.cards?.[tk]?.month?.costUsd ?? 0;
+      totalFee += fee;
+      totalApi += apiCost;
+      byTool[tk] = {
+        planFeeUsd: Number(fee.toFixed(2)),
+        apiCostUsd: Number(apiCost.toFixed(4)),
+        multiplier: Number((apiCost / fee).toFixed(2)),
+        netSavingsUsd: Number((apiCost - fee).toFixed(4)),
+      };
+    }
+    return {
+      total: {
+        planFeeUsd: Number(totalFee.toFixed(2)),
+        apiCostUsd: Number(totalApi.toFixed(4)),
+        multiplier: totalFee > 0 ? Number((totalApi / totalFee).toFixed(2)) : null,
+        netSavingsUsd: Number((totalApi - totalFee).toFixed(4)),
+      },
+      byTool,
+    };
+  }
+
+  function computeReceiptRoi(receipt) {
+    const fees = config.planFeesUsd || {};
+    const targetTools =
+      receipt.toolFilter && receipt.toolFilter !== 'all'
+        ? [receipt.toolFilter]
+        : Object.keys(fees).filter((tk) => config.tools[tk] !== false);
+    let monthlyFee = 0;
+    for (const tk of targetTools) {
+      const f = fees[tk];
+      if (Number.isFinite(f) && f > 0) monthlyFee += f;
+    }
+    if (!(monthlyFee > 0)) return null;
+    const spanDays = receipt.scope === 'week' ? 7 : receipt.scope === 'month' ? 30 : 1;
+    const prorated = receipt.scope !== 'month';
+    const planFeeUsd = Number(((monthlyFee * spanDays) / 30).toFixed(4));
+    const apiCostUsd = receipt?.totals?.estimatedCostUsd;
+    if (typeof apiCostUsd !== 'number' || !Number.isFinite(apiCostUsd) || !(planFeeUsd > 0)) return null;
+    return {
+      planFeeUsd,
+      apiCostUsd: Number(apiCostUsd.toFixed(4)),
+      multiplier: Number((apiCostUsd / planFeeUsd).toFixed(2)),
+      netSavingsUsd: Number((apiCostUsd - planFeeUsd).toFixed(4)),
+      prorated,
+    };
+  }
+
+  function refreshCachedWindowsTime(windows, nowMs) {
+    if (!Array.isArray(windows)) return [];
+    return windows.map((w) => {
+      if (!w || typeof w !== 'object') return w;
+      if (typeof w.resetAtMs === 'number' && Number.isFinite(w.resetAtMs)) {
+        if (w.resetAtMs <= nowMs) {
+          return { ...w, resetText: '预计已重置 · 切回账号后刷新' };
+        }
+        return { ...w, resetText: `${formatDurationZh((w.resetAtMs - nowMs) / 1000)}后重置` };
+      }
+      return w;
+    });
+  }
+
+  function reconcileAndRecordQuotas(quotas, nowMs = nowFn()) {
+    if (!quotas || typeof quotas !== 'object') return quotas;
+    const snapEntries = [];
+    const nextRaw = { ...quotas };
+    let mutatedAccounts = false;
+    const profileLabelByKey = new Map();
+    for (const p of config.accountProfiles || []) {
+      if (p?.label && p?.email) profileLabelByKey.set(`${p.tool}:${p.email.toLowerCase()}`, p.label);
+      if (p?.label && p?.id) profileLabelByKey.set(`${p.tool}:${p.id}`, p.label);
+    }
+
+    for (const toolKey of ['codex', 'claude', 'antigravity', 'cursor', 'devin', 'codebuddy']) {
+      if (config.tools[toolKey] === false) continue;
+      const toolSnap = quotas[toolKey];
+      if (!toolSnap) continue;
+      const liveAccounts = Array.isArray(toolSnap.accounts) && toolSnap.accounts.length > 0
+        ? toolSnap.accounts
+        : toolSnap.accountEmail || (toolSnap.quotaWindows && toolSnap.quotaWindows.length > 0)
+          ? [
+              {
+                id: toolSnap.accountEmail ? toolSnap.accountEmail.toLowerCase() : 'default',
+                accountEmail: toolSnap.accountEmail || null,
+                planTitle: toolSnap.planTitle || null,
+                quotaWindows: toolSnap.quotaWindows || [],
+                resetCreditsText: toolSnap.resetCreditsText || null,
+                quotaHint: toolSnap.quotaHint || null,
+                isActive: true,
+                stale: Boolean(toolSnap.stale),
+                fetchedAtMs: nowMs,
+                source: 'live',
+              },
+            ]
+          : [];
+
+      const liveKeys = new Set();
+      for (const acc of liveAccounts) {
+        const accKey = (acc.accountEmail || acc.id || 'default').toLowerCase();
+        liveKeys.add(accKey);
+        const customLabel = acc.label || profileLabelByKey.get(`${toolKey}:${accKey}`) || undefined;
+        const payload = { ...acc, ...(customLabel ? { label: customLabel } : {}) };
+        if (acc.accountEmail || (acc.quotaWindows && acc.quotaWindows.length > 0)) {
+          try {
+            store.upsertAccountQuota(toolKey, accKey, payload, nowMs);
+          } catch {}
+        }
+        if (!acc.stale) {
+          for (const w of acc.quotaWindows || []) {
+            snapEntries.push({
+              tool: toolKey,
+              accountKey: accKey,
+              windowId: w.id,
+              windowTitle: w.title,
+              windowKind: w.windowKind || null,
+              remainingPct: w.remainingPct,
+              pacePct: w.pacePct ?? null,
+              windowSeconds: w.windowSeconds ?? null,
+              resetAtMs: w.resetAtMs ?? null,
+            });
+          }
+        }
+      }
+
+      try {
+        const cachedRows = store.listAccountQuotas(toolKey);
+        if (cachedRows.length > 0) {
+          const merged = liveAccounts.map((acc) => {
+            const k = (acc.accountEmail || acc.id || 'default').toLowerCase();
+            const row = cachedRows.find((r) => r.accountKey === k);
+            const label = acc.label || row?.label || profileLabelByKey.get(`${toolKey}:${k}`) || null;
+            return label ? { ...acc, label } : acc;
+          });
+          for (const row of cachedRows) {
+            if (liveKeys.has(row.accountKey) || !row.snapshot) continue;
+            merged.push({
+              ...row.snapshot,
+              id: row.accountKey,
+              label: row.label || row.snapshot.label || profileLabelByKey.get(`${toolKey}:${row.accountKey}`) || null,
+              accountEmail: row.accountEmail || row.snapshot.accountEmail || null,
+              planTitle: row.planTitle || row.snapshot.planTitle || null,
+              quotaWindows: refreshCachedWindowsTime(row.snapshot.quotaWindows, nowMs),
+              isActive: false,
+              stale: true,
+              fetchedAtMs: row.lastSeenAtMs,
+              source: 'cached',
+            });
+            mutatedAccounts = true;
+          }
+          if (merged.length > 1 || (liveAccounts.length === 0 && merged.length > 0)) {
+            const primary = merged[0];
+            nextRaw[toolKey] = {
+              ...toolSnap,
+              ...(liveAccounts.length === 0 && primary
+                ? {
+                    accountEmail: primary.accountEmail,
+                    planTitle: primary.planTitle,
+                    quotaWindows: primary.quotaWindows,
+                    resetCreditsText: primary.resetCreditsText,
+                    stale: true,
+                  }
+                : {}),
+              accounts: merged,
+            };
+            mutatedAccounts = true;
+          }
+        }
+      } catch {}
+    }
+
+    if (snapEntries.length > 0) {
+      try {
+        store.recordQuotaSnapshots(snapEntries, nowMs);
+      } catch {}
+    }
+
+    const resultQuotas = mutatedAccounts ? assembleAllQuotas(nextRaw, config.tools) : quotas;
+    try {
+      const budgets = computeCostBudgets(nowMs);
+      alertDispatcher.evaluate({
+        quotas: resultQuotas,
+        costBudgets: budgets,
+        alertConfig: config.alerts,
+        webhookUrl: config.webhookUrl,
+        webhookSecret: config.webhookSecret,
+        masterEnabled: config.enabled !== false,
+        enabledTools: config.tools,
+        nowMs,
+      });
+    } catch {}
+    return resultQuotas;
+  }
+  if (pricingFeed === true) {
+    initPricingFeed({
+      stateDir: hookStateDir || defaultStateDir(),
+      onUpdated: () => {
+        try {
+          store.invalidateReadCaches?.();
+          if (sseClients.size > 0) {
+            broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+          }
+        } catch {}
+      },
+    });
+  }
   /** @type {Map<http.ServerResponse, NodeJS.Timeout>} */
   const sseClients = new Map();
   const MAX_SSE_CLIENTS = 64;
@@ -246,6 +697,7 @@ export function createMeterServer({
       claudeSafeStoragePasswords: claudeLocalCreds.passwords,
       claudeCliCredentials: claudeLocalCreds.cliCredentials,
       enabledTools: config.tools,
+      accountProfiles: config.accountProfiles || [],
       ttlMs:
         Number.isFinite(config.quotaRefreshSecs) && config.quotaRefreshSecs >= 5
           ? Math.round(config.quotaRefreshSecs * 1000)
@@ -313,10 +765,42 @@ export function createMeterServer({
 
   function persistConfig() {
     if (!configPath) return;
+    const canKc = Boolean(config.useKeychain !== false && keychainStore.isAvailable());
+    const persistSecretField = (val, kcAccount) => {
+      const clean = typeof val === 'string' && val.trim() ? val.trim() : null;
+      if (canKc) {
+        if (!clean) {
+          keychainStore.delete(kcAccount);
+          return null;
+        }
+        return keychainStore.set(kcAccount, clean) ? KEYCHAIN_REF : clean;
+      }
+      if (keychainStore.isAvailable()) {
+        keychainStore.delete(kcAccount);
+      }
+      return clean;
+    };
+
+    const diskConfig = {
+      ...config,
+      cursorCookie: persistSecretField(config.cursorCookie, 'config:cursorCookie'),
+      claudeCookie: persistSecretField(config.claudeCookie, 'config:claudeCookie'),
+      webhookUrl: persistSecretField(config.webhookUrl, 'config:webhookUrl'),
+      webhookSecret: persistSecretField(config.webhookSecret, 'config:webhookSecret'),
+      accountProfiles: (config.accountProfiles || []).map((p) => ({
+        ...p,
+        cookie: persistSecretField(p.cookie, `profile:${p.id}:secret`),
+      })),
+      fingerprintEndpoints: (config.fingerprintEndpoints || []).map((ep) => ({
+        ...ep,
+        apiKey: persistSecretField(ep.apiKey, `fingerprint:${ep.id}:apiKey`) || '',
+      })),
+    };
+
     mkdirSync(dirname(configPath), { recursive: true });
     const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
     try {
-      writeFileSync(tmpPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+      writeFileSync(tmpPath, `${JSON.stringify(diskConfig, null, 2)}\n`, { mode: 0o600 });
       chmodSync(tmpPath, 0o600);
       renameSync(tmpPath, configPath);
     } catch (err) {
@@ -325,6 +809,12 @@ export function createMeterServer({
       } catch {}
       throw err;
     }
+  }
+
+  if (loadedCfg.migrated) {
+    try {
+      persistConfig();
+    } catch {}
   }
 
   function broadcast(event, data) {
@@ -353,8 +843,11 @@ export function createMeterServer({
 
   function onTurnsChanged(records) {
     if (!records || records.length === 0) return;
+    if (pricingFeed === true && records.some((r) => r.estimatedCostUsd == null && r.model && r.model !== 'unknown')) {
+      triggerFeedRefreshForUnpriced({ stateDir: hookStateDir || defaultStateDir() });
+    }
     if (sseClients.size > 0) {
-      const state = { ...store.getState(20, config.tools), config: publicConfig(config) };
+      const state = { ...store.getState(20, config.tools), config: currentPublicConfig() };
       broadcast('state', state);
       if (records.length <= 15) {
         for (const r of records) {
@@ -459,6 +952,24 @@ export function createMeterServer({
     ...(devinRoot !== undefined ? { devinRoot } : {}),
     isEnabled: () => isToolEnabled('devin'),
   });
+  const opencodeAdapter = new OpenCodeAdapter({
+    store,
+    onTurns: onTurnsChanged,
+    ...(opencodeRoot !== undefined ? { opencodeRoot } : {}),
+    isEnabled: () => isToolEnabled('opencode'),
+  });
+  const geminiCliAdapter = new GeminiCliAdapter({
+    store,
+    onTurns: onTurnsChanged,
+    ...(geminiRoot !== undefined ? { geminiRoot } : {}),
+    isEnabled: () => isToolEnabled('gemini-cli'),
+  });
+  const clineAdapter = new ClineAdapter({
+    store,
+    onTurns: onTurnsChanged,
+    ...(clineRoots !== undefined ? { storageRoots: clineRoots } : {}),
+    isEnabled: () => isToolEnabled('cline'),
+  });
 
   const adapterScanHealth = new Map();
   function instrumentAdapterScan(tool, adapter) {
@@ -539,6 +1050,9 @@ export function createMeterServer({
   instrumentAdapterScan('antigravity', antigravityAdapter);
   instrumentAdapterScan('codebuddy', codeBuddyAdapter);
   instrumentAdapterScan('devin', devinAdapter);
+  instrumentAdapterScan('opencode', opencodeAdapter);
+  instrumentAdapterScan('gemini-cli', geminiCliAdapter);
+  instrumentAdapterScan('cline', clineAdapter);
 
   function getAdapterScanHealth() {
     return Object.fromEntries(
@@ -614,11 +1128,12 @@ export function createMeterServer({
     }
     try {
     const isOpenHealthRoute = req.method === 'GET' && url.pathname === '/health';
-    const isCursorHookIngest = req.method === 'POST' && url.pathname === '/v1/ingest/cursor-hook';
+    const isIngestRoute =
+      req.method === 'POST' && (url.pathname === '/v1/ingest' || url.pathname === '/v1/ingest/cursor-hook');
     if (requireAuthToken && !isOpenHealthRoute) {
       const authed =
         verifyDaemonToken(req, effectiveToken) ||
-        (isCursorHookIngest && verifyDaemonToken(req, effectiveIngestToken));
+        (isIngestRoute && verifyDaemonToken(req, effectiveIngestToken));
       if (!authed) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
@@ -636,6 +1151,9 @@ export function createMeterServer({
           ['antigravity', antigravityAdapter],
           ['codebuddy', codeBuddyAdapter],
           ['devin', devinAdapter],
+          ['opencode', opencodeAdapter],
+          ['gemini-cli', geminiCliAdapter],
+          ['cline', clineAdapter],
         ].map(([key, adapter]) => [
           key,
           {
@@ -674,7 +1192,7 @@ export function createMeterServer({
       const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
       const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(100, parsedLimit) : 20;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ...store.getState(limit, config.tools), config: publicConfig(config) }));
+      res.end(JSON.stringify({ ...store.getState(limit, config.tools), config: currentPublicConfig() }));
       return;
     }
 
@@ -689,7 +1207,7 @@ export function createMeterServer({
           : Promise.resolve([]),
       ])
         .then(async ([baseApps, extList]) => {
-          const state = { ...store.getState(30, config.tools), config: publicConfig(config) };
+          const state = { ...store.getState(30, config.tools), config: currentPublicConfig() };
           const apps = Object.fromEntries(await Promise.all(Object.entries(baseApps).map(async ([k, entry]) => {
             const inlinePages = cdpInjector && entry.cdpPort && isInlineEnabled(k)
               ? await cdpInjector.getMountReports(k) : undefined;
@@ -711,6 +1229,7 @@ export function createMeterServer({
               apps,
               externalProviders: extList,
               providersDir: externalProviders.providersDir,
+              incidents: statusMonitor.getCached(),
               state,
             })
           );
@@ -738,7 +1257,7 @@ export function createMeterServer({
       )
         .catch(() => ({ providers: [] }))
         .then((out) => {
-          broadcast('state', { ...store.getState(20, config.tools), config: publicConfig(config) });
+          broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
           if (!res.headersSent) {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ ok: true, cleared, providers: out.providers || [] }));
@@ -761,7 +1280,7 @@ export function createMeterServer({
           if (rmRes.key && Object.prototype.hasOwnProperty.call(config.tools, rmRes.key)) {
             delete config.tools[rmRes.key];
             persistConfig();
-            broadcast('state', { ...store.getState(20, config.tools), config: publicConfig(config) });
+            broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
           }
           const providers = enableExternalProviders
             ? await externalProviders.listMetadata({ enabledTools: config.tools }).catch(() => [])
@@ -816,7 +1335,108 @@ export function createMeterServer({
 
     if (req.method === 'GET' && url.pathname === '/v1/config') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(publicConfig(config)));
+      res.end(JSON.stringify(currentPublicConfig()));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/pricing') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          ...currentPricingMeta(),
+          customPricingPath: store.customPricingPath || null,
+          customPricingExists: Boolean(store.customPricingPath && existsSync(store.customPricingPath)),
+          unpricedModels: store.getUnpricedModels({ limit: 30 }),
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/incidents') {
+      const force = url.searchParams.get('refresh') === '1';
+      if (force && enableStatusProbe) {
+        statusMonitor
+          .refresh({ force: true, enabledTools: config.tools, claudeProxyUrl: config.claudeProxyUrl, nowMs: nowFn() })
+          .then((incidents) => {
+            if (!res.headersSent) {
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ incidents }));
+            }
+          })
+          .catch(() => {
+            if (!res.headersSent) {
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ incidents: statusMonitor.getCached() }));
+            }
+          });
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ incidents: statusMonitor.getCached() }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/claude/statusline') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(inspectClaudeStatusline({ homeDir: claudePluginHomeDir })));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/remote/ssh-info') {
+      const host = url.searchParams.get('host') || '<remote-host>';
+      const tool = url.searchParams.get('tool') || 'all';
+      const listeningPort = server.address()?.port || port;
+      try {
+        const info = buildRemoteToolSetup({ host, tool, port: listeningPort, token: effectiveIngestToken });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true, ...info }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'invalid host parameter' }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/providers/templates') {
+      const templatesDir = join(resolvePackageRoot(), 'examples', 'providers');
+      const loadTemplates = async () => {
+        if (!existsSync(templatesDir)) return [];
+        const files = readdirSync(templatesDir)
+          .filter((fn) => VALID_TEMPLATE_FILENAME_RE.test(fn))
+          .sort();
+        const items = [];
+        for (const fn of files) {
+          try {
+            const mod = await import(`${pathToFileURL(join(templatesDir, fn)).href}`);
+            const def = mod?.default || mod;
+            items.push({
+              fileName: fn,
+              id: def?.id || fn.replace(/\.mjs$/, ''),
+              name: def?.name || fn,
+              shortName: def?.shortName || def?.name || fn,
+              description: def?.description || '',
+              icon: def?.icon || 'puzzlepiece.extension',
+              accentColor: def?.accentColor || '#6B7280',
+              authType: def?.auth?.type || 'token',
+              authHint: def?.auth?.hint || '',
+            });
+          } catch {}
+        }
+        return items;
+      };
+      loadTemplates()
+        .then((templates) => {
+          if (!res.headersSent) {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, templates }));
+          }
+        })
+        .catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'failed to load templates' }));
+          }
+        });
       return;
     }
 
@@ -824,6 +1444,7 @@ export function createMeterServer({
       const parsedLimit = Math.trunc(Number(url.searchParams.get('limit')));
       const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(200, parsedLimit) : 30;
       const tool = normalizeToolParam(url.searchParams.get('tool'));
+      const account = url.searchParams.get('account') || null;
       const rawExcludeCloud = (url.searchParams.get('excludeCloud') || '').trim().toLowerCase();
       const excludeCloud = rawExcludeCloud === '1' || rawExcludeCloud === 'true';
       const rawIncAuto = (url.searchParams.get('includeAutomation') || '').trim().toLowerCase();
@@ -833,6 +1454,7 @@ export function createMeterServer({
         tool,
         {
           ...(excludeCloud ? { excludeHosts: ['cursor-cloud'] } : {}),
+          ...(account ? { account } : {}),
           includeAutomation,
         }
       );
@@ -855,6 +1477,7 @@ export function createMeterServer({
         tool: normalizeToolParam(url.searchParams.get('tool')),
         model: url.searchParams.get('model'),
         workspace: url.searchParams.get('workspace'),
+        account: url.searchParams.get('account') || null,
         fromMs: parseMs(url.searchParams.get('from')),
         toMs: parseMs(url.searchParams.get('to')),
         limit: Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.min(200, parsedLimit) : 50,
@@ -882,6 +1505,117 @@ export function createMeterServer({
       });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ sessions }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/quota/history') {
+      const tool = normalizeToolParam(url.searchParams.get('tool'));
+      if (!tool) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'missing tool' }));
+        return;
+      }
+      const accountKey = url.searchParams.get('account') || null;
+      const windowId = url.searchParams.get('windowId') || null;
+      const hours = Number(url.searchParams.get('hours')) || 168;
+      const data = store.getQuotaHistory({ tool, accountKey, windowId, hours, nowMs: nowFn() });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/sessions/turns') {
+      const tool = normalizeToolParam(url.searchParams.get('tool'));
+      const sessionId = url.searchParams.get('sessionId') || '';
+      if (!tool || !sessionId) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'missing tool or sessionId' }));
+        return;
+      }
+      const limit = Number(url.searchParams.get('limit')) || 200;
+      const data = store.getSessionTurns({ tool, sessionId, limit });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/analytics') {
+      const rawDays = url.searchParams.get('days');
+      const days = rawDays === 'all' || rawDays === '0' ? 0 : Number(rawDays) || 7;
+      const tool = normalizeToolParam(url.searchParams.get('tool'));
+      const data = store.getAnalytics({ days, tool, nowMs: nowFn() });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/export') {
+      const format = (url.searchParams.get('format') || 'csv').toLowerCase() === 'json' ? 'json' : 'csv';
+      const rawGran = (url.searchParams.get('granularity') || 'daily').toLowerCase();
+      const granularity = rawGran === 'turns' || rawGran === 'sessions' ? rawGran : 'daily';
+      const rawDays = url.searchParams.get('days');
+      const days = rawDays === 'all' || rawDays === '0' ? 0 : Number(rawDays) || 30;
+      const tool = normalizeToolParam(url.searchParams.get('tool'));
+      const limit = Number(url.searchParams.get('limit')) || 10000;
+      const rows = store.getExportRows({ granularity, days, tool, limit, nowMs: nowFn() });
+      if (format === 'json') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="ai-turn-meter-${granularity}.json"`,
+        });
+        res.end(JSON.stringify({ granularity, days, tool: tool || 'all', rows }, null, 2));
+        return;
+      }
+      const csvEscape = (v) => {
+        if (v === null || v === undefined) return '';
+        const s = String(v);
+        if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+        return s;
+      };
+      const cols = rows.length > 0 ? Object.keys(rows[0]) : ['empty'];
+      const csvLines = [cols.join(',')];
+      for (const r of rows) {
+        csvLines.push(cols.map((c) => csvEscape(r[c])).join(','));
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="ai-turn-meter-${granularity}.csv"`,
+      });
+      res.end(csvLines.join('\n'));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/accounts') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          profiles: currentPublicConfig().accountProfiles,
+          cached: store.listAccountQuotas(),
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/v1/accounts') {
+      const id = url.searchParams.get('id') || '';
+      const tool = normalizeToolParam(url.searchParams.get('tool'));
+      const accountKey = url.searchParams.get('accountKey') || '';
+      let deleted = false;
+      if (id) {
+        const prevLen = (config.accountProfiles || []).length;
+        config.accountProfiles = (config.accountProfiles || []).filter((p) => p.id !== id);
+        if (config.accountProfiles.length < prevLen) {
+          deleted = true;
+          if (keychainStore.isAvailable()) keychainStore.delete(`profile:${id}:secret`);
+          persistConfig();
+        }
+      }
+      if (tool && accountKey) {
+        if (store.deleteAccountQuota(tool, accountKey)) deleted = true;
+      }
+      broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, deleted, profiles: currentPublicConfig().accountProfiles, cached: store.listAccountQuotas() }));
       return;
     }
 
@@ -928,57 +1662,26 @@ export function createMeterServer({
               )
             : Promise.resolve(null),
         ]);
+        const rawQuotas = quotasByTool?.value ?? quotasByTool;
+        const reconciledQuotas = rawQuotas ? reconcileAndRecordQuotas(rawQuotas, nowMs) : null;
         const usageSummary = store.getUsageSummary({
           days,
           tool,
           nowMs,
-          quotasByTool: quotasByTool?.value ?? quotasByTool,
+          quotasByTool: reconciledQuotas,
           enabledTools: config.tools,
           externalData: externalData?.value ?? externalData,
           sessionTitles,
         });
-        let costBudgets = null;
-        try {
-          const magpieUsage =
-            typeof store.getHostUsageBudget === 'function'
-              ? store.getHostUsageBudget({ host: 'claude-magpie', nowMs })
-              : null;
-          const hasMagpie = Boolean(magpieUsage && magpieUsage.trailing7dTurns > 0);
-          const hasLimits =
-            (Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
-            (Number.isFinite(config.costBudgetWeeklyUsd) && config.costBudgetWeeklyUsd > 0);
-          if (hasLimits || hasMagpie) {
-            const mk = (limit, used) =>
-              Number.isFinite(limit) && limit > 0
-                ? {
-                    limitUsd: limit,
-                    usedUsd: Number((used || 0).toFixed(4)),
-                    pct: Number(Math.min(999, ((used || 0) / limit) * 100).toFixed(1)),
-                    exceeded: (used || 0) >= limit,
-                  }
-                : null;
-            const usage = hasLimits ? store.getCostBudgetUsage({ nowMs }) : null;
-            costBudgets = {
-              daily: hasLimits ? mk(config.costBudgetDailyUsd, usage.todayCostUsd) : null,
-              weekly: hasLimits ? mk(config.costBudgetWeeklyUsd, usage.trailing7dCostUsd) : null,
-              ...(hasMagpie
-                ? {
-                    magpie: {
-                      ...magpieUsage,
-                      daily: mk(config.costBudgetDailyUsd, magpieUsage.todayCostUsd),
-                      weekly: mk(config.costBudgetWeeklyUsd, magpieUsage.trailing7dCostUsd),
-                    },
-                  }
-                : {}),
-            };
-          }
-        } catch {}
+        const costBudgets = computeCostBudgets(nowMs);
+        const roi = computeUsageRoi(usageSummary);
         const usageBody = JSON.stringify({
           ...usageSummary,
-          pricing: pricingMeta,
+          pricing: currentPricingMeta(),
           quotaPartial: Boolean(quotasByTool?.timedOut) || Boolean(externalData?.timedOut),
           quotaFetchedAtMs: nowMs,
           ...(costBudgets ? { costBudgets } : {}),
+          ...(roi ? { roi } : {}),
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(usageBody);
@@ -993,7 +1696,7 @@ export function createMeterServer({
               enabledTools: config.tools,
               sessionTitles: getSessionTitles(false),
             });
-            const fallbackBody = JSON.stringify({ ...fallbackSummary, pricing: pricingMeta });
+            const fallbackBody = JSON.stringify({ ...fallbackSummary, pricing: currentPricingMeta() });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(fallbackBody);
           } catch (err) {
@@ -1024,13 +1727,15 @@ export function createMeterServer({
         const hideProjects = url.searchParams.get('hideProjects') === '1' || url.searchParams.get('hideProjects') === 'true';
         const punchlineIndex = Number(url.searchParams.get('punchline')) || 0;
 
-        const receipt = store.getReceiptData({
+        const baseReceipt = store.getReceiptData({
           date,
           scope,
           tool,
           groupBy,
           enabledTools: config.tools,
         });
+        const receiptRoi = computeReceiptRoi(baseReceipt);
+        const receipt = receiptRoi ? { ...baseReceipt, roi: receiptRoi } : baseReceipt;
 
         if (format === 'ascii' || format === 'text') {
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1047,7 +1752,7 @@ export function createMeterServer({
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ...receipt, pricing: pricingMeta }));
+        res.end(JSON.stringify({ ...receipt, pricing: currentPricingMeta() }));
       } catch (err) {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1101,6 +1806,7 @@ export function createMeterServer({
               cursor,
               endpoints: (config.fingerprintEndpoints || []).map(sanitizeEndpoint),
               runs: store.listFingerprintRuns(20),
+              incidents: statusMonitor.getCached(),
               engine: {
                 name: 'lm.ikale.io',
                 url: 'https://lm.ikale.io/',
@@ -1129,6 +1835,9 @@ export function createMeterServer({
       try {
         const prevLen = (config.fingerprintEndpoints || []).length;
         config.fingerprintEndpoints = (config.fingerprintEndpoints || []).filter((ep) => ep.id !== id);
+        if (config.fingerprintEndpoints.length < prevLen && keychainStore.isAvailable()) {
+          keychainStore.delete(`fingerprint:${id}:apiKey`);
+        }
         persistConfig();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -1168,7 +1877,7 @@ export function createMeterServer({
         res.end(JSON.stringify({ ok: false, error: 'too many sse clients' }));
         return;
       }
-      const initialState = JSON.stringify({ ...store.getState(20, config.tools), config: publicConfig(config) });
+      const initialState = JSON.stringify({ ...store.getState(20, config.tools), config: currentPublicConfig() });
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -1205,10 +1914,16 @@ export function createMeterServer({
         url.pathname === '/v1/claude/sync-local' ||
         url.pathname === '/v1/providers/reload' ||
         url.pathname === '/v1/providers/import' ||
+        url.pathname === '/v1/providers/templates/install' ||
         url.pathname === '/v1/providers/auth' ||
         url.pathname === '/v1/providers/auth/resume' ||
         url.pathname === '/v1/fingerprint/endpoints' ||
-        url.pathname === '/v1/fingerprint/run')
+        url.pathname === '/v1/fingerprint/run' ||
+        url.pathname === '/v1/pricing/refresh' ||
+        url.pathname === '/v1/pricing/init-custom' ||
+        url.pathname === '/v1/claude/statusline' ||
+        url.pathname === '/v1/alerts/test' ||
+        url.pathname === '/v1/accounts')
     ) {
       let body = '';
       let aborted = false;
@@ -1377,7 +2092,7 @@ export function createMeterServer({
                 if (q?.resolvedCookieHeader) {
                   config.cursorCookie = q.resolvedCookieHeader;
                   persistConfig();
-                  const pubCfg = publicConfig(config);
+                  const pubCfg = currentPublicConfig();
                   broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
                   triggerCursorHistorySync({ force: true });
                   res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1448,7 +2163,7 @@ export function createMeterServer({
                 if (q?.resolvedCookieHeader) {
                   config.claudeCookie = q.resolvedCookieHeader;
                   persistConfig();
-                  const pubCfg = publicConfig(config);
+                  const pubCfg = currentPublicConfig();
                   broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
                 }
                 if (q?._ok) {
@@ -1520,7 +2235,7 @@ export function createMeterServer({
             )
               .catch(() => ({ providers: [], cards: {} }))
               .then((out) => {
-                broadcast('state', { ...store.getState(20, config.tools), config: publicConfig(config) });
+                broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
                 const prov = (out.providers || []).find((p) => p.key === key) || null;
                 if (!res.headersSent) {
                   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1544,7 +2259,7 @@ export function createMeterServer({
               .then(async (imp) => {
                 config.tools[imp.meta.key] = true;
                 persistConfig();
-                broadcast('state', { ...store.getState(20, config.tools), config: publicConfig(config) });
+                broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
                 const out = enableExternalProviders
                   ? await externalProviders.fetchAll({
                       nowMs: Date.now(),
@@ -1605,6 +2320,211 @@ export function createMeterServer({
                   res.end(JSON.stringify({ ok: false, error: 'failed to reload providers' }));
                 }
               });
+            return;
+          }
+          if (url.pathname === '/v1/pricing/refresh') {
+            refreshPricingFeedNow({ stateDir: hookStateDir || defaultStateDir(), force: true })
+              .then(() => {
+                store.invalidateReadCaches?.();
+                broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+                if (!res.headersSent) {
+                  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(
+                    JSON.stringify({
+                      ok: true,
+                      ...currentPricingMeta(),
+                      customPricingPath: store.customPricingPath || null,
+                      customPricingExists: Boolean(store.customPricingPath && existsSync(store.customPricingPath)),
+                      unpricedModels: store.getUnpricedModels({ limit: 30 }),
+                    })
+                  );
+                }
+              })
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || '刷新价格源失败' }));
+                }
+              });
+            return;
+          }
+          if (url.pathname === '/v1/alerts/test') {
+            const targetUrl =
+              typeof payload?.webhookUrl === 'string' && payload.webhookUrl.trim()
+                ? payload.webhookUrl.trim()
+                : config.webhookUrl;
+            const targetSecret =
+              typeof payload?.webhookSecret === 'string' && payload.webhookSecret.trim()
+                ? payload.webhookSecret.trim()
+                : config.webhookSecret;
+            if (!targetUrl) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '请先填写 Webhook URL' }));
+              return;
+            }
+            sendWebhook(
+              targetUrl,
+              {
+                type: 'test',
+                dedupeKey: `test:${Date.now()}`,
+                title: 'AI Turn Meter 测试通知',
+                body: '这是一条来自 AI Turn Meter 的 Webhook 连通性测试消息。',
+                timestampMs: nowFn(),
+              },
+              { secret: targetSecret }
+            )
+              .then((result) => {
+                if (!res.headersSent) {
+                  res.writeHead(result.ok ? 200 : 502, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify(result));
+                }
+              })
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || '测试通知发送失败' }));
+                }
+              });
+            return;
+          }
+          if (url.pathname === '/v1/accounts') {
+            const tool = normalizeToolParam(payload?.tool);
+            if (!tool) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '缺少 tool 参数' }));
+              return;
+            }
+            const accountKey = typeof payload?.accountKey === 'string' && payload.accountKey.trim()
+              ? payload.accountKey.trim()
+              : null;
+            const label = typeof payload?.label === 'string' && payload.label.trim()
+              ? payload.label.trim().slice(0, 48)
+              : null;
+            if (accountKey && !payload?.id && !payload?.geminiRoot && !payload?.codexHome && !payload?.cookie) {
+              store.setAccountLabel(tool, accountKey, label);
+            }
+            if (payload?.id || payload?.geminiRoot || payload?.codexHome || payload?.cookie || payload?.email || label) {
+              const id =
+                typeof payload?.id === 'string' && payload.id.trim()
+                  ? payload.id.trim()
+                  : `acc-${randomUUID().slice(0, 8)}`;
+              const existing = (config.accountProfiles || []).find((p) => p.id === id);
+              const nextProfile = {
+                id,
+                tool,
+                label: label ?? existing?.label ?? null,
+                email:
+                  typeof payload?.email === 'string' && payload.email.trim()
+                    ? payload.email.trim()
+                    : accountKey || existing?.email || null,
+                geminiRoot:
+                  typeof payload?.geminiRoot === 'string' && payload.geminiRoot.trim()
+                    ? payload.geminiRoot.trim()
+                    : existing?.geminiRoot || null,
+                codexHome:
+                  typeof payload?.codexHome === 'string' && payload.codexHome.trim()
+                    ? payload.codexHome.trim()
+                    : existing?.codexHome || null,
+                cookie:
+                  typeof payload?.cookie === 'string' && payload.cookie.trim()
+                    ? payload.cookie.trim()
+                    : payload?.cookie === null
+                      ? null
+                      : existing?.cookie || null,
+                enabled: typeof payload?.enabled === 'boolean' ? payload.enabled : existing?.enabled ?? true,
+              };
+              config.accountProfiles = [
+                ...(config.accountProfiles || []).filter((p) => p.id !== id),
+                nextProfile,
+              ];
+              persistConfig();
+            }
+            if (enableQuotaProbe) {
+              getAllQuotas(nowFn(), quotaOptions({ forceRefresh: true }))
+                .then((q) => reconcileAndRecordQuotas(q, nowFn()))
+                .catch(() => {});
+            }
+            broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                profiles: currentPublicConfig().accountProfiles,
+                cached: store.listAccountQuotas(),
+              })
+            );
+            return;
+          }
+          if (url.pathname === '/v1/claude/statusline') {
+            try {
+              const enabled = payload?.enabled !== false;
+              const status = enabled
+                ? installClaudeStatusline({
+                    homeDir: claudePluginHomeDir,
+                    format: typeof payload?.format === 'string' ? payload.format : null,
+                    force: payload?.force === true,
+                  })
+                : uninstallClaudeStatusline({ homeDir: claudePluginHomeDir });
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: true, ...status }));
+            } catch (err) {
+              res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: err?.message || '操作 Claude statusLine 失败' }));
+            }
+            return;
+          }
+          if (url.pathname === '/v1/providers/templates/install') {
+            const fileName = typeof payload?.fileName === 'string' ? payload.fileName.trim() : '';
+            if (!VALID_TEMPLATE_FILENAME_RE.test(fileName)) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '无效的模板文件名' }));
+              return;
+            }
+            const tplPath = join(resolvePackageRoot(), 'examples', 'providers', fileName);
+            if (!existsSync(tplPath)) {
+              res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '未找到指定官方模板' }));
+              return;
+            }
+            const source = readFileSync(tplPath, 'utf8');
+            externalProviders
+              .importPluginSource({ fileName, content: source })
+              .then(async (imp) => {
+                config.tools[imp.meta.key] = true;
+                persistConfig();
+                broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+                const out = enableExternalProviders
+                  ? await externalProviders.fetchAll({
+                      nowMs: Date.now(),
+                      enabledTools: config.tools,
+                      onlyKey: imp.meta.key,
+                    })
+                  : { providersDir: externalProviders.providersDir, providers: [imp.meta], cards: {} };
+                if (!res.headersSent) {
+                  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(
+                    JSON.stringify({
+                      ok: true,
+                      imported: imp.meta,
+                      providersDir: out.providersDir,
+                      providers: out.providers,
+                      card: out.cards?.[imp.meta.key] || null,
+                    })
+                  );
+                }
+              })
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || '安装模板失败' }));
+                }
+              });
+            return;
+          }
+          if (url.pathname === '/v1/pricing/init-custom') {
+            const initRes = writeCustomPricingTemplateIfMissing(store.customPricingPath);
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true, created: initRes.created, path: initRes.path }));
             return;
           }
           if (url.pathname === '/v1/config') {
@@ -1689,6 +2609,10 @@ export function createMeterServer({
                 refreshQuota = true;
               }
             }
+            if (typeof payload?.useKeychain === 'boolean') {
+              config.useKeychain = payload.useKeychain;
+              externalProviders.setKeychainPreference?.(payload.useKeychain);
+            }
             if (payload?.quotaRefreshSecs !== undefined) {
               if (payload.quotaRefreshSecs === null) {
                 config.quotaRefreshSecs = null;
@@ -1698,7 +2622,7 @@ export function createMeterServer({
                 refreshQuota = true;
               }
             }
-            for (const key of ['costBudgetDailyUsd', 'costBudgetWeeklyUsd']) {
+            for (const key of ['costBudgetDailyUsd', 'costBudgetWeeklyUsd', 'costBudgetMonthlyUsd']) {
               if (payload?.[key] !== undefined) {
                 if (payload[key] === null) {
                   config[key] = null;
@@ -1706,6 +2630,47 @@ export function createMeterServer({
                   config[key] = Number(payload[key]);
                 }
               }
+            }
+            if (payload?.alerts && typeof payload.alerts === 'object') {
+              config.alerts = normalizeAlertConfig({ ...config.alerts, ...payload.alerts });
+            }
+            if (payload?.webhookUrl !== undefined) {
+              if (payload.webhookUrl === null || payload.webhookUrl === '') {
+                config.webhookUrl = null;
+              } else {
+                const validUrl = validateWebhookUrl(payload.webhookUrl);
+                if (!validUrl) {
+                  res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: 'Webhook URL 格式无效（仅支持 http/https）' }));
+                  return;
+                }
+                config.webhookUrl = validUrl;
+              }
+            }
+            if (payload?.webhookSecret !== undefined) {
+              config.webhookSecret =
+                typeof payload.webhookSecret === 'string' && payload.webhookSecret.trim()
+                  ? payload.webhookSecret.trim()
+                  : null;
+            }
+            if (payload?.toolBudgets && typeof payload.toolBudgets === 'object' && !Array.isArray(payload.toolBudgets)) {
+              const nextToolBudgets = {};
+              for (const [tk, tb] of Object.entries(payload.toolBudgets)) {
+                if (!tb || typeof tb !== 'object') continue;
+                const entry = {};
+                if (Number.isFinite(Number(tb.dailyUsd)) && Number(tb.dailyUsd) > 0) entry.dailyUsd = Number(tb.dailyUsd);
+                if (Number.isFinite(Number(tb.weeklyUsd)) && Number(tb.weeklyUsd) > 0) entry.weeklyUsd = Number(tb.weeklyUsd);
+                if (Number.isFinite(Number(tb.monthlyUsd)) && Number(tb.monthlyUsd) > 0) entry.monthlyUsd = Number(tb.monthlyUsd);
+                if (Object.keys(entry).length > 0) nextToolBudgets[tk] = entry;
+              }
+              config.toolBudgets = nextToolBudgets;
+            }
+            if (payload?.planFeesUsd && typeof payload.planFeesUsd === 'object' && !Array.isArray(payload.planFeesUsd)) {
+              const nextFees = {};
+              for (const [tk, fee] of Object.entries(payload.planFeesUsd)) {
+                if (Number.isFinite(Number(fee)) && Number(fee) > 0) nextFees[tk] = Number(fee);
+              }
+              config.planFeesUsd = nextFees;
             }
             persistConfig();
             const wasClaudeInline = prevInline.claude;
@@ -1716,7 +2681,7 @@ export function createMeterServer({
             } else if (nowClaudeInline && payload?.inlineTools?.claude === true) {
               claudePluginSync = syncClaudePluginForConfig(true);
             }
-            const pubCfg = publicConfig(config);
+            const pubCfg = currentPublicConfig();
             broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
             if (cdpInjector) {
               for (const k of TOOL_KEYS) {
@@ -1744,6 +2709,15 @@ export function createMeterServer({
                 if (becameEnabled('devin')) {
                   devinAdapter.scan({ maxRecentSessions: 20 }).catch(() => {});
                 }
+                if (becameEnabled('opencode')) {
+                  opencodeAdapter.scanGuarded({ maxRecentFiles: 40 });
+                }
+                if (becameEnabled('gemini-cli')) {
+                  geminiCliAdapter.scanGuarded({ maxRecentFiles: 20 });
+                }
+                if (becameEnabled('cline')) {
+                  clineAdapter.scanGuarded({ maxRecentFiles: 20 });
+                }
               }
               if (becameEnabled('cursor')) {
                 const drained = drainCursorSpoolIfEnabled();
@@ -1765,6 +2739,33 @@ export function createMeterServer({
                 ok: true,
                 config: pubCfg,
                 ...(claudePluginSync ? { claudePlugin: getClaudePluginSummary() } : {}),
+              })
+            );
+            return;
+          }
+
+          if (url.pathname === '/v1/ingest' && (Array.isArray(payload) || Array.isArray(payload?.turns))) {
+            const rawTurns = Array.isArray(payload) ? payload : payload.turns;
+            if (rawTurns.length > 500) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: 'batch exceeds 500 turns limit' }));
+              return;
+            }
+            const validTurns = rawTurns.filter(
+              (t) => t && typeof t === 'object' && t.turnUid && t.tool && t.sessionId && t.turnId && isToolEnabled(t.tool)
+            );
+            const batchRes =
+              validTurns.length > 0
+                ? store.upsertTurnsBatch(validTurns, { enrichChanged: true })
+                : { changedCount: 0, changedRecords: [] };
+            if (batchRes.changedCount > 0) onTurnsChanged(batchRes.changedRecords);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                accepted: validTurns.length,
+                changedCount: batchRes.changedCount,
+                skipped: rawTurns.length - validTurns.length,
               })
             );
             return;
@@ -1827,6 +2828,8 @@ export function createMeterServer({
   let spoolTimer = null;
   let cursorHistoryTimer = null;
   let cursorInitialSyncTimer = null;
+  let statusProbeTimer = null;
+  let quotaPollTimer = null;
 
   async function start() {
     await new Promise((resolve, reject) => {
@@ -1852,6 +2855,9 @@ export function createMeterServer({
       devinAdapter.start().catch(() => {});
       antigravityAdapter.start().catch(() => {});
       codeBuddyAdapter.start();
+      opencodeAdapter.start();
+      geminiCliAdapter.start();
+      clineAdapter.start();
       spoolTimer = setInterval(() => {
         try {
           const drained = drainCursorSpoolIfEnabled();
@@ -1867,7 +2873,16 @@ export function createMeterServer({
         .catch(() => {});
     }
     if (enableQuotaProbe) {
-      getAllQuotas(Date.now(), quotaOptions()).catch(() => {});
+      getAllQuotas(Date.now(), quotaOptions())
+        .then((q) => reconcileAndRecordQuotas(q, nowFn()))
+        .catch(() => {});
+      const pollMs = Math.max(60, Number(config.quotaRefreshSecs) || 300) * 1000;
+      quotaPollTimer = setInterval(() => {
+        getAllQuotas(Date.now(), quotaOptions())
+          .then((q) => reconcileAndRecordQuotas(q, nowFn()))
+          .catch(() => {});
+      }, pollMs);
+      quotaPollTimer.unref?.();
       cursorInitialSyncTimer = setTimeout(() => {
         cursorInitialSyncTimer = null;
         triggerCursorHistorySync({ force: true });
@@ -1877,6 +2892,17 @@ export function createMeterServer({
         triggerCursorHistorySync({ force: false });
       }, 300_000);
       cursorHistoryTimer.unref?.();
+    }
+    if (enableStatusProbe) {
+      statusMonitor
+        .refresh({ force: false, enabledTools: config.tools, claudeProxyUrl: config.claudeProxyUrl, nowMs: nowFn() })
+        .catch(() => {});
+      statusProbeTimer = setInterval(() => {
+        statusMonitor
+          .refresh({ force: false, enabledTools: config.tools, claudeProxyUrl: config.claudeProxyUrl, nowMs: nowFn() })
+          .catch(() => {});
+      }, 600_000);
+      statusProbeTimer.unref?.();
     }
 
     return server.address();
@@ -1888,6 +2914,9 @@ export function createMeterServer({
     devinAdapter.stop();
     antigravityAdapter.stop();
     codeBuddyAdapter.stop();
+    opencodeAdapter.stop();
+    geminiCliAdapter.stop();
+    clineAdapter.stop();
     cdpInjector?.stop();
     if (cdpInjector) {
       await Promise.race([
@@ -1898,6 +2927,8 @@ export function createMeterServer({
     if (spoolTimer) clearInterval(spoolTimer);
     if (cursorHistoryTimer) clearInterval(cursorHistoryTimer);
     if (cursorInitialSyncTimer) clearTimeout(cursorInitialSyncTimer);
+    if (statusProbeTimer) clearInterval(statusProbeTimer);
+    if (quotaPollTimer) clearInterval(quotaPollTimer);
     for (const [res, timer] of sseClients) {
       clearInterval(timer);
       try {
@@ -1909,6 +2940,9 @@ export function createMeterServer({
       Promise.allSettled([
         codexAdapter.waitIdle?.(),
         antigravityAdapter.waitIdle?.(),
+        opencodeAdapter.waitIdle?.(),
+        geminiCliAdapter.waitIdle?.(),
+        clineAdapter.waitIdle?.(),
         cursorSyncInflight,
       ]),
       new Promise((resolve) => setTimeout(resolve, 1500)),
@@ -1931,6 +2965,10 @@ export function createMeterServer({
     claudeCodeAdapter,
     antigravityAdapter,
     codeBuddyAdapter,
+    devinAdapter,
+    opencodeAdapter,
+    geminiCliAdapter,
+    clineAdapter,
     triggerCursorHistorySync,
   };
 }

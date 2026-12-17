@@ -939,13 +939,19 @@ function parseLoadedPluginModule(mod, { stem, fileName, filePath }) {
   };
 }
 
+function providerKeychainAccount(key) {
+  return `provider:${key}:credentials`;
+}
+
 export class ExternalProviderRegistry {
-  constructor({ providersDir = null, credentialsPath = undefined } = {}) {
+  constructor({ providersDir = null, credentialsPath = undefined, keychain = null, useKeychain = true } = {}) {
     this.providersDir = providersDir || defaultExternalProvidersDir();
     this.credentialsPath =
       credentialsPath === undefined
         ? join(dirname(this.providersDir), 'provider-credentials.json')
         : credentialsPath;
+    this.keychain = keychain;
+    this.useKeychain = useKeychain !== false;
     /** @type {Map<string, { mtimeMs: number, sizeBytes: number, plugin: any, meta: any, loadError: string | null }>} */
     this.moduleCache = new Map();
     /** @type {Map<string, { fetchedAtMs: number, card: any, ok: boolean, error: string | null, lastGoodCard: any, lastGoodAtMs: number }>} */
@@ -957,6 +963,8 @@ export class ExternalProviderRegistry {
     /** @type {Promise<any> | null} */
     this.loadPluginsInflight = null;
     /** @type {Record<string, any>} */
+    this._unreadableKeychainEntries = {};
+    /** @type {Record<string, any>} */
     this.credentialsMap = this.loadCredentialsFromDisk();
   }
 
@@ -965,7 +973,15 @@ export class ExternalProviderRegistry {
     this.keyGenerations.set(key, (this.keyGenerations.get(key) || 0) + 1);
   }
 
+  setKeychainPreference(useKeychain) {
+    const next = useKeychain !== false;
+    if (this.useKeychain === next) return;
+    this.useKeychain = next;
+    this.persistCredentials();
+  }
+
   loadCredentialsFromDisk() {
+    this._unreadableKeychainEntries = {};
     if (!this.credentialsPath || !existsSync(this.credentialsPath)) return {};
     try {
       chmodSync(this.credentialsPath, 0o600);
@@ -974,10 +990,38 @@ export class ExternalProviderRegistry {
       const raw = JSON.parse(readFileSync(this.credentialsPath, 'utf8'));
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
       const cleaned = {};
+      const canUseKeychain = Boolean(this.useKeychain && this.keychain?.isAvailable?.());
+      let migratedPlaintext = false;
       for (const [k, v] of Object.entries(raw)) {
         if (!isExternalProviderKey(k)) continue;
+        if (v && typeof v === 'object' && v._keychain === true) {
+          if (canUseKeychain) {
+            try {
+              const rawKc = this.keychain.get(providerKeychainAccount(k));
+              if (rawKc) {
+                const parsedKc = JSON.parse(rawKc);
+                const sanitized = sanitizeCredentialsInput(parsedKc);
+                if (sanitized) cleaned[k] = sanitized;
+              }
+            } catch {
+              this._unreadableKeychainEntries[k] = v;
+            }
+          } else {
+            this._unreadableKeychainEntries[k] = v;
+          }
+          continue;
+        }
         const sanitized = sanitizeCredentialsInput(v);
-        if (sanitized) cleaned[k] = sanitized;
+        if (sanitized) {
+          cleaned[k] = sanitized;
+          if (canUseKeychain) migratedPlaintext = true;
+        }
+      }
+      this.credentialsMap = cleaned;
+      if (migratedPlaintext) {
+        try {
+          this.persistCredentials();
+        } catch {}
       }
       return cleaned;
     } catch {
@@ -987,9 +1031,34 @@ export class ExternalProviderRegistry {
 
   persistCredentials() {
     if (!this.credentialsPath) return;
+    const canUseKeychain = Boolean(this.useKeychain && this.keychain?.isAvailable?.());
+    const diskObj = { ...this._unreadableKeychainEntries };
+    for (const [k, cred] of Object.entries(this.credentialsMap)) {
+      delete diskObj[k];
+      if (canUseKeychain) {
+        let storedInKeychain = false;
+        try {
+          storedInKeychain = Boolean(this.keychain.set(providerKeychainAccount(k), JSON.stringify(cred)));
+        } catch {
+          storedInKeychain = false;
+        }
+        if (storedInKeychain) {
+          diskObj[k] = {
+            _keychain: true,
+            savedAtMs: typeof cred.savedAtMs === 'number' ? cred.savedAtMs : Date.now(),
+          };
+          continue;
+        }
+      } else if (this.keychain?.isAvailable?.()) {
+        try {
+          this.keychain.delete(providerKeychainAccount(k));
+        } catch {}
+      }
+      diskObj[k] = cred;
+    }
     mkdirSync(dirname(this.credentialsPath), { recursive: true, mode: 0o700 });
     const tmpPath = `${this.credentialsPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-    writeFileSync(tmpPath, `${JSON.stringify(this.credentialsMap, null, 2)}\n`, {
+    writeFileSync(tmpPath, `${JSON.stringify(diskObj, null, 2)}\n`, {
       encoding: 'utf8',
       mode: 0o600,
     });
@@ -1156,9 +1225,17 @@ export class ExternalProviderRegistry {
 
   clearCredentials(key) {
     if (!isExternalProviderKey(key)) return false;
-    const existed = Object.prototype.hasOwnProperty.call(this.credentialsMap, key);
+    const existed =
+      Object.prototype.hasOwnProperty.call(this.credentialsMap, key) ||
+      Object.prototype.hasOwnProperty.call(this._unreadableKeychainEntries, key);
+    if (this.keychain?.isAvailable?.()) {
+      try {
+        this.keychain.delete(providerKeychainAccount(key));
+      } catch {}
+    }
     if (existed) {
       delete this.credentialsMap[key];
+      delete this._unreadableKeychainEntries[key];
       this.persistCredentials();
     }
     this._bumpKeyGeneration(key);

@@ -1209,6 +1209,160 @@ export function buildRemoteSshOneLiner(host, { port = DEFAULT_DAEMON_PORT, token
   return `ssh ${quoteShellArg(cleanHost)} '${remoteCmd}'`;
 }
 
+export function buildRemoteToolSetup({
+  host = '<remote-host>',
+  tool = 'all',
+  port = DEFAULT_DAEMON_PORT,
+  token = null,
+} = {}) {
+  const safePort = validateSshPort(port);
+  const trimmed = String(host || '').trim();
+  const cleanHost = !trimmed || trimmed === '<remote-host>' ? '<remote-host>' : validateSshHost(trimmed);
+  const cleanToken = typeof token === 'string' && token.trim() ? token.trim() : '<ingest-token>';
+  const normalizedTool = ['cursor', 'claude', 'codex', 'all'].includes(String(tool || '').toLowerCase())
+    ? String(tool).toLowerCase()
+    : 'all';
+
+  const sshBlock = [
+    `Host ${cleanHost}`,
+    `  RemoteForward ${safePort} 127.0.0.1:${safePort}`,
+    `  ExitOnForwardFailure no`,
+  ].join('\n');
+
+  const cursorOneLiner = buildRemoteSshOneLiner(cleanHost, { port: safePort, token: cleanToken });
+
+  const claudeHookScript = [
+    `node -e 'const fs=require("fs");let b="";process.stdin.on("data",c=>b+=c);process.stdin.on("end",async()=>{try{const p=JSON.parse(b);const tp=p.transcript_path;if(!tp||!fs.existsSync(tp))return;const lines=fs.readFileSync(tp,"utf8").trim().split(/\\n+/);let last=null;for(let i=lines.length-1;i>=0;i--){try{const o=JSON.parse(lines[i]);if(o?.message?.usage||o?.type==="assistant"){last=o;break}}catch{}}if(!last?.message?.usage)return;const u=last.message.usage;const turn={turnUid:"claude:"+(p.session_id||"remote")+":"+(last.uuid||Date.now()),tool:"claude",host:"remote-ssh",sessionId:p.session_id||"remote",turnId:last.uuid||String(Date.now()),model:last.message.model||"unknown",workspacePath:p.cwd||null,completedAtMs:Date.now(),callCount:1,uncachedInputTokens:u.input_tokens||0,cacheReadTokens:u.cache_read_input_tokens||0,cacheWriteTokens:u.cache_creation_input_tokens||0,outputTokens:u.output_tokens||0};await fetch("http://127.0.0.1:${safePort}/v1/ingest",{method:"POST",headers:{"Content-Type":"application/json","X-ATM-Token":"${cleanToken}"},body:JSON.stringify(turn)});}catch{}})'`,
+  ].join('');
+  const claudeSnippet = JSON.stringify(
+    {
+      hooks: {
+        Stop: [{ hooks: [{ type: 'command', command: claudeHookScript }] }],
+      },
+    },
+    null,
+    2
+  );
+
+  const codexSyncCmd = `node -e 'const fs=require("fs"),path=require("path"),os=require("os");const dir=path.join(os.homedir(),".codex","sessions");if(!fs.existsSync(dir))process.exit(0);const walk=(d)=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):e.name.endsWith(".jsonl")?[path.join(d,e.name)]:[]);const files=walk(dir).sort((a,b)=>fs.statSync(b).mtimeMs-fs.statSync(a).mtimeMs).slice(0,3);const turns=[];for(const f of files){const lines=fs.readFileSync(f,"utf8").split(/\\n+/);for(const l of lines){try{const o=JSON.parse(l);if(o?.type==="event_msg"&&o?.payload?.type==="token_count"&&o?.payload?.info?.last_token_usage){const u=o.payload.info.last_token_usage;turns.push({turnUid:"codex:remote:"+path.basename(f)+":"+(o.timestamp||turns.length),tool:"codex",host:"remote-ssh",sessionId:path.basename(f,".jsonl"),turnId:String(o.timestamp||turns.length),model:o.payload?.info?.model||"gpt-5",completedAtMs:Date.parse(o.timestamp)||Date.now(),callCount:1,totalInputTokens:u.input_tokens||0,cacheReadTokens:u.cached_input_tokens||0,outputTokens:u.output_tokens||0});}}catch{}}}if(turns.length)fetch("http://127.0.0.1:${safePort}/v1/ingest",{method:"POST",headers:{"Content-Type":"application/json","X-ATM-Token":"${cleanToken}"},body:JSON.stringify({turns:turns.slice(-20)})});'`;
+
+  return {
+    host: cleanHost,
+    port: safePort,
+    tool: normalizedTool,
+    sshConfigBlock: sshBlock,
+    cursor: {
+      oneLiner: cursorOneLiner,
+    },
+    claude: {
+      settingsPath: '~/.claude/settings.json',
+      hooksSnippet: claudeSnippet,
+    },
+    codex: {
+      syncCommand: codexSyncCmd,
+    },
+  };
+}
+
+export function inspectClaudeStatusline({ homeDir = homedir() } = {}) {
+  const settingsPath = join(homeDir, '.claude', 'settings.json');
+  if (!existsSync(settingsPath)) {
+    return { exists: false, installed: false, managed: false, command: null, settingsPath };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    const sl = raw?.statusLine;
+    const command = typeof sl?.command === 'string' ? sl.command : null;
+    const managed = Boolean(
+      sl &&
+        (sl._managedBy === 'ai-turn-meter' ||
+          (typeof command === 'string' && command.includes('ai-turn-meter') && command.includes('statusline')))
+    );
+    return {
+      exists: true,
+      installed: Boolean(sl && command),
+      managed,
+      command,
+      settingsPath,
+    };
+  } catch {
+    return { exists: true, installed: false, managed: false, command: null, settingsPath };
+  }
+}
+
+export function installClaudeStatusline({
+  homeDir = homedir(),
+  cliCommand = null,
+  format = null,
+  force = false,
+  root = resolvePackageRoot(),
+  nodeBin = resolveNodeBin(),
+} = {}) {
+  const claudeDir = join(homeDir, '.claude');
+  const settingsPath = join(claudeDir, 'settings.json');
+  mkdirSync(claudeDir, { recursive: true });
+  let cfg = {};
+  if (existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) cfg = parsed;
+    } catch {
+      throw new Error(`无法解析 ${settingsPath}，请先检查 JSON 格式`);
+    }
+  }
+  const existing = cfg.statusLine;
+  const isOurs =
+    existing &&
+    (existing._managedBy === 'ai-turn-meter' ||
+      (typeof existing.command === 'string' &&
+        existing.command.includes('ai-turn-meter') &&
+        existing.command.includes('statusline')));
+  if (existing && !isOurs && !force) {
+    throw new Error('~/.claude/settings.json 已有其他 statusLine 配置（如需覆盖请开启强制替换或传 --force）');
+  }
+  const baseCmd =
+    typeof cliCommand === 'string' && cliCommand.trim()
+      ? cliCommand.trim()
+      : `${quoteShellArg(nodeBin)} ${quoteShellArg(join(root, 'packages', 'daemon', 'bin', 'cli.mjs'))} statusline`;
+  const fullCmd =
+    typeof format === 'string' && format.trim()
+      ? `${baseCmd} --format=${quoteShellArg(format.trim())}`
+      : baseCmd;
+  cfg.statusLine = {
+    type: 'command',
+    command: fullCmd,
+    _managedBy: 'ai-turn-meter',
+  };
+  writeAtomicTextFile(settingsPath, `${JSON.stringify(cfg, null, 2)}\n`, 0o600);
+  return inspectClaudeStatusline({ homeDir });
+}
+
+export function uninstallClaudeStatusline({ homeDir = homedir() } = {}) {
+  const settingsPath = join(homeDir, '.claude', 'settings.json');
+  if (!existsSync(settingsPath)) {
+    return { removed: false, ...inspectClaudeStatusline({ homeDir }) };
+  }
+  let cfg = null;
+  try {
+    cfg = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  } catch {
+    return { removed: false, ...inspectClaudeStatusline({ homeDir }) };
+  }
+  const existing = cfg?.statusLine;
+  const isOurs =
+    existing &&
+    (existing._managedBy === 'ai-turn-meter' ||
+      (typeof existing.command === 'string' &&
+        existing.command.includes('ai-turn-meter') &&
+        existing.command.includes('statusline')));
+  if (!isOurs) {
+    return { removed: false, ...inspectClaudeStatusline({ homeDir }) };
+  }
+  delete cfg.statusLine;
+  writeAtomicTextFile(settingsPath, `${JSON.stringify(cfg, null, 2)}\n`, 0o600);
+  return { removed: true, ...inspectClaudeStatusline({ homeDir }) };
+}
+
 export function applyRemoteCursorHooks(host, { port = DEFAULT_DAEMON_PORT, token = null } = {}) {
   const cleanHost = validateSshHost(host);
   const remoteCmd = buildRemoteHookInstallCommand(port, { token });

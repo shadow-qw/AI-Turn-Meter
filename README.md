@@ -1,8 +1,8 @@
 # AI Turn Meter
 
-一套面向 macOS 的单后台多客户端 AI 用量与回合监控工具，统一采集并展示 **Antigravity**、**Codex (`ChatGPT.app`)**、**Claude (`Claude.app` / Claude Code)**、**Cursor**、**CodeBuddy CN** 每轮对话的输入 Token、输出 Token、缓存命中率、生成速度（TPS）、API 等效费用、套餐剩余配额、**每日 AI 账单小票**以及**模型指纹与降智检测**。
+一套面向 macOS 的单后台多客户端 AI 用量与回合监控工具，统一采集并展示 **Antigravity**、**Codex (`ChatGPT.app`)**、**Claude (`Claude.app` / Claude Code)**、**Cursor**、**CodeBuddy CN**、**Devin**、**OpenCode**、**Gemini CLI** 与 **Cline / Roo Code** 每轮对话的输入 Token、输出 Token、缓存命中率、生成速度（TPS）、API 等效费用、订阅回本 ROI、套餐剩余配额与燃尽曲线、**每日 AI 账单小票**、**官方 Statuspage 状态**以及**模型指纹与降智检测**。
 
-全套能力由 **1 个常驻本地守护进程**（`com.local.ai-turn-meter.daemon`）、**1 个原生 macOS 控制台与可选菜单栏应用**（`AI Turn Meter.app`）、**1 个 CLI**（`ai-turn-meter`）与 **1 个通用 VSIX 扩展**（`dist/ai-turn-meter.vsix`）完成。
+全套能力由 **1 个常驻本地守护进程**（`com.local.ai-turn-meter.daemon`）、**1 个原生 macOS 控制台与可选菜单栏应用**（`AI Turn Meter.app`，支持隐私/录屏模式 `⌘⇧P` 与多账号监测）、**1 个 CLI / 只读 MCP Server**（`ai-turn-meter` / `ai-turn-meter mcp`）与 **1 个通用 VSIX 扩展**（`dist/ai-turn-meter.vsix`）完成。
 
 ---
 
@@ -27,11 +27,13 @@
 核心源码与入口分布：
 
 - 守护进程与 HTTP/SSE 服务：[packages/daemon/bin/daemon.mjs](packages/daemon/bin/daemon.mjs)、[packages/daemon/src/server.mjs](packages/daemon/src/server.mjs)
-- 存储、用量聚合与账单引擎：[packages/daemon/src/store.mjs](packages/daemon/src/store.mjs)、[packages/daemon/src/pricing.mjs](packages/daemon/src/pricing.mjs)、[packages/daemon/src/quota.mjs](packages/daemon/src/quota.mjs)
+- 存储、用量聚合与分析引擎：[packages/daemon/src/store.mjs](packages/daemon/src/store.mjs)、[packages/daemon/src/pricing.mjs](packages/daemon/src/pricing.mjs)、[packages/daemon/src/pricing-feed.mjs](packages/daemon/src/pricing-feed.mjs)、[packages/daemon/src/quota.mjs](packages/daemon/src/quota.mjs)
+- 凭证安全（macOS Keychain）、告警推送（Webhook）与官方状态监测：[packages/daemon/src/keychain.mjs](packages/daemon/src/keychain.mjs)、[packages/daemon/src/alerts.mjs](packages/daemon/src/alerts.mjs)、[packages/daemon/src/statuspage.mjs](packages/daemon/src/statuspage.mjs)
 - 每日 AI 账单（热敏小票 ASCII / SVG 渲染）：[packages/daemon/src/receipt.mjs](packages/daemon/src/receipt.mjs)
+- 终端 StatusLine 与只读 stdio MCP Server：[packages/daemon/src/statusline.mjs](packages/daemon/src/statusline.mjs)、[packages/daemon/src/mcp-server.mjs](packages/daemon/src/mcp-server.mjs)
 - 模型指纹与降智检测引擎：[packages/daemon/src/fingerprint.mjs](packages/daemon/src/fingerprint.mjs)、[packages/daemon/src/vendor/lmfpd-sdk.mjs](packages/daemon/src/vendor/lmfpd-sdk.mjs)
 - 口径归一化与格式化：[packages/daemon/src/format.mjs](packages/daemon/src/format.mjs)
-- 各客户端适配器：[packages/daemon/src/adapters/](packages/daemon/src/adapters/)（`codex.mjs`、`claude-code.mjs`、`antigravity.mjs`、`cursor.mjs`、`codebuddy.mjs`、`devin.mjs`）
+- 各客户端适配器：[packages/daemon/src/adapters/](packages/daemon/src/adapters/)（`codex.mjs`、`claude-code.mjs`、`antigravity.mjs`、`cursor.mjs`、`codebuddy.mjs`、`devin.mjs`、`opencode.mjs`、`gemini-cli.mjs`、`cline.mjs`）与官方扩展插件模板 [examples/providers/](examples/providers/)（New-API、OpenRouter、GitHub Copilot、DeepSeek、Kimi、Z.ai、MiniMax）
 - CDP 内嵌脚本注入器：[packages/daemon/src/cdp-injector.mjs](packages/daemon/src/cdp-injector.mjs)
 - 统一 CLI 与安装器：[packages/daemon/bin/cli.mjs](packages/daemon/bin/cli.mjs)、[packages/daemon/src/installer.mjs](packages/daemon/src/installer.mjs)、[packages/daemon/src/apps.mjs](packages/daemon/src/apps.mjs)
 - IDE 状态栏扩展：[packages/vscode-extension/package.json](packages/vscode-extension/package.json)、[packages/vscode-extension/extension.js](packages/vscode-extension/extension.js)
@@ -215,16 +217,21 @@ npm run release:dmg -- --repo=shadow-qw/AI-Turn-Meter
 ### CLI 与 npm 脚本
 
 ```bash
-ai-turn-meter status                 # 查看守护进程与四家 CDP / 最新轮次状态
+ai-turn-meter status                 # 查看守护进程与各客户端最新轮次状态
 ai-turn-meter providers [import|remove] # 管理外部数据源插件（列表、导入 .mjs 或移除）
 ai-turn-meter cost [--days=7]        # 查看今日/本周/历史 Token 用量与 API 等效费用估算
+ai-turn-meter search [--q=...]       # 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
+ai-turn-meter statusline [--format=] # 输出终端单行状态栏（兼容 Claude Code stdin JSON，可用 --install-claude 自动接入）
+ai-turn-meter mcp                    # 以只读 stdio MCP Server 模式运行（暴露 get_usage_summary/get_quotas/get_recent_turns 等 5 个工具）
+ai-turn-meter pricing [--refresh]    # 查看 models.dev + LiteLLM 定价源状态、未定价模型与 custom-pricing.json 路径
+ai-turn-meter export [--format=csv]  # 导出数据（支持 --granularity=daily|sessions|turns --days=30 --out=path）
 ai-turn-meter receipt [--date=...]   # 打印每日 AI 账单小票（支持 --scope=day|week|month --currency=both|usd|cny --rate=7 --theme=paper|dark --svg=out.svg）
 ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<endpointId>] [--model=...] # 运行 3 轮 lmfpd 模型指纹降智检测
 ai-turn-meter doctor                 # 诊断 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态（含版本一致性告警）
 ai-turn-meter install                # 注册 LaunchAgent、合并 Cursor Hooks、部署 Claude 插件、装入 VSIX 与 CLI 软链
 ai-turn-meter uninstall              # 清理 LaunchAgent、VSIX、Cursor Hooks、Claude 插件与 CLI 软链
 ai-turn-meter open <app|all>         # 带调试口打开客户端
-ai-turn-meter ssh-info [host]        # 输出 Remote-SSH 所需 RemoteForward 与远端 hooks.json 配置
+ai-turn-meter ssh-info [host] [--tool=all|cursor|claude|codex] # 输出 Remote-SSH 所需 RemoteForward 与各工具上报命令
 ai-turn-meter ssh-apply <host> [--remote] # 一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端 hooks.json）
 ai-turn-meter app-autostart <enable|disable|status> # 管理菜单栏应用开机自启（兼容 on|true / off|false）
 ai-turn-meter daemon [--port=47831]  # 在前台直接启动守护进程（另有 start-daemon / stop-daemon 管理 LaunchAgent）
@@ -260,5 +267,10 @@ npm run uninstall:all                # 等价于本地仓库运行 ai-turn-meter
 - `POST / DELETE /v1/fingerprint/endpoints`：自定义检测端点管理（支持 `openai` / `responses` / `anthropic` / `gemini` 协议）
 - `GET /v1/match?tool=&workspace=&workspaceHash=`：IDE 窗口匹配查询（传 `tool` 时严格隔离）
 - `GET /events`：SSE 实时推送（`state` / `turn` 事件）
-- `POST /v1/ingest`：直接写入已归一化 Turn 对象
+- `GET /v1/pricing`、`POST /v1/pricing/refresh`、`POST /v1/pricing/init-custom`：查看定价源统计与未定价模型、手动同步 `models.dev` + LiteLLM、初始化 `custom-pricing.json` 模板
+- `GET /v1/incidents`：获取并刷新官方服务状态（OpenAI / Claude / Cursor / Devin / Google GCP Gemini & Vertex AI）
+- `GET /v1/quota/history`、`GET /v1/sessions/turns`、`GET /v1/analytics`、`GET /v1/export`：配额燃尽快照与周期、会话轮次时间轴（含 5m TTL 失效标注）、24h 活跃统计与多粒度 CSV/JSON 导出
+- `GET / POST / DELETE /v1/accounts` & `POST /v1/alerts/test`：多账号配置与已缓存配额管理、Webhook 连通性测试（支持飞书、钉钉、Slack、Discord、Bark 与 HMAC-SHA256）
+- `GET / POST /v1/claude/statusline`、`GET /v1/providers/templates`、`POST /v1/providers/templates/install` & `GET /v1/remote/ssh-info`：Claude Code statusLine 集成、官方插件模板安装与 Remote-SSH 命令生成
+- `POST /v1/ingest`：写入单个 Turn 对象或 `{ turns: [...] }` 批量数组（受 `X-ATM-Token` 或 `ingest.token` 保护）
 - `POST /v1/ingest/cursor-hook`：接收原始 Cursor Hook JSON 并就地转换入库

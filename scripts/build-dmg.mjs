@@ -435,6 +435,15 @@ function main() {
     recursive: true,
     filter: shouldCopyBundlePath,
   });
+  if (existsSync(join(ROOT, 'examples', 'providers'))) {
+    cpSync(join(ROOT, 'examples', 'providers'), join(runtimeDir, 'examples', 'providers'), {
+      recursive: true,
+      filter: shouldCopyBundlePath,
+    });
+  }
+  if (existsSync(join(ROOT, 'CHANGELOG.md'))) {
+    cpSync(join(ROOT, 'CHANGELOG.md'), join(runtimeDir, 'CHANGELOG.md'));
+  }
   cpSync(join(distDir, 'ai-turn-meter.vsix'), join(runtimeDir, 'dist', 'ai-turn-meter.vsix'));
   chmodSync(join(runtimeDir, 'packages', 'daemon', 'bin', 'cli.mjs'), 0o755);
   chmodSync(join(runtimeDir, 'packages', 'daemon', 'bin', 'daemon.mjs'), 0o755);

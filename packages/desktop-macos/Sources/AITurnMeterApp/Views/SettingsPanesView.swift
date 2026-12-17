@@ -499,6 +499,21 @@ struct ProviderSettingsDetailView: View {
         }
         .opacity(isDimmed ? 0.42 : 1.0)
         .disabled(isDimmed)
+
+        if key == "claude" {
+          ClaudeStatuslineSettingsCard(vm: vm)
+        }
+
+        if !ProviderOrder.cliOnlyTools.contains(key) {
+          SettingsGroupCard {
+            QuotaBurndownView(tool: key, accounts: card?.accounts, viewModel: vm)
+              .padding(14)
+          }
+        }
+
+        if ["antigravity", "codex", "cursor", "claude"].contains(key) {
+          ProviderMultiAccountSection(vm: vm, tool: key)
+        }
       }
       .padding(24)
     }
@@ -1262,6 +1277,8 @@ struct PluginsSettingsPaneView: View {
           handleFileDrop(providers)
         }
 
+        OfficialTemplatesSection(vm: vm)
+
         // Installed Plugins List
         VStack(alignment: .leading, spacing: 8) {
           HStack {
@@ -1740,6 +1757,8 @@ struct GeneralSettingsPaneView: View {
           .onAppear { syncQuotaRefreshField(vm: vm) }
         }
 
+        GeneralAdvancedSettingsSection(vm: vm)
+
         SettingsGroupCard {
           let pendingApps = vm.runningAppsNeedingInlineCdp
           if !pendingApps.isEmpty {
@@ -1851,6 +1870,7 @@ struct RemoteHooksSettingsPaneView: View {
 
 struct AboutSettingsPaneView: View {
   @ObservedObject var vm: MeterViewModel
+  @State private var showChangelog: Bool = false
 
   var body: some View {
     VStack(spacing: 12) {
@@ -1871,6 +1891,12 @@ struct AboutSettingsPaneView: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
 
+        Button("更新日志") {
+          showChangelog = true
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
         if let url = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter") {
           Link("GitHub", destination: url)
             .font(.system(size: 12))
@@ -1881,5 +1907,573 @@ struct AboutSettingsPaneView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .padding(24)
+    .sheet(isPresented: $showChangelog) {
+      ChangelogSheetView(runtimeDir: vm.runtime.runtimeDir, version: vm.version)
+    }
+  }
+}
+
+private struct ClaudeStatuslineSettingsCard: View {
+  @ObservedObject var vm: MeterViewModel
+
+  var body: some View {
+    SettingsGroupCard {
+      HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Claude Code StatusLine 状态栏集成")
+            .font(.system(size: 12.5, weight: .medium))
+          if let st = vm.claudeStatuslineStatus {
+            let desc = st.managed
+              ? "已托管安装（显示模型、上下文占比与今日消耗）"
+              : (st.installed ? "检测到外部 statusLine，如需接管可点击覆盖" : "未安装到 ~/.claude/settings.json")
+            Text(desc)
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+          }
+        }
+        Spacer()
+        if let st = vm.claudeStatuslineStatus, st.installed && !st.managed {
+          Button("强制覆盖") { vm.setClaudeStatusline(enabled: true, force: true) }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        Toggle("", isOn: Binding(
+          get: { vm.claudeStatuslineStatus?.managed ?? false },
+          set: { vm.setClaudeStatusline(enabled: $0) }
+        ))
+        .toggleStyle(.switch)
+        .labelsHidden()
+        .controlSize(.small)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 10)
+    }
+    .onAppear { vm.fetchClaudeStatusline() }
+  }
+}
+
+private struct ProviderMultiAccountSection: View {
+  @ObservedObject var vm: MeterViewModel
+  let tool: String
+
+  @State private var showAddProfile = false
+  @State private var labelText = ""
+  @State private var emailText = ""
+  @State private var pathOrCookieText = ""
+
+  private var matchingCached: [CachedAccountQuotaRow] {
+    vm.cachedAccounts.filter { $0.tool == tool }
+  }
+
+  private var matchingProfiles: [AccountProfileMeta] {
+    vm.accountProfiles.filter { $0.tool == tool }
+  }
+
+  private var isPathBased: Bool {
+    tool == "antigravity" || tool == "codex"
+  }
+
+  var body: some View {
+    SettingsGroupCard {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Text("多账号管理")
+            .font(.system(size: 12.5, weight: .semibold))
+          Spacer()
+          Button(showAddProfile ? "收起" : "添加账号配置") {
+            showAddProfile.toggle()
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+        }
+
+        if matchingCached.isEmpty && matchingProfiles.isEmpty {
+          Text("已自动探测运行中的本地账号（切换账号后会自动缓存历史快照）；如需并发监测多目录或额外 Cookie，可在此添加配置。")
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+        } else {
+          ForEach(matchingCached) { row in
+            HStack(spacing: 8) {
+              VStack(alignment: .leading, spacing: 1) {
+                let title = (row.label?.isEmpty == false ? row.label! : PrivacyRedactor.redactEmail(row.accountEmail ?? row.accountKey, enabled: vm.privacyMode))
+                Text(title)
+                  .font(.system(size: 12, weight: .medium))
+                if let plan = row.planTitle {
+                  Text("\(plan) · 已缓存")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                }
+              }
+              Spacer()
+              Button("删除") {
+                vm.deleteAccount(tool: row.tool, accountKey: row.accountKey)
+              }
+              .buttonStyle(.borderless)
+              .font(.system(size: 11))
+              .foregroundColor(.red)
+            }
+          }
+
+          ForEach(matchingProfiles) { p in
+            HStack(spacing: 8) {
+              VStack(alignment: .leading, spacing: 1) {
+                Text(p.label ?? p.email ?? p.id)
+                  .font(.system(size: 12, weight: .medium))
+                let sub = p.geminiRoot ?? p.codexHome ?? (p.hasCookie == true ? "已存凭证 (Keychain/本地)" : "配置档")
+                Text(PrivacyRedactor.redactPath(sub, enabled: vm.privacyMode))
+                  .font(.system(size: 10.5))
+                  .foregroundColor(.secondary)
+              }
+              Spacer()
+              Button("移除") {
+                vm.deleteAccount(id: p.id)
+              }
+              .buttonStyle(.borderless)
+              .font(.system(size: 11))
+              .foregroundColor(.red)
+            }
+          }
+        }
+
+        if showAddProfile {
+          Divider()
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+              TextField("备注名称（如 工作号 / 个人号）", text: $labelText)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5))
+              TextField("邮箱（可选）", text: $emailText)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5))
+            }
+            TextField(
+              tool == "antigravity"
+                ? "Gemini 配置目录路径（如 ~/.gemini-work）"
+                : (tool == "codex" ? "Codex Home 目录（如 ~/.codex-work）" : "独立 Cookie 值"),
+              text: $pathOrCookieText
+            )
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 11.5))
+            HStack {
+              Spacer()
+              Button("保存账号") {
+                vm.saveAccount(
+                  tool: tool,
+                  label: labelText.isEmpty ? nil : labelText,
+                  email: emailText.isEmpty ? nil : emailText,
+                  geminiRoot: tool == "antigravity" ? pathOrCookieText : nil,
+                  codexHome: tool == "codex" ? pathOrCookieText : nil,
+                  cookie: isPathBased ? nil : pathOrCookieText
+                )
+                labelText = ""
+                emailText = ""
+                pathOrCookieText = ""
+                showAddProfile = false
+              }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.mini)
+              .disabled(labelText.trimmingCharacters(in: .whitespaces).isEmpty && pathOrCookieText.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+          }
+        }
+      }
+      .padding(14)
+    }
+    .onAppear { vm.fetchAccounts() }
+  }
+}
+
+private struct OfficialTemplatesSection: View {
+  @ObservedObject var vm: MeterViewModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("官方插件模板库（\(vm.providerTemplates.count)）")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundColor(.secondary)
+        Spacer()
+        Button("刷新模板") { vm.fetchProviderTemplates() }
+          .buttonStyle(.borderless)
+          .font(.system(size: 11))
+      }
+      .padding(.horizontal, 2)
+
+      SettingsGroupCard {
+        if vm.providerTemplates.isEmpty {
+          Text("正在加载官方插件模板…")
+            .font(.system(size: 12))
+            .foregroundColor(.secondary)
+            .padding(14)
+        } else {
+          VStack(spacing: 0) {
+            ForEach(Array(vm.providerTemplates.enumerated()), id: \.element.id) { idx, tpl in
+              if idx > 0 { Divider().padding(.leading, 14) }
+              let installed = vm.externalProviders.contains { $0.fileName == tpl.fileName }
+              HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                  HStack(spacing: 6) {
+                    Text(tpl.name)
+                      .font(.system(size: 12.5, weight: .semibold))
+                    Text(tpl.fileName)
+                      .font(.system(size: 10.5, design: .monospaced))
+                      .foregroundColor(.secondary)
+                  }
+                  if let desc = tpl.description, !desc.isEmpty {
+                    Text(desc)
+                      .font(.system(size: 11))
+                      .foregroundColor(.secondary)
+                      .lineLimit(2)
+                  }
+                }
+                Spacer(minLength: 8)
+                Button(installed ? "已安装" : "一键安装") {
+                  vm.installProviderTemplate(fileName: tpl.fileName)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(installed || vm.pluginImportBusy)
+              }
+              .padding(.horizontal, 14)
+              .padding(.vertical, 9)
+            }
+          }
+        }
+      }
+    }
+    .onAppear { vm.fetchProviderTemplates() }
+  }
+}
+
+private struct GeneralAdvancedSettingsSection: View {
+  @ObservedObject var vm: MeterViewModel
+
+  @State private var warnPctText: String = "20"
+  @State private var critPctText: String = "5"
+  @State private var paceEnabled: Bool = true
+  @State private var quietStartText: String = ""
+  @State private var quietEndText: String = ""
+  @State private var monthlyBudgetText: String = ""
+  @State private var webhookUrlText: String = ""
+  @State private var webhookSecretText: String = ""
+  @State private var webhookTestResult: String? = nil
+  @State private var webhookTesting: Bool = false
+  @State private var feeTexts: [String: String] = [:]
+  @State private var loaded: Bool = false
+
+  private let roiTools: [(String, String)] = [
+    ("codex", "Codex"),
+    ("claude", "Claude"),
+    ("cursor", "Cursor"),
+    ("antigravity", "Antigravity"),
+    ("devin", "Devin"),
+  ]
+
+  private func syncFromVm() {
+    warnPctText = String(Int(vm.alertConfig.quotaWarningPct.rounded()))
+    critPctText = String(Int(vm.alertConfig.quotaCriticalPct.rounded()))
+    paceEnabled = vm.alertConfig.paceAlertEnabled
+    quietStartText = vm.alertConfig.quietHoursStart.map { "\($0)" } ?? ""
+    quietEndText = vm.alertConfig.quietHoursEnd.map { "\($0)" } ?? ""
+    monthlyBudgetText = vm.costBudgetMonthlyUsd > 0 ? String(vm.costBudgetMonthlyUsd) : ""
+    for (k, _) in roiTools {
+      if let f = vm.planFeesUsd[k], f > 0 {
+        feeTexts[k] = String(f)
+      }
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 18) {
+      // Privacy & Security
+      SettingsGroupCard {
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("全局隐私 / 录屏模式 (⌘⇧P)")
+              .font(.system(size: 12.5))
+            Text("开启后隐去菜单栏、账单、邮箱与工作区路径敏感值")
+              .font(.system(size: 10.5))
+              .foregroundColor(.secondary)
+          }
+          Spacer()
+          Toggle("", isOn: $vm.privacyMode)
+            .toggleStyle(.switch)
+            .labelsHidden()
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+
+        Divider().padding(.leading, 14)
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+              Text("凭证存储安全")
+                .font(.system(size: 12.5))
+              Text(vm.secretStorage == "keychain" ? "Keychain" : "文件 0600")
+                .font(.system(size: 10, weight: .medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill((vm.secretStorage == "keychain" ? Color.green : Color.orange).opacity(0.16)))
+                .foregroundColor(vm.secretStorage == "keychain" ? .green : .orange)
+            }
+            Text("将 Cookie、API Key 与 Webhook 密钥托管到 macOS 系统钥匙串")
+              .font(.system(size: 10.5))
+              .foregroundColor(.secondary)
+          }
+          Spacer()
+          Toggle("", isOn: Binding(
+            get: { vm.useKeychain },
+            set: { vm.setUseKeychain($0) }
+          ))
+          .toggleStyle(.switch)
+          .labelsHidden()
+          .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+      }
+
+      // Alerts, Pace, Quiet Hours, Monthly Budget & Webhook
+      SettingsGroupCard {
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            Text("告警阈值与 Webhook 推送")
+              .font(.system(size: 12.5, weight: .semibold))
+            Spacer()
+            Button("保存告警配置") {
+              var next = vm.alertConfig
+              next.quotaWarningPct = Double(warnPctText) ?? next.quotaWarningPct
+              next.quotaCriticalPct = Double(critPctText) ?? next.quotaCriticalPct
+              next.paceAlertEnabled = paceEnabled
+              next.quietHoursStart = Int(quietStartText.trimmingCharacters(in: .whitespaces))
+              next.quietHoursEnd = Int(quietEndText.trimmingCharacters(in: .whitespaces))
+              vm.saveAlertConfig(next)
+              vm.saveMonthlyBudget(Double(monthlyBudgetText.trimmingCharacters(in: .whitespaces)) ?? 0)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+          }
+
+          HStack(spacing: 10) {
+            Text("低额 / 告急 (%)")
+              .font(.system(size: 11.5))
+            TextField("20", text: $warnPctText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 48)
+            TextField("5", text: $critPctText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 48)
+            Toggle("速率提前预警", isOn: $paceEnabled)
+              .font(.system(size: 11.5))
+          }
+
+          HStack(spacing: 10) {
+            Text("静默时段 (小时)")
+              .font(.system(size: 11.5))
+            TextField("23", text: $quietStartText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 48)
+            Text("~")
+            TextField("8", text: $quietEndText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 48)
+            Spacer()
+            Text("月度预算 ($)")
+              .font(.system(size: 11.5))
+            TextField("0", text: $monthlyBudgetText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 64)
+          }
+
+          HStack(spacing: 8) {
+            TextField(vm.hasWebhookUrl ? "Webhook URL（已配置）" : "飞书 / 钉钉 / Slack / Discord / Bark URL", text: $webhookUrlText)
+              .textFieldStyle(.roundedBorder)
+              .font(.system(size: 11.5))
+            SecureField(vm.hasWebhookSecret ? "HMAC 密钥（已配置）" : "签名密钥（可选）", text: $webhookSecretText)
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 140)
+              .font(.system(size: 11.5))
+            Button("保存") {
+              vm.saveWebhook(
+                url: webhookUrlText.isEmpty ? nil : webhookUrlText,
+                secret: webhookSecretText.isEmpty ? nil : webhookSecretText
+              )
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button(webhookTesting ? "发送中…" : "测试") {
+              webhookTesting = true
+              let u = webhookUrlText.isEmpty ? nil : webhookUrlText
+              let s = webhookSecretText.isEmpty ? nil : webhookSecretText
+              Task {
+                let res = await vm.testWebhook(url: u, secret: s)
+                await MainActor.run {
+                  webhookTesting = false
+                  webhookTestResult = res.message
+                }
+              }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(webhookTesting)
+          }
+
+          if let msg = webhookTestResult {
+            Text(msg)
+              .font(.system(size: 11))
+              .foregroundColor(msg.contains("成功") ? .green : .orange)
+          }
+        }
+        .padding(14)
+      }
+
+      // Subscription ROI Plan Fees
+      SettingsGroupCard {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("订阅月费与回本 ROI（USD / 月）")
+              .font(.system(size: 12.5, weight: .semibold))
+            Spacer()
+            Button("保存月费") {
+              var out: [String: Double] = [:]
+              for (k, _) in roiTools {
+                if let val = Double((feeTexts[k] ?? "").trimmingCharacters(in: .whitespaces)), val > 0 {
+                  out[k] = val
+                }
+              }
+              vm.savePlanFees(out)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+          }
+          HStack(spacing: 8) {
+            ForEach(roiTools, id: \.0) { k, title in
+              VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                  .font(.system(size: 10.5))
+                  .foregroundColor(.secondary)
+                TextField("0", text: Binding(
+                  get: { feeTexts[k] ?? "" },
+                  set: { feeTexts[k] = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5))
+              }
+            }
+          }
+        }
+        .padding(14)
+      }
+
+      // Pricing Feed & Custom Pricing Exposure
+      SettingsGroupCard {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("模型定价表与 custom-pricing.json")
+              .font(.system(size: 12.5, weight: .semibold))
+            Spacer()
+            Button("立即同步定价源") { vm.refreshPricingFeed() }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+            Button("打开自定义定价") { vm.initCustomPricing(openAfter: true) }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+          }
+          if let p = vm.pricingOverview {
+            let unpricedCount = p.unpricedModels?.count ?? 0
+            Text("内置 \(p.builtInModelCount ?? 0) + 外部 \(p.feed?.modelCount ?? 0) (\(p.feed?.source ?? "models.dev")) + 自定义 \(p.customModelCount ?? 0) 模型 · 未定价 \(unpricedCount) 个")
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+            if let path = p.customPricingPath {
+              Text(PrivacyRedactor.redactPath(path, enabled: vm.privacyMode))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+          }
+        }
+        .padding(14)
+      }
+    }
+    .onAppear {
+      if !loaded {
+        syncFromVm()
+        loaded = true
+      }
+      vm.fetchPricingOverview()
+    }
+  }
+}
+
+private struct ChangelogSheetView: View {
+  let runtimeDir: String
+  let version: String
+  @Environment(\.dismiss) private var dismiss
+
+  private var changelogText: String? {
+    let candidates = [
+      URL(fileURLWithPath: runtimeDir).appendingPathComponent("CHANGELOG.md"),
+      URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("CHANGELOG.md"),
+    ]
+    for url in candidates {
+      if let text = try? String(contentsOf: url, encoding: .utf8),
+         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return text
+      }
+    }
+    return nil
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 8) {
+        Text("更新日志")
+          .font(.headline)
+        Text("当前 v\(version)")
+          .font(.caption.monospacedDigit())
+          .foregroundColor(.secondary)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2)
+          .background(Capsule().fill(Color.secondary.opacity(0.12)))
+        Spacer()
+        if let url = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter/releases") {
+          Link("GitHub Releases ↗", destination: url)
+            .font(.system(size: 12))
+        }
+        Button("关闭") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+      }
+
+      if let notes = changelogText {
+        ScrollView {
+          ReleaseNotesMarkdownView(notes: notes)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+      } else {
+        VStack(spacing: 10) {
+          Spacer()
+          Text("未在当前安装包内找到 CHANGELOG.md")
+            .font(.callout)
+            .foregroundColor(.secondary)
+          if let url = URL(string: "https://github.com/shadow-qw/AI-Turn-Meter/releases") {
+            Link("前往 GitHub Releases 查看更新记录 ↗", destination: url)
+          }
+          Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .padding(18)
+    .frame(minWidth: 580, idealWidth: 640, minHeight: 440, idealHeight: 520)
   }
 }

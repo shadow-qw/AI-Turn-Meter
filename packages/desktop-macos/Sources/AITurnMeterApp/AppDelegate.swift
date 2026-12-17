@@ -89,6 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let openItem = NSMenuItem(title: "设置…", action: #selector(openControlPanelFromMenu), keyEquivalent: ",")
     openItem.target = self
     appMenu.addItem(openItem)
+    let privacyItem = NSMenuItem(title: "隐私 / 录屏模式", action: #selector(togglePrivacyModeFromMenu), keyEquivalent: "P")
+    privacyItem.keyEquivalentModifierMask = [.command, .shift]
+    privacyItem.target = self
+    appMenu.addItem(privacyItem)
     appMenu.addItem(NSMenuItem.separator())
     appMenu.addItem(withTitle: "隐藏 AI Turn Meter", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -120,6 +124,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     mainMenu.addItem(windowMenuItem)
 
     NSApp.mainMenu = mainMenu
+  }
+
+  @MainActor
+  @objc private func togglePrivacyModeFromMenu() {
+    vm?.privacyMode.toggle()
   }
 
   @MainActor

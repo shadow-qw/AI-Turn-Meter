@@ -107,12 +107,18 @@ struct UsageSummaryTabView: View {
           .help("部分提供商配额尚未返回，显示的是最近可用数据")
         }
 
-        Button("导出") {
-          vm.exportUsageCsv()
+        Menu("导出") {
+          Button("按日汇总 (CSV)") { vm.exportData(granularity: "daily", format: "csv") }
+          Button("按日汇总 (JSON)") { vm.exportData(granularity: "daily", format: "json") }
+          Divider()
+          Button("按会话明细 (CSV)") { vm.exportData(granularity: "sessions", format: "csv") }
+          Button("按会话明细 (JSON)") { vm.exportData(granularity: "sessions", format: "json") }
+          Divider()
+          Button("按轮次明细 (CSV)") { vm.exportData(granularity: "turns", format: "csv") }
+          Button("按轮次明细 (JSON)") { vm.exportData(granularity: "turns", format: "json") }
         }
-        .buttonStyle(.bordered)
         .controlSize(.mini)
-        .disabled(!vm.canExportUsageCsv)
+        .disabled(!vm.daemonOnline && !vm.canExportUsageCsv)
       }
 
       UsageHeatmapView(points: vm.heatmapDaily)
@@ -128,13 +134,13 @@ struct UsageSummaryTabView: View {
                     Text("\(toolLabel(for: data.tool)) · \(periodTitle(for: data.days))")
                       .font(.system(size: 12.5, weight: .medium))
                       .foregroundColor(.secondary)
-                    Text(MeterFormat.usd(data.totals.estimatedCostUsd))
+                    Text(PrivacyRedactor.redactCost(MeterFormat.usd(data.totals.estimatedCostUsd), enabled: vm.privacyMode))
                       .font(.system(size: 28, weight: .bold))
                       .monospacedDigit()
                   }
                   Spacer()
                   if let saved = data.totals.cacheSavingsUsd, saved > 0 {
-                    Text("缓存节省 \(MeterFormat.usd(saved))")
+                    Text("缓存节省 \(PrivacyRedactor.redactCost(MeterFormat.usd(saved), enabled: vm.privacyMode))")
                       .font(.system(size: 11.5))
                       .monospacedDigit()
                       .foregroundColor(.secondary)
@@ -144,11 +150,11 @@ struct UsageSummaryTabView: View {
                 Divider()
 
                 HStack(spacing: 0) {
-                  summaryCol(title: "总 Token", value: MeterFormat.tokens(data.totals.totalTokens))
-                  summaryCol(title: "输入", value: MeterFormat.tokens(data.totals.totalInputTokens))
+                  summaryCol(title: "总 Token", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.totalTokens), enabled: vm.privacyMode))
+                  summaryCol(title: "输入", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.totalInputTokens), enabled: vm.privacyMode))
                   summaryCol(title: "缓存率", value: MeterFormat.pct(data.totals.cacheRatePct))
-                  summaryCol(title: "输出", value: MeterFormat.tokens(data.totals.outputTokens))
-                  summaryCol(title: "今日", value: MeterFormat.usd(data.today.estimatedCostUsd))
+                  summaryCol(title: "输出", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.outputTokens), enabled: vm.privacyMode))
+                  summaryCol(title: "今日", value: PrivacyRedactor.redactCost(MeterFormat.usd(data.today.estimatedCostUsd), enabled: vm.privacyMode))
                 }
 
                 if data.totals.thinkingTokens > 0 {
@@ -162,6 +168,14 @@ struct UsageSummaryTabView: View {
               .padding(14)
             }
 
+            if vm.usageAnalytics != nil || data.roi != nil {
+              UsageAnalyticsSectionView(
+                analytics: vm.usageAnalytics,
+                roi: data.roi,
+                privacyMode: vm.privacyMode
+              )
+            }
+
             // Historical Daily Trend Card (Supports up to 90 bars + cost/token scale)
             if !data.daily.isEmpty {
               let visibleDays = Array(data.daily.suffix(90))
@@ -172,14 +186,19 @@ struct UsageSummaryTabView: View {
                 VStack(alignment: .leading, spacing: 10) {
                   HStack {
                     if let pt = hoveredDay {
-                      Text("\(pt.date) · \(MeterFormat.usd(pt.estimatedCostUsd)) · \(MeterFormat.tokens(pt.totalTokens)) · \(pt.turnCount) 轮")
+                      let cStr = PrivacyRedactor.redactCost(MeterFormat.usd(pt.estimatedCostUsd), enabled: vm.privacyMode)
+                      let tStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(pt.totalTokens), enabled: vm.privacyMode)
+                      Text("\(pt.date) · \(cStr) · \(tStr) · \(pt.turnCount) 轮")
                         .font(.system(size: 11.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundColor(.primary)
                     } else {
                       let peakUsd = visibleDays.compactMap(\.estimatedCostUsd).max() ?? 0
                       let peakTok = visibleDays.map(\.totalTokens).max() ?? 0
-                      Text("日峰值 \(chartMetric == "cost" ? MeterFormat.usd(peakUsd) : MeterFormat.tokens(peakTok))")
+                      let peakText = chartMetric == "cost"
+                        ? PrivacyRedactor.redactCost(MeterFormat.usd(peakUsd), enabled: vm.privacyMode)
+                        : PrivacyRedactor.redactTokens(MeterFormat.tokens(peakTok), enabled: vm.privacyMode)
+                      Text("日峰值 \(peakText)")
                         .font(.system(size: 11.5))
                         .monospacedDigit()
                         .foregroundColor(.secondary)

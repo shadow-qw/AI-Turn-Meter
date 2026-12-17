@@ -140,6 +140,7 @@ private struct ThermalReceiptCardView: View {
   let usdToCny: Double
   let hideProjects: Bool
   let metricMode: String
+  var privacyMode: Bool = false
 
   private var isDark: Bool { theme == "dark" }
   private var paperColor: Color {
@@ -403,7 +404,11 @@ private struct ThermalReceiptCardView: View {
           receipt.totals.cacheRatePct.map { "\(Int($0.rounded()))%" } ?? "--"
         )
         if !usesTokenMetric, let saved = receipt.totals.cacheSavingsUsd, saved > 0 {
-          kvRow("缓存节省", fmtSingleMoney(saved))
+          kvRow("缓存节省", privacyMode ? "$••" : fmtSingleMoney(saved))
+        }
+        if !usesTokenMetric, let roi = receipt.roi {
+          let multText = privacyMode ? "••x" : (roi.multiplier.map { String(format: "%.2fx", $0) } ?? "--")
+          kvRow(roi.prorated == true ? "订阅回本 (折算)" : "订阅回本 (ROI)", multText)
         }
         if receipt.totals.unpricedTurnCount > 0 {
           Text("\(receipt.totals.unpricedTurnCount) 次请求没有价格")
@@ -706,7 +711,8 @@ struct DailyReceiptSectionView: View {
             currencyMode: vm.receiptCurrencyMode,
             usdToCny: vm.receiptUsdToCny,
             hideProjects: vm.receiptHideProjects,
-            metricMode: vm.receiptMetricMode
+            metricMode: vm.receiptMetricMode,
+            privacyMode: vm.privacyMode
           )
           .padding(.horizontal, 28)
           .padding(.vertical, 26)

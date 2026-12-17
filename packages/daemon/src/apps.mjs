@@ -60,6 +60,35 @@ export const APP_SPECS = {
     cliRelPath: 'Contents/Resources/app/bin/devin-desktop',
     port: parsePortEnv(process.env.AI_TURN_METER_DEVIN_CDP_PORT, 47925),
   },
+  opencode: {
+    key: 'opencode',
+    name: 'OpenCode',
+    cliOnly: true,
+    supportsCdp: false,
+    dataPathsRel: [
+      ['.local', 'share', 'opencode'],
+      ['Library', 'Application Support', 'opencode'],
+    ],
+  },
+  'gemini-cli': {
+    key: 'gemini-cli',
+    name: 'Gemini CLI',
+    cliOnly: true,
+    supportsCdp: false,
+    dataPathsRel: [['.gemini', 'tmp']],
+  },
+  cline: {
+    key: 'cline',
+    name: 'Cline / Roo',
+    cliOnly: true,
+    supportsCdp: false,
+    dataPathsRel: [
+      ['Library', 'Application Support', 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev'],
+      ['Library', 'Application Support', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline'],
+      ['Library', 'Application Support', 'Cursor', 'User', 'globalStorage', 'saoudrizwan.claude-dev'],
+      ['Library', 'Application Support', 'Cursor', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline'],
+    ],
+  },
 };
 
 /**
@@ -102,6 +131,19 @@ export function findAppBundle(
  */
 export function resolveAppPaths(spec, opts = {}) {
   const homeDir = opts.homeDir || homedir();
+  if (spec.cliOnly) {
+    const installed = Array.isArray(spec.dataPathsRel)
+      ? spec.dataPathsRel.some((rel) => existsSync(join(homeDir, ...rel)))
+      : false;
+    return {
+      ...spec,
+      appPath: null,
+      installed,
+      exePath: null,
+      cliPath: null,
+      portFile: null,
+    };
+  }
   const appPath = findAppBundle(spec.bundleName, opts);
   const exePath = appPath ? join(appPath, spec.exeRelPath) : join('/Applications', spec.bundleName, spec.exeRelPath);
   const cliPath =
@@ -357,7 +399,7 @@ export async function inspectAppsStatusAsync({
   const entries = await Promise.all(Object.entries(APP_SPECS).map(async ([key, spec]) => {
     const resolved = resolveAppPaths(spec, { homeDir, allowMdfind });
     const running = isAppRunning(resolved, safeLines);
-    const cdpPort = running ? await findReadyCdpPort(resolved, homeDir, listeningPorts) : null;
+    const cdpPort = running && resolved.supportsCdp !== false ? await findReadyCdpPort(resolved, homeDir, listeningPorts) : null;
     return [key, {
       name: resolved.name,
       appPath: resolved.appPath,

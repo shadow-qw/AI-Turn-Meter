@@ -62,11 +62,21 @@ struct ContentView: View {
   private var unifiedProviderKeys: [String] {
     let all = vm.orderedAllProviderKeys
     let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !q.isEmpty else { return all }
+    if !q.isEmpty {
+      return all.filter { key in
+        vm.toolShortTitle(for: key).lowercased().contains(q) ||
+        vm.displayTitle(for: key).lowercased().contains(q) ||
+        key.lowercased().contains(q)
+      }
+    }
     return all.filter { key in
-      vm.toolShortTitle(for: key).lowercased().contains(q) ||
-      vm.displayTitle(for: key).lowercased().contains(q) ||
-      key.lowercased().contains(q)
+      if !ProviderOrder.cliOnlyTools.contains(key) { return true }
+      let entry = vm.apps[key]
+      let card = vm.usageData?.cards?[key]
+      return (entry?.installed == true) ||
+        (entry?.latestTurn != nil) ||
+        ((card?.today.turnCount ?? 0) > 0) ||
+        ((card?.days30.turnCount ?? 0) > 0)
     }
   }
 
@@ -451,6 +461,9 @@ struct ContentView: View {
       case .update:
         UpdateSheetView(vm: vm)
       }
+    }
+    .sheet(item: $vm.selectedSessionForTimeline) { sel in
+      SessionTimelineSheetView(selection: sel, viewModel: vm)
     }
   }
 

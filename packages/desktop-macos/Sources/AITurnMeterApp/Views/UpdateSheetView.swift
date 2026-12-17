@@ -374,10 +374,11 @@ struct UpdateSheetView: View {
   }
 }
 
-private struct ReleaseNotesMarkdownView: View {
+struct ReleaseNotesMarkdownView: View {
   let notes: String
 
   private enum LineKind {
+    case majorHeading(String)
     case heading(String)
     case bullet(String)
     case changelogLink(URL)
@@ -388,14 +389,14 @@ private struct ReleaseNotesMarkdownView: View {
     var items: [LineKind] = []
     for raw in notes.components(separatedBy: .newlines) {
       let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      if line.isEmpty { continue }
+      if line.isEmpty || line == "---" { continue }
 
       if line.hasPrefix("### ") {
         items.append(.heading(String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)))
       } else if line.hasPrefix("## ") {
-        items.append(.heading(String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)))
+        items.append(.majorHeading(String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)))
       } else if line.hasPrefix("# ") {
-        items.append(.heading(String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
+        items.append(.majorHeading(String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
       } else if line.hasPrefix("* ") || line.hasPrefix("- ") || line.hasPrefix("• ") {
         let body = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
         items.append(.bullet(body))
@@ -407,7 +408,8 @@ private struct ReleaseNotesMarkdownView: View {
           items.append(.paragraph(line))
         }
       } else {
-        items.append(.paragraph(line))
+        let clean = line.hasPrefix("> ") ? String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces) : line
+        items.append(.paragraph(clean))
       }
     }
     return items
@@ -417,11 +419,17 @@ private struct ReleaseNotesMarkdownView: View {
     VStack(alignment: .leading, spacing: 6) {
       ForEach(Array(parsedLines.enumerated()), id: \.offset) { idx, entry in
         switch entry {
+        case .majorHeading(let title):
+          Text(title)
+            .font(.system(size: 13.5, weight: .bold))
+            .foregroundColor(.primary)
+            .padding(.top, idx == 0 ? 0 : 10)
+
         case .heading(let title):
           Text(title)
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundColor(.primary)
-            .padding(.top, idx == 0 ? 0 : 6)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(.secondary)
+            .padding(.top, idx == 0 ? 0 : 5)
 
         case .bullet(let text):
           HStack(alignment: .top, spacing: 6) {

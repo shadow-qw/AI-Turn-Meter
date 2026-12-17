@@ -16,6 +16,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
   private struct AppearanceSignature: Equatable {
     let appearsDisabled: Bool
+    let privacyMode: Bool
     let title: String
     let imagePositionRaw: UInt
     let iconId: ObjectIdentifier?
@@ -29,12 +30,21 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
   private let onCheckUpdates: () -> Void
   private var statusItem: NSStatusItem?
   private lazy var gaugeTemplateIcon: NSImage = Self.makeGaugeTemplateIcon()
+  private lazy var privacyEyeTemplateIcon: NSImage? = {
+    let img = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "隐私模式")
+    img?.isTemplate = true
+    return img
+  }()
   private var cachedIconKey: IconCacheKey?
   private var cachedIconImage: NSImage?
   private var lastAppearanceSig: AppearanceSignature?
   private var lastPopoverHeight: CGFloat = 0
   private var lastPopoverClosedAt: TimeInterval = 0
   private var didCreatePopover: Bool = false
+  private var statusWindowObservers: [NSObjectProtocol] = []
+  private var isRepositioningPopover: Bool = false
+  private var lockedStatusLength: CGFloat? = nil
+  private var repositionWorkItem: DispatchWorkItem? = nil
   private lazy var popover: NSPopover = {
     didCreatePopover = true
     let pop = NSPopover()
@@ -90,6 +100,81 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
   func popoverDidClose(_ notification: Notification) {
     lastPopoverClosedAt = ProcessInfo.processInfo.systemUptime
+    repositionWorkItem?.cancel()
+    repositionWorkItem = nil
+    stopObservingStatusWindow()
+    if lockedStatusLength != nil {
+      lockedStatusLength = nil
+      statusItem?.length = NSStatusItem.variableLength
+    }
+  }
+
+  private func startObservingStatusWindow(_ window: NSWindow?) {
+    stopObservingStatusWindow()
+    guard let window else { return }
+    let nc = NotificationCenter.default
+    let moveObs = nc.addObserver(
+      forName: NSWindow.didMoveNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.schedulePopoverReposition()
+      }
+    }
+    let resizeObs = nc.addObserver(
+      forName: NSWindow.didResizeNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.schedulePopoverReposition()
+      }
+    }
+    statusWindowObservers = [moveObs, resizeObs]
+  }
+
+  private func stopObservingStatusWindow() {
+    for obs in statusWindowObservers {
+      NotificationCenter.default.removeObserver(obs)
+    }
+    statusWindowObservers.removeAll()
+  }
+
+  private func schedulePopoverReposition() {
+    guard lockedStatusLength == nil else { return }
+    repositionWorkItem?.cancel()
+    let item = DispatchWorkItem { [weak self] in
+      MainActor.assumeIsolated {
+        self?.repositionPopoverIfNeeded()
+      }
+    }
+    repositionWorkItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: item)
+  }
+
+  private func repositionPopoverIfNeeded() {
+    guard lockedStatusLength == nil,
+          !isRepositioningPopover,
+          didCreatePopover,
+          popover.isShown,
+          let btn = statusItem?.button else {
+      return
+    }
+    if let popWin = popover.contentViewController?.view.window,
+       let barWin = btn.window {
+      let btnRectInBar = btn.convert(btn.bounds, to: nil)
+      let btnScreenRect = barWin.convertToScreen(btnRectInBar)
+      if abs(popWin.frame.midX - btnScreenRect.midX) < 1.0 {
+        return
+      }
+    }
+    isRepositioningPopover = true
+    let wasAnimates = popover.animates
+    popover.animates = false
+    popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+    popover.animates = wasAnimates
+    isRepositioningPopover = false
   }
 
   init(
@@ -129,6 +214,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
   }
 
   @objc private func togglePopover(_ sender: AnyObject?) {
+    if NSApp.currentEvent?.type == .rightMouseUp, let btn = statusItem?.button {
+      if popover.isShown { closePopover() }
+      showStatusMenu(from: btn)
+      return
+    }
     if popover.isShown {
       closePopover()
       return
@@ -150,8 +240,44 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
       }
     }
     popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+    startObservingStatusWindow(btn.window)
     NSApp.activate(ignoringOtherApps: true)
     popover.contentViewController?.view.window?.makeKey()
+  }
+
+  private func showStatusMenu(from btn: NSStatusBarButton) {
+    let menu = NSMenu()
+    let privacyItem = NSMenuItem(
+      title: "隐私 / 录屏模式",
+      action: #selector(menuTogglePrivacyMode),
+      keyEquivalent: "P"
+    )
+    privacyItem.keyEquivalentModifierMask = [.command, .shift]
+    privacyItem.target = self
+    privacyItem.state = vm.privacyMode ? .on : .off
+    menu.addItem(privacyItem)
+    menu.addItem(NSMenuItem.separator())
+    let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(menuOpenSettings), keyEquivalent: "")
+    settingsItem.target = self
+    menu.addItem(settingsItem)
+    let quitItem = NSMenuItem(title: "退出 AI Turn Meter", action: #selector(menuQuitApp), keyEquivalent: "q")
+    quitItem.target = self
+    menu.addItem(quitItem)
+    statusItem?.menu = menu
+    btn.performClick(nil)
+    statusItem?.menu = nil
+  }
+
+  @objc private func menuTogglePrivacyMode() {
+    vm.privacyMode.toggle()
+  }
+
+  @objc private func menuOpenSettings() {
+    onOpenMainTab(nil)
+  }
+
+  @objc private func menuQuitApp() {
+    NSApp.terminate(nil)
   }
 
   func closePopover() {
@@ -176,31 +302,45 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     let nextImage: NSImage?
     let nextTitle: String
     let nextPos: NSControl.ImagePosition
+    let privacyEyeImage = vm.privacyMode ? privacyEyeTemplateIcon : nil
     if vm.menuBarIconStyle == .none && !summary.isEmpty {
-      nextImage = nil
+      nextImage = privacyEyeImage
       nextTitle = summary
-      nextPos = .noImage
+      nextPos = privacyEyeImage != nil ? .imageLeft : .noImage
     } else if summary.isEmpty {
-      nextImage = resolvedMenuBarIcon()
+      nextImage = privacyEyeImage ?? resolvedMenuBarIcon()
       nextTitle = ""
       nextPos = .imageOnly
     } else {
-      nextImage = resolvedMenuBarIcon()
+      nextImage = privacyEyeImage ?? resolvedMenuBarIcon()
       nextTitle = " \(summary)"
       nextPos = .imageLeft
     }
-    let nextTooltip = buildTooltip()
+    let nextTooltip = vm.privacyMode ? "AI Turn Meter（隐私模式）" : buildTooltip()
     let sig = AppearanceSignature(
       appearsDisabled: appearsDisabled,
+      privacyMode: vm.privacyMode,
       title: nextTitle,
       imagePositionRaw: nextPos.rawValue,
       iconId: nextImage.map(ObjectIdentifier.init),
       tooltip: nextTooltip
     )
     if lastAppearanceSig == sig { return }
+    let prevSig = lastAppearanceSig
     lastAppearanceSig = sig
 
+    let popoverVisible = didCreatePopover && popover.isShown
+    if popoverVisible, let prevSig, prevSig.privacyMode != vm.privacyMode, vm.privacyMode {
+      let currentWidth = btn.window?.frame.width ?? btn.frame.width
+      if currentWidth > 0 {
+        let nextLock = max(lockedStatusLength ?? 0, currentWidth)
+        lockedStatusLength = nextLock
+        statusItem?.length = nextLock
+      }
+    }
+
     btn.appearsDisabled = appearsDisabled
+    btn.imageHugsTitle = false
     btn.image = nextImage
     btn.title = nextTitle
     btn.imagePosition = nextPos
@@ -208,6 +348,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
       btn.font = Self.statusTitleFont
     }
     btn.toolTip = nextTooltip
+
+    if popoverVisible && !vm.privacyMode, let locked = lockedStatusLength {
+      let needed = ceil(btn.fittingSize.width) + 4
+      if needed > locked + 1 {
+        lockedStatusLength = nil
+        statusItem?.length = NSStatusItem.variableLength
+      }
+    }
+
+    if popoverVisible && lockedStatusLength == nil &&
+        (prevSig?.title != nextTitle || prevSig?.imagePositionRaw != nextPos.rawValue || prevSig?.privacyMode != vm.privacyMode) {
+      btn.superview?.layoutSubtreeIfNeeded()
+      schedulePopoverReposition()
+    }
   }
 
   private func resolvedIconQuotaPair() -> (primary: Double?, secondary: Double?, stale: Bool) {

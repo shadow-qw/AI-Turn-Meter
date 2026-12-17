@@ -30,6 +30,13 @@ enum ActiveMainSheet: Identifiable, Equatable {
   }
 }
 
+struct SessionTimelineSelection: Identifiable, Equatable {
+  var id: String { "\(tool):\(sessionId)" }
+  let tool: String
+  let sessionId: String
+  let title: String
+}
+
 @MainActor
 final class MeterViewModel: ObservableObject {
   nonisolated static let cursorSessionCookieNames: Set<String> = [
@@ -83,9 +90,10 @@ final class MeterViewModel: ObservableObject {
     static let receiptTheme = "atm.receiptTheme.v1"
     static let receiptHideProjects = "atm.receiptHideProjects.v1"
     static let alertsEnabled = "atm.alertsEnabled.v1"
+    static let privacyMode = "aiTurnMeter.privacyMode"
   }
 
-  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.44"
+  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
   @Published var daemonVersion: String? = nil
   @Published var updateFeedUrl: String? = nil
   @Published var daemonOnline: Bool = false
@@ -101,6 +109,9 @@ final class MeterViewModel: ObservableObject {
     "cursor": true,
     "codebuddy": true,
     "devin": true,
+    "opencode": true,
+    "gemini-cli": true,
+    "cline": true,
   ]
   @Published var inlineMasterEnabled: Bool = true
   @Published var inlineToolToggles: [String: Bool] = [
@@ -110,16 +121,44 @@ final class MeterViewModel: ObservableObject {
     "cursor": true,
     "codebuddy": true,
     "devin": true,
+    "opencode": true,
+    "gemini-cli": true,
+    "cline": true,
   ]
   @Published var hasCursorCookie: Bool = false
   @Published var hasClaudeCookie: Bool = false
   @Published var claudeQuotaEnabled: Bool = false
   @Published var costBudgetDailyUsd: Double = 0
   @Published var costBudgetWeeklyUsd: Double = 0
+  @Published var costBudgetMonthlyUsd: Double = 0
   @Published var quotaRefreshSecs: Double = 0
   @Published var claudeProxyUrl: String = ""
   @Published var effectiveClaudeProxyUrl: String? = nil
   @Published var claudeProxySource: String = "none"
+  @Published var privacyMode: Bool = UserDefaults.standard.bool(forKey: PrefKey.privacyMode) {
+    didSet {
+      UserDefaults.standard.set(privacyMode, forKey: PrefKey.privacyMode)
+      onStateUpdated?()
+    }
+  }
+  @Published var incidents: [String: ProviderIncidentStatus] = [:]
+  @Published var pricingOverview: PricingOverviewResponse? = nil
+  @Published var alertConfig: QuotaAlertConfig = .defaultConfig {
+    didSet {
+      alertManager.alertConfig = alertConfig
+    }
+  }
+  @Published var hasWebhookUrl: Bool = false
+  @Published var hasWebhookSecret: Bool = false
+  @Published var planFeesUsd: [String: Double] = [:]
+  @Published var secretStorage: String = "file"
+  @Published var useKeychain: Bool = true
+  @Published var accountProfiles: [AccountProfileMeta] = []
+  @Published var cachedAccounts: [CachedAccountQuotaRow] = []
+  @Published var providerTemplates: [ProviderTemplateMeta] = []
+  @Published var claudeStatuslineStatus: ClaudeStatuslineStatus? = nil
+  @Published var usageAnalytics: UsageAnalyticsResponse? = nil
+  @Published var selectedSessionForTimeline: SessionTimelineSelection? = nil
   @Published var activeSheet: ActiveMainSheet? = nil
   @Published var cursorCookieDraft: String = ""
   @Published var claudeCookieDraft: String = ""
@@ -227,7 +266,7 @@ final class MeterViewModel: ObservableObject {
   }()
   @Published var menuBarProvider: String = {
     let raw = UserDefaults.standard.string(forKey: PrefKey.menuBarProvider) ?? "auto"
-    let allowed: Set<String> = ["auto", "codex", "claude", "cursor", "antigravity", "codebuddy", "devin"]
+    let allowed: Set<String> = ["auto", "codex", "claude", "cursor", "antigravity", "codebuddy", "devin", "opencode", "gemini-cli", "cline"]
     if allowed.contains(raw) || raw.hasPrefix("ext:") {
       return raw
     }
@@ -1173,6 +1212,9 @@ export default {
   }
 
   func formattedMenuBarTitle(useSampleFallback: Bool = false) -> String {
+    if privacyMode && !useSampleFallback {
+      return menuBarIconStyle == .none ? "•••" : ""
+    }
     let snapshot = buildMenuBarRenderSnapshot(useSampleFallback: useSampleFallback)
     return MenuBarFormatter.format(
       config: menuBarConfig,
@@ -1553,6 +1595,9 @@ export default {
     case "claude": return Color(red: 0.85, green: 0.47, blue: 0.34)
     case "cursor": return Color(red: 0.96, green: 0.52, blue: 0.14)
     case "codebuddy": return Color(red: 0.56, green: 0.36, blue: 0.96)
+    case "opencode": return Color(red: 0.18, green: 0.68, blue: 0.88)
+    case "gemini-cli": return Color(red: 0.25, green: 0.52, blue: 0.96)
+    case "cline": return Color(red: 0.16, green: 0.62, blue: 0.54)
     default: return Color(red: 0.05, green: 0.38, blue: 0.92)
     }
   }
@@ -1568,6 +1613,9 @@ export default {
     case "cursor": return "Cursor"
     case "codebuddy": return "CodeBuddy"
     case "devin": return "Devin"
+    case "opencode": return "OpenCode"
+    case "gemini-cli": return "Gemini CLI"
+    case "cline": return "Cline / Roo"
     default: return key.hasPrefix("ext:") ? String(key.dropFirst(4)) : key
     }
   }
@@ -1590,6 +1638,9 @@ export default {
     case "cursor": return "Cursor"
     case "codebuddy": return "CodeBuddy CN"
     case "devin": return "Devin"
+    case "opencode": return "OpenCode"
+    case "gemini-cli": return "Gemini CLI"
+    case "cline": return "Cline / Roo"
     default: return key.hasPrefix("ext:") ? String(key.dropFirst(4)) : key
     }
   }
@@ -1716,6 +1767,15 @@ export default {
     if self.costBudgetDailyUsd != nextDailyBudget { self.costBudgetDailyUsd = nextDailyBudget }
     let nextWeeklyBudget = cfg.costBudgetWeeklyUsd ?? 0
     if self.costBudgetWeeklyUsd != nextWeeklyBudget { self.costBudgetWeeklyUsd = nextWeeklyBudget }
+    let nextMonthlyBudget = cfg.costBudgetMonthlyUsd ?? 0
+    if self.costBudgetMonthlyUsd != nextMonthlyBudget { self.costBudgetMonthlyUsd = nextMonthlyBudget }
+    if let alerts = cfg.alerts, self.alertConfig != alerts { self.alertConfig = alerts }
+    if let hasWh = cfg.hasWebhookUrl, self.hasWebhookUrl != hasWh { self.hasWebhookUrl = hasWh }
+    if let hasWhSec = cfg.hasWebhookSecret, self.hasWebhookSecret != hasWhSec { self.hasWebhookSecret = hasWhSec }
+    if let fees = cfg.planFeesUsd, self.planFeesUsd != fees { self.planFeesUsd = fees }
+    if let uk = cfg.useKeychain, self.useKeychain != uk { self.useKeychain = uk }
+    if let storage = cfg.secretStorage, self.secretStorage != storage { self.secretStorage = storage }
+    if let profiles = cfg.accountProfiles, self.accountProfiles != profiles { self.accountProfiles = profiles }
     let nextRefreshSecs = cfg.quotaRefreshSecs ?? 0
     if self.quotaRefreshSecs != nextRefreshSecs { self.quotaRefreshSecs = nextRefreshSecs }
     if let hasClaude = cfg.hasClaudeCookie {
@@ -1861,8 +1921,388 @@ export default {
         }
         self.evaluateAlerts()
         self.onStateUpdated?()
+        self.fetchAnalytics(days: days, tool: toolFilter)
       }
     }.resume()
+  }
+
+  func incidentStatus(for toolKey: String) -> ProviderIncidentStatus? {
+    if let direct = incidents[toolKey] { return direct }
+    if toolKey == "antigravity" || toolKey == "gemini-cli" {
+      return incidents["google"]
+    }
+    return nil
+  }
+
+  func fetchAnalytics(days: Int? = nil, tool: String? = nil) {
+    let targetDays = days ?? usageDays
+    let targetTool = tool ?? usageToolFilter
+    var query: [(String, String?)] = [("days", "\(targetDays)")]
+    if targetTool != "all" { query.append(("tool", targetTool)) }
+    guard let url = daemonUrl("/v1/analytics", query: query) else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 8)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+            let data,
+            let parsed = try? JSONDecoder().decode(UsageAnalyticsResponse.self, from: data) else {
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.usageAnalytics = parsed
+      }
+    }.resume()
+  }
+
+  func fetchIncidents(refresh: Bool = false) {
+    let query: [(String, String?)] = refresh ? [("refresh", "1")] : []
+    guard let url = daemonUrl("/v1/incidents", query: query) else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 10)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+            let data,
+            let parsed = try? JSONDecoder().decode(IncidentsResponse.self, from: data) else {
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.incidents = parsed.incidents
+      }
+    }.resume()
+  }
+
+  func fetchPricingOverview() {
+    guard let url = daemonUrl("/v1/pricing") else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 5)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+            let data,
+            let parsed = try? JSONDecoder().decode(PricingOverviewResponse.self, from: data) else {
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.pricingOverview = parsed
+      }
+    }.resume()
+  }
+
+  func refreshPricingFeed() {
+    guard let url = daemonUrl("/v1/pricing/refresh") else { return }
+    var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 20)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = Data("{}".utf8)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if let err {
+          self.bannerIsError = true
+          self.statusBanner = "刷新价格源失败：\(err.localizedDescription)"
+          return
+        }
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let data,
+              let parsed = try? JSONDecoder().decode(PricingOverviewResponse.self, from: data) else {
+          self.bannerIsError = true
+          self.statusBanner = "刷新价格源失败"
+          return
+        }
+        self.pricingOverview = parsed
+        self.bannerIsError = false
+        self.statusBanner = "已同步最新定价表（\(parsed.feed?.modelCount ?? parsed.builtInModelCount ?? 0) 个模型）"
+        self.fetchUsageSummary(silent: true)
+      }
+    }.resume()
+  }
+
+  func initCustomPricing(openAfter: Bool = true) {
+    guard let url = daemonUrl("/v1/pricing/init-custom") else { return }
+    var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 5)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = Data("{}".utf8)
+    struct InitRes: Decodable { let ok: Bool; let created: Bool?; let path: String? }
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      let parsed = data.flatMap { try? JSONDecoder().decode(InitRes.self, from: $0) }
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.fetchPricingOverview()
+        if let path = parsed?.path, !path.isEmpty {
+          if openAfter {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+          }
+          self.bannerIsError = false
+          self.statusBanner = parsed?.created == true ? "已生成并打开 custom-pricing.json" : "已打开 custom-pricing.json"
+        }
+      }
+    }.resume()
+  }
+
+  func saveAlertConfig(_ cfg: QuotaAlertConfig) {
+    self.alertConfig = cfg
+    guard let data = try? JSONEncoder().encode(cfg),
+          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return
+    }
+    postConfig(["alerts": dict], quietBanner: false, bannerText: "已更新告警阈值与静默时段")
+  }
+
+  func saveMonthlyBudget(_ monthlyUsd: Double) {
+    self.costBudgetMonthlyUsd = monthlyUsd
+    postConfig(["costBudgetMonthlyUsd": monthlyUsd > 0 ? monthlyUsd : NSNull()], quietBanner: true)
+  }
+
+  func saveWebhook(url: String?, secret: String?) {
+    var body: [String: Any] = [:]
+    if let url {
+      let clean = url.trimmingCharacters(in: .whitespacesAndNewlines)
+      body["webhookUrl"] = clean.isEmpty ? NSNull() : clean
+    }
+    if let secret {
+      let clean = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+      body["webhookSecret"] = clean.isEmpty ? NSNull() : clean
+    }
+    postConfig(body, quietBanner: false, bannerText: "已保存 Webhook 通知配置")
+  }
+
+  func testWebhook(url: String? = nil, secret: String? = nil) async -> (ok: Bool, message: String) {
+    guard let endpoint = daemonUrl("/v1/alerts/test") else {
+      return (false, "无效的服务地址")
+    }
+    var req = DaemonAuth.authorizedRequest(url: endpoint, method: "POST", timeout: 10)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var body: [String: Any] = [:]
+    if let url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      body["webhookUrl"] = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let secret, !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      body["webhookSecret"] = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    struct TestRes: Decodable { let ok: Bool; let status: Int?; let error: String? }
+    do {
+      let (data, _) = try await DaemonAuth.localSession.data(for: req)
+      let res = try JSONDecoder().decode(TestRes.self, from: data)
+      if res.ok {
+        return (true, "Webhook 测试消息发送成功（HTTP \(res.status ?? 200)）")
+      }
+      return (false, res.error ?? "发送失败")
+    } catch {
+      return (false, error.localizedDescription)
+    }
+  }
+
+  func savePlanFees(_ fees: [String: Double]) {
+    var clean: [String: Double] = [:]
+    for (k, v) in fees where v > 0 { clean[k] = v }
+    self.planFeesUsd = clean
+    postConfig(["planFeesUsd": clean], quietBanner: false, bannerText: "已保存订阅月费配置") { [weak self] in
+      self?.fetchUsageSummary(silent: true)
+    }
+  }
+
+  func setUseKeychain(_ enabled: Bool) {
+    self.useKeychain = enabled
+    postConfig(["useKeychain": enabled], quietBanner: false, bannerText: enabled ? "已启用 macOS 钥匙串存储凭证" : "已切换为本地文件存储凭证")
+  }
+
+  func fetchAccounts() {
+    guard let url = daemonUrl("/v1/accounts") else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 5)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+            let data,
+            let parsed = try? JSONDecoder().decode(AccountsListResponse.self, from: data) else {
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.accountProfiles = parsed.profiles
+        self?.cachedAccounts = parsed.cached
+      }
+    }.resume()
+  }
+
+  func saveAccount(
+    id: String? = nil,
+    tool: String,
+    accountKey: String? = nil,
+    label: String?,
+    email: String? = nil,
+    geminiRoot: String? = nil,
+    codexHome: String? = nil,
+    cookie: String? = nil
+  ) {
+    guard let url = daemonUrl("/v1/accounts") else { return }
+    var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 8)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var body: [String: Any] = ["tool": tool]
+    if let id, !id.isEmpty { body["id"] = id }
+    if let accountKey, !accountKey.isEmpty { body["accountKey"] = accountKey }
+    if let label { body["label"] = label }
+    if let email, !email.isEmpty { body["email"] = email }
+    if let geminiRoot, !geminiRoot.isEmpty { body["geminiRoot"] = geminiRoot }
+    if let codexHome, !codexHome.isEmpty { body["codexHome"] = codexHome }
+    if let cookie { body["cookie"] = cookie.isEmpty ? NSNull() : cookie }
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if (resp as? HTTPURLResponse)?.statusCode == 200,
+           let data,
+           let parsed = try? JSONDecoder().decode(AccountsListResponse.self, from: data) {
+          self.accountProfiles = parsed.profiles
+          self.cachedAccounts = parsed.cached
+          self.bannerIsError = false
+          self.statusBanner = "已保存账号配置"
+          self.fetchUsageSummary(silent: true, forceRefresh: true)
+        } else {
+          self.bannerIsError = true
+          self.statusBanner = "保存账号配置失败"
+        }
+      }
+    }.resume()
+  }
+
+  func deleteAccount(id: String? = nil, tool: String? = nil, accountKey: String? = nil) {
+    var query: [(String, String?)] = []
+    if let id, !id.isEmpty { query.append(("id", id)) }
+    if let tool, !tool.isEmpty { query.append(("tool", tool)) }
+    if let accountKey, !accountKey.isEmpty { query.append(("accountKey", accountKey)) }
+    guard let url = daemonUrl("/v1/accounts", query: query) else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "DELETE", timeout: 5)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if (resp as? HTTPURLResponse)?.statusCode == 200,
+           let data,
+           let parsed = try? JSONDecoder().decode(AccountsListResponse.self, from: data) {
+          self.accountProfiles = parsed.profiles
+          self.cachedAccounts = parsed.cached
+          self.fetchUsageSummary(silent: true)
+        }
+      }
+    }.resume()
+  }
+
+  func fetchQuotaHistory(tool: String, account: String? = nil, hours: Int = 168) async -> QuotaHistoryResponse? {
+    var query: [(String, String?)] = [("tool", tool), ("hours", "\(hours)")]
+    if let account, !account.isEmpty { query.append(("account", account)) }
+    guard let url = daemonUrl("/v1/quota/history", query: query) else { return nil }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 6)
+    guard let (data, resp) = try? await DaemonAuth.localSession.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else {
+      return nil
+    }
+    return try? JSONDecoder().decode(QuotaHistoryResponse.self, from: data)
+  }
+
+  func fetchSessionTurns(tool: String, sessionId: String) async -> SessionTimelineResponse? {
+    guard let url = daemonUrl("/v1/sessions/turns", query: [("tool", tool), ("sessionId", sessionId)]) else {
+      return nil
+    }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 6)
+    guard let (data, resp) = try? await DaemonAuth.localSession.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else {
+      return nil
+    }
+    return try? JSONDecoder().decode(SessionTimelineResponse.self, from: data)
+  }
+
+  func fetchClaudeStatusline() {
+    guard let url = daemonUrl("/v1/claude/statusline") else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 4)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+            let data,
+            let parsed = try? JSONDecoder().decode(ClaudeStatuslineStatus.self, from: data) else {
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.claudeStatuslineStatus = parsed
+      }
+    }.resume()
+  }
+
+  func setClaudeStatusline(enabled: Bool, force: Bool = false) {
+    guard let url = daemonUrl("/v1/claude/statusline") else { return }
+    var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 6)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["enabled": enabled, "force": force])
+    struct Res: Decodable { let ok: Bool; let error: String?; let installed: Bool?; let managed: Bool?; let command: String?; let settingsPath: String? }
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if let err {
+          self.bannerIsError = true
+          self.statusBanner = "设置 Claude statusLine 失败：\(err.localizedDescription)"
+          return
+        }
+        let parsed = data.flatMap { try? JSONDecoder().decode(Res.self, from: $0) }
+        if (resp as? HTTPURLResponse)?.statusCode == 200, parsed?.ok != false {
+          self.fetchClaudeStatusline()
+          self.bannerIsError = false
+          self.statusBanner = enabled ? "已安装 Claude Code statusLine" : "已移除 Claude Code statusLine"
+        } else {
+          self.bannerIsError = true
+          self.statusBanner = parsed?.error ?? "设置 Claude statusLine 失败"
+        }
+      }
+    }.resume()
+  }
+
+  func fetchProviderTemplates() {
+    guard let url = daemonUrl("/v1/providers/templates") else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 6)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+            let data,
+            let parsed = try? JSONDecoder().decode(ProviderTemplatesResponse.self, from: data) else {
+        return
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.providerTemplates = parsed.templates
+      }
+    }.resume()
+  }
+
+  func installProviderTemplate(fileName: String) {
+    guard let url = daemonUrl("/v1/providers/templates/install") else { return }
+    var req = DaemonAuth.authorizedRequest(url: url, method: "POST", timeout: 10)
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["fileName": fileName])
+    struct InstallRes: Decodable { let ok: Bool; let error: String?; let providers: [ExternalProviderMeta]? }
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if let err {
+          self.bannerIsError = true
+          self.statusBanner = "安装模板失败：\(err.localizedDescription)"
+          return
+        }
+        let parsed = data.flatMap { try? JSONDecoder().decode(InstallRes.self, from: $0) }
+        if (resp as? HTTPURLResponse)?.statusCode == 200, parsed?.ok != false {
+          if let list = parsed?.providers {
+            self.applyExternalProviders(list)
+          }
+          self.bannerIsError = false
+          self.statusBanner = "已安装官方插件模板 \(fileName)"
+          self.fetchAppsStatusHttp(forceRefresh: false)
+          self.fetchUsageSummary(silent: true, forceRefresh: true)
+        } else {
+          self.bannerIsError = true
+          self.statusBanner = parsed?.error ?? "安装模板失败"
+        }
+      }
+    }.resume()
+  }
+
+  func fetchRemoteSshInfo(host: String, tool: String = "all") async -> RemoteSshInfoResponse? {
+    let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    var query: [(String, String?)] = [("tool", tool)]
+    if !cleanHost.isEmpty { query.append(("host", cleanHost)) }
+    guard let url = daemonUrl("/v1/remote/ssh-info", query: query) else { return nil }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 5)
+    guard let (data, resp) = try? await DaemonAuth.localSession.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else {
+      return nil
+    }
+    return try? JSONDecoder().decode(RemoteSshInfoResponse.self, from: data)
   }
 
   func fetchRecentTurns(silent: Bool = false) {
@@ -1955,6 +2395,9 @@ export default {
       self.applyExternalProviders(extList)
     } else if st.online {
       self.applyExternalProviders([])
+    }
+    if let inc = st.incidents {
+      self.incidents = inc
     }
     self.lastSyncedAt = Date()
     if let cfg = st.config {
@@ -2480,6 +2923,47 @@ export default {
         statusBanner = "导出 CSV 失败：\(error.localizedDescription)"
       }
     }
+  }
+
+  func exportData(granularity: String, format: String, days: Int? = nil, tool: String? = nil) {
+    let targetDays = days ?? usageDays
+    let targetTool = tool ?? usageToolFilter
+    var query: [(String, String?)] = [
+      ("granularity", granularity),
+      ("format", format),
+      ("days", "\(targetDays)"),
+    ]
+    if targetTool != "all" { query.append(("tool", targetTool)) }
+    guard let url = daemonUrl("/v1/export", query: query) else { return }
+    let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 15)
+    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if let err {
+          self.bannerIsError = true
+          self.statusBanner = "导出失败：\(err.localizedDescription)"
+          return
+        }
+        guard (resp as? HTTPURLResponse)?.statusCode == 200, let data else {
+          self.bannerIsError = true
+          self.statusBanner = "导出失败：服务未响应"
+          return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [format == "json" ? .json : .commaSeparatedText]
+        panel.nameFieldStringValue = "ai-turn-meter-\(granularity)-\(targetTool).\(format == "json" ? "json" : "csv")"
+        if panel.runModal() == .OK, let dst = panel.url {
+          do {
+            try data.write(to: dst, options: .atomic)
+            self.bannerIsError = false
+            self.statusBanner = "已导出：\(dst.lastPathComponent)"
+          } catch {
+            self.bannerIsError = true
+            self.statusBanner = "写入文件失败：\(error.localizedDescription)"
+          }
+        }
+      }
+    }.resume()
   }
 
   // MARK: - Daily Thermal Receipt Actions

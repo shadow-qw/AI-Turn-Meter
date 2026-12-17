@@ -16,6 +16,8 @@ public struct TurnSummary: Decodable, Identifiable {
   public let toolLabel: String?
   public let model: String?
   public let workspacePath: String?
+  public let sessionId: String?
+  public let accountId: String?
   public let callCount: Int?
   public let totalInputTokens: Int?
   public let cacheReadTokens: Int?
@@ -37,6 +39,8 @@ public struct TurnSummary: Decodable, Identifiable {
     toolLabel: String? = nil,
     model: String? = nil,
     workspacePath: String? = nil,
+    sessionId: String? = nil,
+    accountId: String? = nil,
     callCount: Int? = nil,
     totalInputTokens: Int? = nil,
     cacheReadTokens: Int? = nil,
@@ -57,6 +61,8 @@ public struct TurnSummary: Decodable, Identifiable {
     self.toolLabel = toolLabel
     self.model = model
     self.workspacePath = workspacePath
+    self.sessionId = sessionId
+    self.accountId = accountId
     self.callCount = callCount
     self.totalInputTokens = totalInputTokens
     self.cacheReadTokens = cacheReadTokens
@@ -363,6 +369,9 @@ public struct CardQuotaWindow: Decodable, Identifiable {
   public let subtitle: String?
   public let group: String?
   public let windowKind: String?
+  public let windowSeconds: Double?
+  public let resetAtMs: Double?
+  public let runoutSec: Double?
 
   public var healthLevel: QuotaHealthLevel {
     QuotaHealthLevel.quotaHealth(remainingPct: remainingPct)
@@ -376,7 +385,10 @@ public struct CardQuotaWindow: Decodable, Identifiable {
     pacePct: Double? = nil,
     subtitle: String? = nil,
     group: String? = nil,
-    windowKind: String? = nil
+    windowKind: String? = nil,
+    windowSeconds: Double? = nil,
+    resetAtMs: Double? = nil,
+    runoutSec: Double? = nil
   ) {
     self.id = id
     self.title = title
@@ -386,6 +398,27 @@ public struct CardQuotaWindow: Decodable, Identifiable {
     self.subtitle = subtitle
     self.group = group
     self.windowKind = windowKind
+    self.windowSeconds = windowSeconds
+    self.resetAtMs = resetAtMs
+    self.runoutSec = runoutSec
+  }
+}
+
+public struct ProviderAccountSnapshot: Decodable, Identifiable, Equatable {
+  public let id: String
+  public let accountEmail: String?
+  public let label: String?
+  public let planTitle: String?
+  public let quotaWindows: [CardQuotaWindow]?
+  public let resetCreditsText: String?
+  public let quotaHint: String?
+  public let isActive: Bool?
+  public let stale: Bool?
+  public let fetchedAtMs: Double?
+  public let source: String?
+
+  public static func == (lhs: ProviderAccountSnapshot, rhs: ProviderAccountSnapshot) -> Bool {
+    lhs.id == rhs.id && lhs.accountEmail == rhs.accountEmail && lhs.label == rhs.label && lhs.isActive == rhs.isActive && lhs.stale == rhs.stale
   }
 }
 
@@ -440,7 +473,18 @@ public struct CardSessionSummary: Decodable, Identifiable, Equatable {
 }
 
 public enum ProviderOrder {
-  public static let defaultBuiltIn: [String] = ["codex", "claude", "cursor", "antigravity", "codebuddy", "devin"]
+  public static let defaultBuiltIn: [String] = [
+    "codex",
+    "claude",
+    "cursor",
+    "antigravity",
+    "codebuddy",
+    "devin",
+    "opencode",
+    "gemini-cli",
+    "cline",
+  ]
+  public static let cliOnlyTools: Set<String> = ["opencode", "gemini-cli", "cline"]
 
   public static func resolve(saved: [String], available: [String]) -> [String] {
     let availSet = Set(available)
@@ -485,8 +529,8 @@ public enum ProviderOrder {
       let rKey = rhs.element.id.hasPrefix("overview-")
         ? String(rhs.element.id.dropFirst("overview-".count))
         : rhs.element.id
-      let lRank = rankMap[lKey] ?? Int.max
-      let rRank = rankMap[rKey] ?? Int.max
+      let lRank = rankMap[lKey] ?? order.firstIndex(where: { lKey.hasPrefix("\($0)-") }) ?? Int.max
+      let rRank = rankMap[rKey] ?? order.firstIndex(where: { rKey.hasPrefix("\($0)-") }) ?? Int.max
       if lRank != rRank { return lRank < rRank }
       return lhs.offset < rhs.offset
     }.map(\.element)
@@ -525,6 +569,7 @@ public struct CodexBarCardSnapshot: Decodable {
   public let breakdowns: [CardBreakdownSection]?
   public let topModel: String?
   public let recentSessions: [CardSessionSummary]?
+  public let accounts: [ProviderAccountSnapshot]?
 
   public var resolvedCurrencySymbol: String {
     if let sym = currencySymbol, !sym.isEmpty { return sym }
@@ -581,7 +626,8 @@ public struct CodexBarCardSnapshot: Decodable {
     breakdowns: [CardBreakdownSection]? = nil,
     needsAuth: Bool? = nil,
     recentSessions: [CardSessionSummary]? = nil,
-    month: CardWindowMetrics? = nil
+    month: CardWindowMetrics? = nil,
+    accounts: [ProviderAccountSnapshot]? = nil
   ) {
     self.needsAuth = needsAuth
     self.isExternal = isExternal
@@ -614,6 +660,7 @@ public struct CodexBarCardSnapshot: Decodable {
     self.breakdowns = breakdowns
     self.topModel = topModel
     self.recentSessions = recentSessions
+    self.accounts = accounts
   }
 }
 
@@ -688,10 +735,31 @@ public struct MagpieUsageSnapshot: Decodable {
   public let weekly: CostBudgetStatus?
 }
 
+public struct ToolBudgetSnapshot: Decodable {
+  public let daily: CostBudgetStatus?
+  public let weekly: CostBudgetStatus?
+  public let monthly: CostBudgetStatus?
+}
+
 public struct CostBudgetsSnapshot: Decodable {
   public let daily: CostBudgetStatus?
   public let weekly: CostBudgetStatus?
+  public let monthly: CostBudgetStatus?
+  public let byTool: [String: ToolBudgetSnapshot]?
   public let magpie: MagpieUsageSnapshot?
+}
+
+public struct RoiEntrySnapshot: Decodable, Equatable {
+  public let planFeeUsd: Double
+  public let apiCostUsd: Double
+  public let multiplier: Double?
+  public let netSavingsUsd: Double
+  public let prorated: Bool?
+}
+
+public struct SubscriptionRoiSnapshot: Decodable {
+  public let total: RoiEntrySnapshot
+  public let byTool: [String: RoiEntrySnapshot]
 }
 
 public struct UsageSummaryResponse: Decodable {
@@ -708,6 +776,7 @@ public struct UsageSummaryResponse: Decodable {
   public let externalProviders: [ExternalProviderMeta]?
   public let providersDir: String?
   public let costBudgets: CostBudgetsSnapshot?
+  public let roi: SubscriptionRoiSnapshot?
   public let quotaPartial: Bool?
   public let quotaFetchedAtMs: Double?
 
@@ -725,6 +794,7 @@ public struct UsageSummaryResponse: Decodable {
     externalProviders: [ExternalProviderMeta]? = nil,
     providersDir: String? = nil,
     costBudgets: CostBudgetsSnapshot? = nil,
+    roi: SubscriptionRoiSnapshot? = nil,
     quotaPartial: Bool? = nil,
     quotaFetchedAtMs: Double? = nil
   ) {
@@ -741,6 +811,7 @@ public struct UsageSummaryResponse: Decodable {
     self.externalProviders = externalProviders
     self.providersDir = providersDir
     self.costBudgets = costBudgets
+    self.roi = roi
     self.quotaPartial = quotaPartial
     self.quotaFetchedAtMs = quotaFetchedAtMs
   }
@@ -817,11 +888,78 @@ public struct DaemonStateResponse: Decodable {
   public let recent: [TurnSummary]?
 }
 
+public struct QuotaAlertConfig: Codable, Equatable, Sendable {
+  public var quotaWarningPct: Double
+  public var quotaCriticalPct: Double
+  public var budgetWarningPct: Double
+  public var budgetCriticalPct: Double
+  public var longContextTokens: Int
+  public var paceAlertEnabled: Bool
+  public var paceMinElapsedRatio: Double
+  public var paceMinDeficitPct: Double
+  public var quietHoursStart: Int?
+  public var quietHoursEnd: Int?
+
+  public static let defaultConfig = QuotaAlertConfig()
+
+  public init(
+    quotaWarningPct: Double = 20,
+    quotaCriticalPct: Double = 5,
+    budgetWarningPct: Double = 80,
+    budgetCriticalPct: Double = 90,
+    longContextTokens: Int = 200_000,
+    paceAlertEnabled: Bool = true,
+    paceMinElapsedRatio: Double = 0.15,
+    paceMinDeficitPct: Double = 10,
+    quietHoursStart: Int? = nil,
+    quietHoursEnd: Int? = nil
+  ) {
+    self.quotaWarningPct = quotaWarningPct
+    self.quotaCriticalPct = quotaCriticalPct
+    self.budgetWarningPct = budgetWarningPct
+    self.budgetCriticalPct = budgetCriticalPct
+    self.longContextTokens = longContextTokens
+    self.paceAlertEnabled = paceAlertEnabled
+    self.paceMinElapsedRatio = paceMinElapsedRatio
+    self.paceMinDeficitPct = paceMinDeficitPct
+    self.quietHoursStart = quietHoursStart
+    self.quietHoursEnd = quietHoursEnd
+  }
+}
+
+public struct AccountProfileMeta: Decodable, Identifiable, Equatable {
+  public let id: String
+  public let tool: String
+  public let label: String?
+  public let email: String?
+  public let geminiRoot: String?
+  public let codexHome: String?
+  public let enabled: Bool?
+  public let hasCookie: Bool?
+}
+
+public struct CachedAccountQuotaRow: Decodable, Identifiable {
+  public var id: String { "\(tool):\(accountKey)" }
+  public let tool: String
+  public let accountKey: String
+  public let accountEmail: String?
+  public let label: String?
+  public let planTitle: String?
+  public let lastSeenAtMs: Double
+}
+
+public struct AccountsListResponse: Decodable {
+  public let profiles: [AccountProfileMeta]
+  public let cached: [CachedAccountQuotaRow]
+}
+
 public struct MeterConfigPayload: Decodable {
   public let enabled: Bool
   public let tools: [String: Bool]
   public let inlineEnabled: Bool?
   public let inlineTools: [String: Bool]?
+  public let useKeychain: Bool?
+  public let secretStorage: String?
   public let hasCursorCookie: Bool?
   public let hasClaudeCookie: Bool?
   public let claudeProxyUrl: String?
@@ -831,6 +969,218 @@ public struct MeterConfigPayload: Decodable {
   public let quotaRefreshSecs: Double?
   public let costBudgetDailyUsd: Double?
   public let costBudgetWeeklyUsd: Double?
+  public let costBudgetMonthlyUsd: Double?
+  public let alerts: QuotaAlertConfig?
+  public let hasWebhookUrl: Bool?
+  public let hasWebhookSecret: Bool?
+  public let planFeesUsd: [String: Double]?
+  public let accountProfiles: [AccountProfileMeta]?
+}
+
+public struct ProviderIncidentItem: Decodable, Identifiable, Equatable {
+  public let id: String
+  public let name: String
+  public let impact: String
+  public let status: String
+  public let shortlink: String?
+  public let updatedAt: String?
+}
+
+public struct ProviderIncidentStatus: Decodable, Equatable {
+  public let indicator: String
+  public let description: String
+  public let url: String?
+  public let fetchedAtMs: Double?
+  public let incidents: [ProviderIncidentItem]
+}
+
+public struct IncidentsResponse: Decodable {
+  public let incidents: [String: ProviderIncidentStatus]
+}
+
+public struct PricingFeedMeta: Decodable {
+  public let versionTag: String?
+  public let modelCount: Int?
+  public let fetchedAtMs: Double?
+  public let source: String?
+  public let sources: [String]?
+}
+
+public struct UnpricedModelRow: Decodable, Identifiable {
+  public var id: String { "\(tool ?? "any"):\(model)" }
+  public let tool: String?
+  public let model: String
+  public let turnCount: Int?
+  public let totalTokens: Int?
+  public let lastSeenAtMs: Double?
+}
+
+public struct PricingOverviewResponse: Decodable {
+  public let version: String?
+  public let source: String?
+  public let builtInModelCount: Int?
+  public let customModelCount: Int?
+  public let feed: PricingFeedMeta?
+  public let customPricingPath: String?
+  public let customPricingExists: Bool?
+  public let unpricedModels: [UnpricedModelRow]?
+}
+
+public struct QuotaHistoryPoint: Decodable {
+  public let capturedAtMs: Double
+  public let remainingPct: Double
+  public let pacePct: Double?
+  public let resetAtMs: Double?
+}
+
+public struct QuotaHistorySeries: Decodable, Identifiable {
+  public var id: String { "\(accountKey):\(windowId)" }
+  public let accountKey: String
+  public let windowId: String
+  public let windowTitle: String
+  public let windowKind: String?
+  public let windowSeconds: Double?
+  public let points: [QuotaHistoryPoint]
+}
+
+public struct QuotaHistoryCycle: Decodable, Identifiable {
+  public var id: String { "\(accountKey):\(windowId):\(Int(lastCapturedAtMs))" }
+  public let accountKey: String
+  public let windowId: String
+  public let windowTitle: String
+  public let windowKind: String?
+  public let resetAtMs: Double?
+  public let minRemainingPct: Double
+  public let maxRemainingPct: Double
+  public let firstCapturedAtMs: Double
+  public let lastCapturedAtMs: Double
+  public let pointCount: Int
+}
+
+public struct QuotaHistoryResponse: Decodable {
+  public let tool: String?
+  public let accountKey: String?
+  public let hours: Double
+  public let series: [QuotaHistorySeries]
+  public let cycles: [QuotaHistoryCycle]
+}
+
+public struct SessionTimelineTurn: Decodable, Identifiable {
+  public var id: String { turnUid }
+  public let index: Int
+  public let turnUid: String
+  public let tool: String
+  public let model: String?
+  public let completedAtMs: Double?
+  public let totalInputTokens: Int?
+  public let uncachedInputTokens: Int?
+  public let cacheReadTokens: Int?
+  public let cacheWriteTokens: Int?
+  public let outputTokens: Int?
+  public let thinkingTokens: Int?
+  public let cacheRatePct: Double?
+  public let tps: Double?
+  public let durationMs: Double?
+  public let estimatedCostUsd: Double?
+  public let replyPreview: String?
+  public let gapFromPrevMs: Double?
+  public let cacheDropPct: Double?
+  public let cacheTtlSuspected: Bool?
+  public let thinkingRatioPct: Double?
+  public let cumulativeCostUsd: Double?
+}
+
+public struct SessionTimelineSummary: Decodable {
+  public let turnCount: Int
+  public let ttlDropCount: Int
+  public let peakInputTokens: Int
+  public let totalCostUsd: Double
+  public let firstTurnAtMs: Double?
+  public let lastTurnAtMs: Double?
+}
+
+public struct SessionTimelineResponse: Decodable {
+  public let tool: String?
+  public let sessionId: String?
+  public let turns: [SessionTimelineTurn]
+  public let summary: SessionTimelineSummary?
+}
+
+public struct AnalyticsHourlyBucket: Decodable, Identifiable {
+  public var id: Int { hour }
+  public let hour: Int
+  public let turnCount: Int
+  public let activeMinutes: Double
+}
+
+public struct AnalyticsCacheDiagnostics: Decodable {
+  public let avgCacheRatePct: Double?
+  public let ttlDropCount: Int
+  public let totalCacheReadTokens: Int
+  public let totalCacheWriteTokens: Int
+  public let uncachedAfterDropTokens: Int
+}
+
+public struct UsageAnalyticsResponse: Decodable {
+  public let days: Int
+  public let tool: String?
+  public let turnCount: Int
+  public let activeMinutes: Double
+  public let activeHours: Double
+  public let activeDays: Int
+  public let avgMinutesPerActiveDay: Double
+  public let longestSessionMinutes: Double
+  public let hourly: [AnalyticsHourlyBucket]
+  public let cacheDiagnostics: AnalyticsCacheDiagnostics
+}
+
+public struct ProviderTemplateMeta: Decodable, Identifiable {
+  public let fileName: String
+  public let id: String
+  public let name: String
+  public let shortName: String?
+  public let description: String?
+  public let icon: String?
+  public let accentColor: String?
+  public let authType: String?
+  public let authHint: String?
+}
+
+public struct ProviderTemplatesResponse: Decodable {
+  public let ok: Bool?
+  public let templates: [ProviderTemplateMeta]
+}
+
+public struct ClaudeStatuslineStatus: Decodable {
+  public let exists: Bool?
+  public let installed: Bool
+  public let managed: Bool
+  public let command: String?
+  public let settingsPath: String?
+}
+
+public struct RemoteCursorSnippet: Decodable {
+  public let oneLiner: String
+}
+
+public struct RemoteClaudeSnippet: Decodable {
+  public let settingsPath: String
+  public let hooksSnippet: String
+}
+
+public struct RemoteCodexSnippet: Decodable {
+  public let syncCommand: String
+}
+
+public struct RemoteSshInfoResponse: Decodable {
+  public let ok: Bool?
+  public let host: String
+  public let port: Int
+  public let tool: String?
+  public let sshConfigBlock: String
+  public let cursor: RemoteCursorSnippet?
+  public let claude: RemoteClaudeSnippet?
+  public let codex: RemoteCodexSnippet?
 }
 
 public struct InlinePageReport: Decodable {
@@ -968,6 +1318,7 @@ public struct StatusResponse: Decodable {
   public let apps: [String: StatusAppEntry]
   public let externalProviders: [ExternalProviderMeta]?
   public let providersDir: String?
+  public let incidents: [String: ProviderIncidentStatus]?
   public let state: DaemonStateResponse?
 }
 
@@ -1181,10 +1532,14 @@ public enum QuotaHealthLevel: Equatable, Sendable {
   case warning
   case critical
 
-  public static func quotaHealth(remainingPct: Double) -> QuotaHealthLevel {
+  public static func quotaHealth(
+    remainingPct: Double,
+    warningPct: Double = 20.0,
+    criticalPct: Double = 5.0
+  ) -> QuotaHealthLevel {
     guard remainingPct.isFinite else { return .normal }
-    if remainingPct <= 5.0 { return .critical }
-    if remainingPct <= 20.0 { return .warning }
+    if remainingPct <= criticalPct { return .critical }
+    if remainingPct <= warningPct { return .warning }
     return .normal
   }
 }
@@ -1214,6 +1569,7 @@ public struct QuotaAlertEvaluator: Sendable {
 
   public let cooldownSeconds: TimeInterval
   public let maxLongContextTurnAgeSeconds: TimeInterval?
+  public var config: QuotaAlertConfig
 
   private var hasSeededBaseline: Bool = false
   private var hasSeededAppsBaseline: Bool = false
@@ -1225,10 +1581,24 @@ public struct QuotaAlertEvaluator: Sendable {
 
   public init(
     cooldownSeconds: TimeInterval = 0,
-    maxLongContextTurnAgeSeconds: TimeInterval? = nil
+    maxLongContextTurnAgeSeconds: TimeInterval? = nil,
+    config: QuotaAlertConfig = .defaultConfig
   ) {
     self.cooldownSeconds = max(0, cooldownSeconds)
     self.maxLongContextTurnAgeSeconds = maxLongContextTurnAgeSeconds
+    self.config = config
+  }
+
+  public static func isWithinQuietHours(now: Date, startHour: Int?, endHour: Int?, calendar: Calendar = .current) -> Bool {
+    guard let s = startHour, let e = endHour,
+          s >= 0, s <= 23, e >= 0, e <= 23, s != e else {
+      return false
+    }
+    let hour = calendar.component(.hour, from: now)
+    if s < e {
+      return hour >= s && hour < e
+    }
+    return hour >= s || hour < e
   }
 
   public static func quotaHealth(remainingPct: Double) -> QuotaHealthLevel {
@@ -1246,6 +1616,8 @@ public struct QuotaAlertEvaluator: Sendable {
   }
 
   private mutating func seedUsageBaseline(cards: [String: CodexBarCardSnapshot]) {
+    let budgetWarnRatio = max(0.05, min(0.99, config.budgetWarningPct / 100.0))
+    let budgetCritRatio = max(budgetWarnRatio, min(1.0, config.budgetCriticalPct / 100.0))
     for providerKey in cards.keys.sorted() {
       guard providerKey != "all", let card = cards[providerKey] else { continue }
 
@@ -1253,7 +1625,11 @@ public struct QuotaAlertEvaluator: Sendable {
         guard win.remainingPct.isFinite else { continue }
         let windowKey = "\(providerKey):\(win.id)"
         lastRemainingByWindow[windowKey] = win.remainingPct
-        switch QuotaHealthLevel.quotaHealth(remainingPct: win.remainingPct) {
+        switch QuotaHealthLevel.quotaHealth(
+          remainingPct: win.remainingPct,
+          warningPct: config.quotaWarningPct,
+          criticalPct: config.quotaCriticalPct
+        ) {
         case .critical:
           alertedQuotaTiersByWindow[windowKey] = ["warning", "critical"]
         case .warning:
@@ -1276,9 +1652,9 @@ public struct QuotaAlertEvaluator: Sendable {
           let ratio = used / limit
           let periodTag = (billing.periodLabel?.isEmpty == false ? billing.periodLabel! : "period")
           let budgetKey = "\(providerKey):\(periodTag)"
-          if ratio >= Self.budgetCriticalRatio {
+          if ratio >= budgetCritRatio {
             alertedBudgetTiersByKey[budgetKey] = ["80", "90"]
-          } else if ratio >= Self.budgetWarningRatio {
+          } else if ratio >= budgetWarnRatio {
             alertedBudgetTiersByKey[budgetKey] = ["80"]
           } else {
             alertedBudgetTiersByKey[budgetKey] = []
@@ -1362,6 +1738,12 @@ public struct QuotaAlertEvaluator: Sendable {
       }
     }
 
+    let inQuietHours = Self.isWithinQuietHours(now: now, startHour: config.quietHoursStart, endHour: config.quietHoursEnd)
+    let rearmPct = min(94.0, config.quotaWarningPct + 5.0)
+    let budgetWarnRatio = max(0.05, min(0.99, config.budgetWarningPct / 100.0))
+    let budgetCritRatio = max(budgetWarnRatio, min(1.0, config.budgetCriticalPct / 100.0))
+    let budgetRearm = max(0.0, budgetWarnRatio - 0.10)
+
     var events: [QuotaAlertEvent] = []
 
     if let cards = cards {
@@ -1386,7 +1768,7 @@ public struct QuotaAlertEvaluator: Sendable {
              win.remainingPct >= Self.resetRefillMinPct {
             alertedQuotaTiersByWindow[windowKey] = []
             let dedupeKey = "quota-reset:\(providerKey):\(win.id)"
-            if shouldEmit(dedupeKey: dedupeKey, now: now) {
+            if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
               events.append(QuotaAlertEvent(
                 dedupeKey: dedupeKey,
                 title: "\(providerTitle) 配额已重置",
@@ -1396,12 +1778,15 @@ public struct QuotaAlertEvaluator: Sendable {
             continue
           }
 
-          if win.remainingPct > Self.rearmQuotaThresholdPct {
-            alertedQuotaTiersByWindow[windowKey] = []
-            continue
+          if win.remainingPct > rearmPct {
+            alertedQuotaTiersByWindow[windowKey]?.subtract(["warning", "critical"])
           }
 
-          let level = QuotaHealthLevel.quotaHealth(remainingPct: win.remainingPct)
+          let level = QuotaHealthLevel.quotaHealth(
+            remainingPct: win.remainingPct,
+            warningPct: config.quotaWarningPct,
+            criticalPct: config.quotaCriticalPct
+          )
           var alertedTiers = alertedQuotaTiersByWindow[windowKey] ?? []
           let resetSuffix: String = {
             if let rt = win.resetText, !rt.isEmpty { return "（\(rt)）" }
@@ -1415,7 +1800,7 @@ public struct QuotaAlertEvaluator: Sendable {
               alertedTiers.insert("critical")
               alertedQuotaTiersByWindow[windowKey] = alertedTiers
               let dedupeKey = "quota:\(providerKey):\(win.id):critical"
-              if shouldEmit(dedupeKey: dedupeKey, now: now) {
+              if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                 events.append(QuotaAlertEvent(
                   dedupeKey: dedupeKey,
                   title: "\(providerTitle) 配额告急",
@@ -1428,7 +1813,7 @@ public struct QuotaAlertEvaluator: Sendable {
               alertedTiers.insert("warning")
               alertedQuotaTiersByWindow[windowKey] = alertedTiers
               let dedupeKey = "quota:\(providerKey):\(win.id):warning"
-              if shouldEmit(dedupeKey: dedupeKey, now: now) {
+              if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                 events.append(QuotaAlertEvent(
                   dedupeKey: dedupeKey,
                   title: "\(providerTitle) 配额偏低",
@@ -1437,7 +1822,39 @@ public struct QuotaAlertEvaluator: Sendable {
               }
             }
           case .normal:
-            break
+            if config.paceAlertEnabled, let pacePct = win.pacePct, pacePct.isFinite {
+              let elapsedRatio: Double = {
+                if let ws = win.windowSeconds, ws > 0, let rst = win.resetAtMs {
+                  let leftSec = (rst / 1000.0) - now.timeIntervalSince1970
+                  if leftSec > 0 { return (ws - min(ws, leftSec)) / ws }
+                }
+                return max(0.0, min(1.0, (100.0 - pacePct) / 100.0))
+              }()
+              let deficit = pacePct - win.remainingPct
+              let willRunOutBeforeReset: Bool = {
+                if let runout = win.runoutSec, runout > 0, let rst = win.resetAtMs {
+                  let leftSec = (rst / 1000.0) - now.timeIntervalSince1970
+                  if leftSec > 0 { return runout < leftSec }
+                }
+                return true
+              }()
+              if elapsedRatio >= config.paceMinElapsedRatio && deficit >= config.paceMinDeficitPct && willRunOutBeforeReset {
+                if !alertedTiers.contains("pace") {
+                  alertedTiers.insert("pace")
+                  alertedQuotaTiersByWindow[windowKey] = alertedTiers
+                  let dedupeKey = "pace:\(providerKey):\(win.id)"
+                  if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
+                    events.append(QuotaAlertEvent(
+                      dedupeKey: dedupeKey,
+                      title: "\(providerTitle) 消耗过快预警",
+                      body: "\(win.title) 剩余 \(MeterFormat.pct(win.remainingPct))（基准 \(MeterFormat.pct(pacePct))，偏差 \(Int(deficit.rounded()))%）"
+                    ))
+                  }
+                }
+              } else if deficit < max(0.0, config.paceMinDeficitPct - 3.0) {
+                alertedQuotaTiersByWindow[windowKey]?.remove("pace")
+              }
+            }
           }
         }
 
@@ -1461,17 +1878,17 @@ public struct QuotaAlertEvaluator: Sendable {
             let limitStr = MeterFormat.money(limit, symbol: sym)
             let pctStr = MeterFormat.pct(ratio * 100.0)
 
-            if ratio < Self.budgetRearmRatio {
+            if ratio < budgetRearm {
               alertedBudgetTiersByKey[budgetKey] = []
             } else {
               var alerted = alertedBudgetTiersByKey[budgetKey] ?? []
-              if ratio >= Self.budgetCriticalRatio {
+              if ratio >= budgetCritRatio {
                 if !alerted.contains("90") {
                   alerted.insert("80")
                   alerted.insert("90")
                   alertedBudgetTiersByKey[budgetKey] = alerted
                   let dedupeKey = "budget:\(providerKey):\(periodTag):90"
-                  if shouldEmit(dedupeKey: dedupeKey, now: now) {
+                  if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                     events.append(QuotaAlertEvent(
                       dedupeKey: dedupeKey,
                       title: "\(providerTitle) 预算即将用尽",
@@ -1479,12 +1896,12 @@ public struct QuotaAlertEvaluator: Sendable {
                     ))
                   }
                 }
-              } else if ratio >= Self.budgetWarningRatio {
+              } else if ratio >= budgetWarnRatio {
                 if !alerted.contains("80") {
                   alerted.insert("80")
                   alertedBudgetTiersByKey[budgetKey] = alerted
                   let dedupeKey = "budget:\(providerKey):\(periodTag):80"
-                  if shouldEmit(dedupeKey: dedupeKey, now: now) {
+                  if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                     events.append(QuotaAlertEvent(
                       dedupeKey: dedupeKey,
                       title: "\(providerTitle) 预算预警",
@@ -1512,7 +1929,7 @@ public struct QuotaAlertEvaluator: Sendable {
         }
         let calls = max(1, turn.callCount ?? 1)
         let avgContextTokens = totalIn / calls
-        guard avgContextTokens > Self.longContextThresholdTokens else { continue }
+        guard avgContextTokens > config.longContextTokens else { continue }
         guard !alertedLongContextTurnUids.contains(turnUid) else { continue }
 
         if let maxAge = maxLongContextTurnAgeSeconds,
@@ -1533,12 +1950,12 @@ public struct QuotaAlertEvaluator: Sendable {
         }
 
         let dedupeKey = "context200k:\(toolKey):\(turnUid)"
-        if shouldEmit(dedupeKey: dedupeKey, now: now) {
+        if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
           let toolTitle = displayNames[toolKey] ?? turn.toolLabel ?? app.name
           let modelPart = (turn.model?.isEmpty == false) ? "（\(turn.model!)）" : ""
           events.append(QuotaAlertEvent(
             dedupeKey: dedupeKey,
-            title: "\(toolTitle) 触发 200k 长上下文档",
+            title: "\(toolTitle) 触发长上下文告警",
             body: "单次平均上下文约 \(MeterFormat.tokens(avgContextTokens)) tokens\(modelPart)"
           ))
         }

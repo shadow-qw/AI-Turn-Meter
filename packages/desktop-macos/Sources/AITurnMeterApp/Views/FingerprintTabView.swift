@@ -96,6 +96,52 @@ struct FingerprintTabView: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 14) {
+        // 0. Official Provider Status Strip
+        let incMap = vm.fingerprintOverview?.incidents ?? vm.incidents
+        SettingsGroupCard {
+          VStack(alignment: .leading, spacing: 8) {
+            HStack {
+              Label("官方服务状态", systemImage: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 12.5, weight: .semibold))
+              Spacer()
+              Button {
+                vm.fetchIncidents(refresh: true)
+              } label: {
+                Image(systemName: "arrow.clockwise")
+                  .font(.system(size: 11))
+              }
+              .buttonStyle(.borderless)
+              .help("刷新官方 Statuspage 状态")
+            }
+            HStack(spacing: 10) {
+              ForEach(["codex", "claude", "cursor", "devin", "google"], id: \.self) { src in
+                let st = incMap[src]
+                let ind = st?.indicator ?? "unknown"
+                let dotColor: Color = ind == "none"
+                  ? .green
+                  : (ind == "minor" || ind == "maintenance" ? .orange : (ind == "major" || ind == "critical" ? .red : .secondary.opacity(0.4)))
+                let label = src == "codex" ? "OpenAI" : (src == "google" ? "Gemini/GCP" : src.capitalized)
+                HStack(spacing: 4) {
+                  Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
+                  if let rawUrl = st?.url, let link = URL(string: rawUrl), CookieUtils.isAllowedExternalUrl(link) {
+                    Link(label, destination: link)
+                      .font(.system(size: 11, weight: .medium))
+                  } else {
+                    Text(label)
+                      .font(.system(size: 11, weight: .medium))
+                  }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.primary.opacity(0.05)))
+                .help(st?.description ?? "等待检测")
+              }
+            }
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 10)
+        }
+
         // 1. Model Verification Targets Card
         SettingsGroupCard {
           VStack(alignment: .leading, spacing: 0) {

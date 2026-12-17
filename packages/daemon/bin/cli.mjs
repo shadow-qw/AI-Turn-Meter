@@ -41,7 +41,10 @@ import {
   applyRemoteCursorHooks,
   buildRemoteHooksConfig,
   buildRemoteSshOneLiner,
+  buildRemoteToolSetup,
+  inspectClaudeStatusline,
   installAll,
+  installClaudeStatusline,
   installLaunchAgent,
   isAppAutostartEnabled,
   needsExperimentalSqliteFlag,
@@ -50,8 +53,10 @@ import {
   runDoctor,
   setAppAutostart,
   uninstallAll,
+  uninstallClaudeStatusline,
   uninstallLaunchAgent,
 } from '../src/installer.mjs';
+import { readStdinJson, renderStatusline } from '../src/statusline.mjs';
 
 const PORT = DEFAULT_DAEMON_PORT;
 
@@ -101,13 +106,43 @@ export function parseDaemonPortFlag(flags, fallbackPort = PORT) {
 }
 
 function readLocalPublicConfig() {
-  const toolKeys = ['antigravity', 'codex', 'claude', 'cursor', 'codebuddy', 'devin'];
+  const toolKeys = [
+    'antigravity',
+    'codex',
+    'claude',
+    'cursor',
+    'codebuddy',
+    'devin',
+    'opencode',
+    'gemini-cli',
+    'cline',
+  ];
   const defaultProxy = resolveClaudeProxyConfig({});
   const defaults = {
     enabled: true,
-    tools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
+    tools: {
+      antigravity: true,
+      codex: true,
+      claude: true,
+      cursor: true,
+      codebuddy: true,
+      devin: true,
+      opencode: true,
+      'gemini-cli': true,
+      cline: true,
+    },
     inlineEnabled: true,
-    inlineTools: { antigravity: true, codex: true, claude: true, cursor: true, codebuddy: true, devin: true },
+    inlineTools: {
+      antigravity: true,
+      codex: true,
+      claude: true,
+      cursor: true,
+      codebuddy: true,
+      devin: true,
+      opencode: true,
+      'gemini-cli': true,
+      cline: true,
+    },
     hasCursorCookie: false,
     hasClaudeCookie: false,
     claudeProxyUrl: null,
@@ -160,6 +195,11 @@ Usage:
   ai-turn-meter [status]                查看后台守护进程、CDP 与各客户端最近一轮指标
   ai-turn-meter providers [import|remove] 管理本地外部数据源插件（列表、导入 .mjs 或移除）
   ai-turn-meter cost [--days=7]         查看今日/本周/历史 Token 用量与 API 等效费用估算
+  ai-turn-meter search [--q=...]        检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
+  ai-turn-meter statusline [--format=]  输出单行终端状态栏（支持 Claude Code stdin JSON 及 --install-claude）
+  ai-turn-meter mcp                     以只读 stdio MCP Server 模式运行
+  ai-turn-meter pricing [--refresh]     查看定价源状态、未定价模型与 custom-pricing.json 路径
+  ai-turn-meter export [--format=csv]   导出数据（--granularity=daily|sessions|turns --days=30 --out=path）
   ai-turn-meter receipt [--date=...]    打印超市小票风每日账单（支持 --scope=day|week|month --group=model|tool|project --currency=both|usd|cny --rate=7 --svg=out.svg）
   ai-turn-meter fingerprint [--target=codex|claude|codebuddy|cursor|<id>] [--model=.]  通过 lm.ikale.io 指纹引擎发送 3 次请求检测模型真伪
   ai-turn-meter doctor                  检查 Node、LaunchAgent、Cursor Hooks、Claude 插件、VSIX 与 CDP 状态
@@ -171,7 +211,7 @@ Usage:
   ai-turn-meter open <target|all>       带调试口打开客户端，可用 --no-restart 保留正在运行的实例
   ai-turn-meter dock-launcher <target>  创建或定位 Antigravity、Cursor、Devin 的程序坞启动器
   ai-turn-meter open <target...|all> --pending  批量重开已运行、启用消息旁 TPS 且尚未接入的客户端
-  ai-turn-meter ssh-info [host]         输出 Cursor Remote-SSH 所需的 RemoteForward、hooks.json 与一键命令
+  ai-turn-meter ssh-info [host]         输出 Remote-SSH 所需的 RemoteForward、Cursor/Claude/Codex 配置命令 (--tool=)
   ai-turn-meter ssh-apply <host>        一键将 RemoteForward 写入本机 ~/.ssh/config（加 --remote 同步写远端）
   ai-turn-meter app-autostart <action>  管理菜单栏应用开机自启 (enable|disable|status)
   ai-turn-meter daemon [--port=47831]   在前台直接启动守护进程
@@ -846,6 +886,13 @@ async function cmdSearch(flags, jsonMode = false) {
   if (!body) {
     ensureSqliteRuntime();
     const { TurnStore } = await import('../src/store.mjs');
+    const parseMs = (raw) => {
+      if (!raw) return null;
+      const asNum = Number(raw);
+      if (Number.isFinite(asNum) && asNum > 0) return asNum;
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    };
     const store = new TurnStore(undefined, { allowIngestReset: false });
     try {
       body = store.searchTurns({
@@ -853,6 +900,8 @@ async function cmdSearch(flags, jsonMode = false) {
         tool: getVal('--tool=') || null,
         model: getVal('--model=') || null,
         workspace: getVal('--workspace=') || null,
+        fromMs: parseMs(getVal('--from=')),
+        toMs: parseMs(getVal('--to=')),
         limit: Number(qs.get('limit')) || 30,
         cursor: getVal('--cursor=') || null,
         includeAutomation,
@@ -876,14 +925,67 @@ async function cmdSearch(flags, jsonMode = false) {
 
 
 async function cmdStatusline(flags, jsonMode = false) {
+  const getVal = (prefix) => {
+    const f = flags.find((a) => a.startsWith(prefix));
+    return f ? f.slice(prefix.length).trim() : '';
+  };
+  const format = getVal('--format=') || null;
+  const tool = getVal('--tool=') || null;
+  const force = flags.includes('--force');
+
+  if (flags.includes('--mcp')) {
+    await cmdMcp();
+    return;
+  }
+  if (flags.includes('--install-claude')) {
+    const status = installClaudeStatusline({ format, force });
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: true, ...status }));
+    } else {
+      console.log(`已写入 Claude Code statusLine (${status.settingsPath}):`);
+      console.log(`  ${status.command}`);
+    }
+    return;
+  }
+  if (flags.includes('--uninstall-claude')) {
+    const status = uninstallClaudeStatusline();
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: true, ...status }));
+    } else {
+      console.log(status.removed ? `已从 ${status.settingsPath} 移除 AI Turn Meter statusLine` : '未发现由 AI Turn Meter 管理的 statusLine 配置');
+    }
+    return;
+  }
+  if (flags.includes('--inspect-claude')) {
+    const status = inspectClaudeStatusline();
+    if (jsonMode) {
+      console.log(JSON.stringify(status));
+    } else {
+      console.log(`${status.settingsPath}: installed=${status.installed} managed=${status.managed}${status.command ? ` cmd=${status.command}` : ''}`);
+    }
+    return;
+  }
+
+  const stdinData = await readStdinJson();
   let usage = null;
+  let latestTurn = null;
   try {
     const qs = new URLSearchParams({ days: '1' });
-    const res = await fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
-      signal: AbortSignal.timeout(2000),
-      headers: cliAuthHeaders(),
-    });
-    if (res.ok) usage = await res.json();
+    const [usageRes, stateRes] = await Promise.all([
+      fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
+        signal: AbortSignal.timeout(1500),
+        headers: cliAuthHeaders(),
+      }),
+      fetch(`http://127.0.0.1:${PORT}/v1/state?limit=1`, {
+        signal: AbortSignal.timeout(1500),
+        headers: cliAuthHeaders(),
+      }).catch(() => null),
+    ]);
+    if (usageRes.ok) usage = await usageRes.json();
+    if (stateRes?.ok) {
+      const st = await stateRes.json();
+      latestTurn = Array.isArray(st?.turns) ? st.turns[0] || null : null;
+    }
   } catch {}
   if (!usage) {
     ensureSqliteRuntime();
@@ -891,31 +993,31 @@ async function cmdStatusline(flags, jsonMode = false) {
     const store = new TurnStore(undefined, { allowIngestReset: false });
     try {
       usage = store.getUsageSummary({ days: 1 });
+      latestTurn = store.getRecentTurns(1)?.[0] || null;
     } finally {
       store.close();
     }
   }
-  const cost = usage?.totals?.estimatedCostUsd;
-  const turns = usage?.totals?.turnCount ?? 0;
-  const outTok = usage?.totals?.outputTokens ?? 0;
-  const compactTokens = (n) => {
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-    return String(n);
-  };
-  let quotaText = '';
-  const allCard = usage?.cards?.all;
-  const win = Array.isArray(allCard?.quotaWindows) ? allCard.quotaWindows[0] : null;
-  if (win && Number.isFinite(win.remainingPct)) {
-    quotaText = ` | ${Math.round(win.remainingPct)}% left`;
-  }
-  const costText = typeof cost === 'number' ? `$${cost.toFixed(2)}` : '$-';
-  const line = `AI ${costText}/today | ${turns} turns | out ${compactTokens(outTok)}${quotaText}`;
+  const rendered = renderStatusline({ stdinData, usage, latestTurn, format, tool });
   if (jsonMode) {
-    console.log(JSON.stringify({ costUsd: cost ?? null, turns, outputTokens: outTok, quotaRemainingPct: win?.remainingPct ?? null, text: line }));
+    console.log(
+      JSON.stringify({
+        costUsd: rendered.todayCostUsd,
+        turns: rendered.turns,
+        outputTokens: rendered.outputTokens,
+        quotaRemainingPct: rendered.quotaRemainingPct,
+        vars: rendered.vars,
+        text: rendered.text,
+      })
+    );
   } else {
-    console.log(line);
+    console.log(rendered.text);
   }
+}
+
+async function cmdMcp() {
+  const { runMcpServer } = await import('../src/mcp-server.mjs');
+  await runMcpServer({ port: PORT, version: getPkgVersion() });
 }
 
 async function cmdFingerprint(flags, jsonMode = false) {
@@ -1009,23 +1111,37 @@ async function cmdFingerprint(flags, jsonMode = false) {
   }
 }
 
-function cmdSshInfo(host = '<remote-host>', jsonMode = false) {
+function cmdSshInfo(host = '<remote-host>', flags = [], jsonMode = false) {
+  const toolFlag = flags.find((a) => a.startsWith('--tool='));
+  const tool = toolFlag ? toolFlag.slice('--tool='.length).trim().toLowerCase() : 'all';
   const ingestToken = readIngestToken();
   const remoteHooks = buildRemoteHooksConfig(PORT, { token: ingestToken });
   const oneLiner = buildRemoteSshOneLiner(host, { port: PORT, token: ingestToken });
+  const setup = buildRemoteToolSetup({ host, tool, port: PORT, token: ingestToken });
   if (jsonMode) {
-    console.log(JSON.stringify({ host, port: PORT, remoteHooks, oneLiner }));
+    console.log(JSON.stringify({ host, port: PORT, remoteHooks, oneLiner, ...setup }));
     return;
   }
-  console.log(`1) Add to Mac ~/.ssh/config under Host ${host}:`);
+  console.log(`1) Add to Mac ~/.ssh/config under Host ${setup.host}:`);
   console.log(`   RemoteForward ${PORT} 127.0.0.1:${PORT}`);
   console.log('   ExitOnForwardFailure no');
   console.log('');
-  console.log(`2) Write ~/.cursor/hooks.json on remote host ${host}:`);
-  console.log(JSON.stringify(remoteHooks, null, 2));
-  console.log('');
-  console.log(`3) Or run one-liner on Mac to update remote ~/.cursor/hooks.json:`);
-  console.log(`   ${oneLiner}`);
+  if (tool === 'all' || tool === 'cursor') {
+    console.log(`2) [Cursor] Write ~/.cursor/hooks.json on remote host ${setup.host}:`);
+    console.log(JSON.stringify(remoteHooks, null, 2));
+    console.log('   Or run one-liner on Mac:');
+    console.log(`   ${oneLiner}`);
+    console.log('');
+  }
+  if (tool === 'all' || tool === 'claude') {
+    console.log(`3) [Claude Code] Merge into remote ${setup.claude.settingsPath}:`);
+    console.log(setup.claude.hooksSnippet);
+    console.log('');
+  }
+  if (tool === 'all' || tool === 'codex') {
+    console.log(`4) [Codex CLI] Sync recent remote ~/.codex/sessions turns:`);
+    console.log(`   ${setup.codex.syncCommand}`);
+  }
 }
 
 function cmdSshApply(host, flags, dryRun = false, jsonMode = false) {
@@ -1097,6 +1213,128 @@ function cmdAppAutostart(action = 'status', flags = [], dryRun = false, jsonMode
     console.log(JSON.stringify({ ok: true, ...res }));
   } else {
     console.log(`App autostart ${res.enabled ? 'enabled' : 'disabled'} (${res.plistPath})`);
+  }
+}
+
+async function cmdExport(flags, jsonMode = false) {
+  const format = jsonMode || readFlagValue(flags, '--format=') === 'json' ? 'json' : 'csv';
+  const granularity = readFlagValue(flags, '--granularity=') || 'daily';
+  const days = readFlagValue(flags, '--days=') || '30';
+  const tool = readFlagValue(flags, '--tool=');
+  const outPath = readFlagValue(flags, '--out=');
+  const qs = new URLSearchParams({ format, granularity, days });
+  if (tool) qs.set('tool', tool);
+
+  let output = null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${PORT}/v1/export?${qs.toString()}`, {
+      signal: AbortSignal.timeout(5000),
+      headers: cliAuthHeaders(),
+    });
+    if (res.ok) {
+      output = await res.text();
+    }
+  } catch {}
+  if (output === null) {
+    ensureSqliteRuntime();
+    const { TurnStore } = await import('../src/store.mjs');
+    const store = new TurnStore(undefined, { allowIngestReset: false });
+    try {
+      const rows = store.getExportRows({
+        granularity,
+        days: days === 'all' || days === '0' ? 0 : Number(days) || 30,
+        tool: tool || null,
+      });
+      if (format === 'json') {
+        output = JSON.stringify({ granularity, days: Number(days) || 30, tool: tool || 'all', rows }, null, 2);
+      } else {
+        const csvEscape = (v) => {
+          if (v === null || v === undefined) return '';
+          const s = String(v);
+          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const cols = rows.length > 0 ? Object.keys(rows[0]) : ['empty'];
+        output = [cols.join(','), ...rows.map((r) => cols.map((c) => csvEscape(r[c])).join(','))].join('\n');
+      }
+    } finally {
+      store.close();
+    }
+  }
+  if (outPath) {
+    writeFileSync(outPath, output, 'utf8');
+    console.log(`已导出到 ${outPath}`);
+  } else {
+    process.stdout.write(output.endsWith('\n') ? output : `${output}\n`);
+  }
+}
+
+async function cmdPricing(flags, jsonMode = false) {
+  const refresh = flags.includes('--refresh');
+  const initCustom = flags.includes('--init-custom');
+  let body = null;
+  try {
+    if (initCustom) {
+      await fetch(`http://127.0.0.1:${PORT}/v1/pricing/init-custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...cliAuthHeaders() },
+        body: '{}',
+        signal: AbortSignal.timeout(5000),
+      });
+    }
+    const endpoint = refresh ? '/v1/pricing/refresh' : '/v1/pricing';
+    const res = await fetch(`http://127.0.0.1:${PORT}${endpoint}`, {
+      method: refresh ? 'POST' : 'GET',
+      headers: refresh ? { 'Content-Type': 'application/json', ...cliAuthHeaders() } : cliAuthHeaders(),
+      ...(refresh ? { body: '{}' } : {}),
+      signal: AbortSignal.timeout(refresh ? 20_000 : 4000),
+    });
+    if (res.ok) body = await res.json();
+  } catch {}
+  if (!body) {
+    ensureSqliteRuntime();
+    const { defaultStateDir } = await import('../src/auth.mjs');
+    const { getPricingDataMeta, loadCustomPricing, writeCustomPricingTemplateIfMissing } = await import('../src/pricing.mjs');
+    const { initPricingFeed, refreshPricingFeedNow } = await import('../src/pricing-feed.mjs');
+    const { TurnStore } = await import('../src/store.mjs');
+    const stateDir = defaultStateDir();
+    initPricingFeed({ stateDir, refresh: false });
+    if (refresh) {
+      await refreshPricingFeedNow({ stateDir, force: true }).catch(() => null);
+    }
+    const store = new TurnStore(undefined, { allowIngestReset: false });
+    try {
+      if (initCustom) writeCustomPricingTemplateIfMissing(store.customPricingPath);
+      const customRates = store.customPricingPath ? loadCustomPricing(store.customPricingPath) : null;
+      body = {
+        ...getPricingDataMeta(customRates),
+        customPricingPath: store.customPricingPath || null,
+        customPricingExists: Boolean(store.customPricingPath && existsSync(store.customPricingPath)),
+        unpricedModels: store.getUnpricedModels({ limit: 30 }),
+      };
+    } finally {
+      store.close();
+    }
+  }
+  if (jsonMode) {
+    console.log(JSON.stringify(body, null, 2));
+    return;
+  }
+  console.log(`Pricing v${body.version} (内置 ${body.builtInModelCount} 模型, 自定义 ${body.customModelCount} 模型)`);
+  if (body.feed) {
+    const dt = body.feed.fetchedAtMs ? new Date(body.feed.fetchedAtMs).toLocaleString() : '-';
+    console.log(`在线同步: ${body.feed.source || 'models.dev'} · ${body.feed.modelCount} 模型 · 更新于 ${dt}`);
+  } else {
+    console.log('在线同步: 暂未缓存（可执行 ai-turn-meter pricing --refresh 拉取）');
+  }
+  console.log(`自定义定价文件: ${body.customPricingPath || '-'} (${body.customPricingExists ? '已存在' : '未创建，可加 --init-custom 生成模板'})`);
+  const unpriced = Array.isArray(body.unpricedModels) ? body.unpricedModels : [];
+  if (unpriced.length > 0) {
+    console.log(`未定价模型 (${unpriced.length}):`);
+    for (const m of unpriced.slice(0, 15)) {
+      console.log(`- [${m.tool}] ${m.model} (${m.turnCount} turns)`);
+    }
+  } else {
+    console.log('未定价模型: 0');
   }
 }
 
@@ -1225,6 +1463,7 @@ async function cmdProviders(args = [], flags = [], jsonMode = false) {
     const qs = refresh ? '?refresh=1' : '';
     const res = await fetch(`http://127.0.0.1:${PORT}/v1/providers${qs}`, {
       signal: AbortSignal.timeout(10_000),
+      headers: cliAuthHeaders(),
     });
     if (res.ok) {
       payload = await res.json();
@@ -1406,6 +1645,12 @@ async function main() {
     await cmdSearch(flags, jsonMode);
   } else if (cmd === 'statusline') {
     await cmdStatusline(flags, jsonMode);
+  } else if (cmd === 'mcp') {
+    await cmdMcp();
+  } else if (cmd === 'pricing') {
+    await cmdPricing(flags, jsonMode);
+  } else if (cmd === 'export') {
+    await cmdExport(flags, jsonMode);
   } else if (cmd === 'receipt') {
     await cmdReceipt(flags, jsonMode);
   } else if (cmd === 'fingerprint') {
@@ -1435,7 +1680,7 @@ async function main() {
   } else if (cmd === 'ssh-info') {
     const idx = argv.indexOf('ssh-info');
     const host = argv[idx + 1] && !argv[idx + 1].startsWith('-') ? argv[idx + 1] : undefined;
-    cmdSshInfo(host, jsonMode);
+    cmdSshInfo(host, flags, jsonMode);
   } else if (cmd === 'ssh-apply') {
     const idx = argv.indexOf('ssh-apply');
     const host = argv[idx + 1] && !argv[idx + 1].startsWith('-') ? argv[idx + 1] : undefined;

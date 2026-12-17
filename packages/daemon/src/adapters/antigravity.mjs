@@ -606,71 +606,108 @@ function defaultIsPidAlive(pid) {
   }
 }
 
+const activeEmailCache = new Map();
+
+/**
+ * Read active Antigravity account email (cached by mtimeMs, never reading tokens).
+ * @param {string} [geminiRoot]
+ * @returns {string | null}
+ */
+export function readActiveAntigravityEmail(geminiRoot = join(homedir(), '.gemini')) {
+  if (!geminiRoot) return null;
+  const fp = join(geminiRoot, 'antigravity', 'active_account.json');
+  if (!existsSync(fp)) {
+    activeEmailCache.delete(fp);
+    return null;
+  }
+  try {
+    const st = statSync(fp);
+    const cached = activeEmailCache.get(fp);
+    if (cached && cached.mtimeMs === st.mtimeMs) return cached.email;
+    const raw = JSON.parse(readFileSync(fp, 'utf8'));
+    const email = typeof raw?.email === 'string' && raw.email.trim() ? raw.email.trim() : null;
+    if (activeEmailCache.size >= 32) activeEmailCache.clear();
+    activeEmailCache.set(fp, { mtimeMs: st.mtimeMs, email });
+    return email;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Discover active Antigravity language server instances from `~/.gemini/<sub >/daemon/*.json`
  * discovery files (e.g. `hub_<port>.json`, `ls_*.json`) written by Antigravity 2.x.
  */
 export function discoverAntigravityDaemonFiles(
   geminiRoot = join(homedir(), '.gemini'),
-  { isPidAlive = defaultIsPidAlive } = {}
+  { isPidAlive = defaultIsPidAlive, extraGeminiRoots = [] } = {}
 ) {
-  const entries = [];
-  for (const sub of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
-    const daemonDir = join(geminiRoot, sub, 'daemon');
-    if (!existsSync(daemonDir)) continue;
-    let files;
-    try {
-      files = readdirSync(daemonDir);
-    } catch {
-      continue;
+  const roots = [];
+  for (const r of [geminiRoot, ...(Array.isArray(extraGeminiRoots) ? extraGeminiRoots : [])]) {
+    if (typeof r === 'string' && r.trim() && !roots.includes(r.trim())) {
+      roots.push(r.trim());
     }
-    for (const fn of files) {
-      if (!fn.endsWith('.json')) continue;
-      const fp = join(daemonDir, fn);
+  }
+  const entries = [];
+  for (const root of roots) {
+    for (const sub of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
+      const daemonDir = join(root, sub, 'daemon');
+      if (!existsSync(daemonDir)) continue;
+      let files;
       try {
-        const st = statSync(fp);
-        const data = JSON.parse(readFileSync(fp, 'utf8'));
-        if (!data || typeof data !== 'object') continue;
-        const csrf =
-          typeof data.csrfToken === 'string' && data.csrfToken.trim()
-            ? data.csrfToken.trim()
-            : typeof data.csrf_token === 'string' && data.csrf_token.trim()
-              ? data.csrf_token.trim()
-              : null;
-        if (!csrf) continue;
-
-        const pid = Number(data.pid);
-        const hasPid = Number.isInteger(pid) && pid > 0;
-        if (hasPid && !isPidAlive(pid)) continue;
-
-        const httpsPort = Number(data.httpsPort ?? data.https_port);
-        const httpPort = Number(data.httpPort ?? data.http_port);
-        const validHttps = Number.isInteger(httpsPort) && httpsPort > 0 && httpsPort <= 65535 ? httpsPort : null;
-        const validHttp = Number.isInteger(httpPort) && httpPort > 0 && httpPort <= 65535 ? httpPort : null;
-        const ports = [];
-        if (validHttps !== null) ports.push(validHttps);
-        if (validHttp !== null && validHttp !== validHttps) ports.push(validHttp);
-        if (ports.length === 0) continue;
-
-        const version =
-          typeof data.lsVersion === 'string' && data.lsVersion.trim()
-            ? data.lsVersion.trim()
-            : typeof data.version === 'string' && data.version.trim()
-              ? data.version.trim()
-              : null;
-
-        entries.push({
-          pid: hasPid ? pid : null,
-          csrf,
-          ports,
-          httpsPort: validHttps,
-          httpPort: validHttp,
-          version,
-          mtimeMs: st.mtimeMs,
-          source: 'daemon_file',
-        });
+        files = readdirSync(daemonDir);
       } catch {
-        // Ignore malformed or concurrently rotated discovery file
+        continue;
+      }
+      for (const fn of files) {
+        if (!fn.endsWith('.json')) continue;
+        const fp = join(daemonDir, fn);
+        try {
+          const st = statSync(fp);
+          const data = JSON.parse(readFileSync(fp, 'utf8'));
+          if (!data || typeof data !== 'object') continue;
+          const csrf =
+            typeof data.csrfToken === 'string' && data.csrfToken.trim()
+              ? data.csrfToken.trim()
+              : typeof data.csrf_token === 'string' && data.csrf_token.trim()
+                ? data.csrf_token.trim()
+                : null;
+          if (!csrf) continue;
+
+          const pid = Number(data.pid);
+          const hasPid = Number.isInteger(pid) && pid > 0;
+          if (hasPid && !isPidAlive(pid)) continue;
+
+          const httpsPort = Number(data.httpsPort ?? data.https_port);
+          const httpPort = Number(data.httpPort ?? data.http_port);
+          const validHttps = Number.isInteger(httpsPort) && httpsPort > 0 && httpsPort <= 65535 ? httpsPort : null;
+          const validHttp = Number.isInteger(httpPort) && httpPort > 0 && httpPort <= 65535 ? httpPort : null;
+          const ports = [];
+          if (validHttps !== null) ports.push(validHttps);
+          if (validHttp !== null && validHttp !== validHttps) ports.push(validHttp);
+          if (ports.length === 0) continue;
+
+          const version =
+            typeof data.lsVersion === 'string' && data.lsVersion.trim()
+              ? data.lsVersion.trim()
+              : typeof data.version === 'string' && data.version.trim()
+                ? data.version.trim()
+                : null;
+
+          entries.push({
+            pid: hasPid ? pid : null,
+            csrf,
+            ports,
+            httpsPort: validHttps,
+            httpPort: validHttp,
+            version,
+            mtimeMs: st.mtimeMs,
+            source: 'daemon_file',
+            geminiRoot: root,
+          });
+        } catch {
+          // Ignore malformed or concurrently rotated discovery file
+        }
       }
     }
   }
@@ -693,9 +730,12 @@ export function discoverAntigravityDaemonFiles(
  * Distinguishes running servers with an exposed `--csrf_token` from newer builds (e.g. 2.34+)
  * that pass tokens via stdin (`--read_host_bridge_token_from_stdin`) without exposing `--csrf_token`.
  */
-export async function inspectAntigravityLanguageServers({ geminiRoot = join(homedir(), '.gemini') } = {}) {
+export async function inspectAntigravityLanguageServers({
+  geminiRoot = join(homedir(), '.gemini'),
+  extraGeminiRoots = [],
+} = {}) {
   try {
-    const fromFiles = discoverAntigravityDaemonFiles(geminiRoot);
+    const fromFiles = discoverAntigravityDaemonFiles(geminiRoot, { extraGeminiRoots });
     if (fromFiles.length > 0) {
       return {
         servers: fromFiles,
@@ -1225,13 +1265,17 @@ export class AntigravityAdapter {
         const convMeta = metaMap.get(sessionId);
         const effectiveHost = convMeta?.isSubagent ? 'antigravity-subagent' : host;
         const flushOpenTurns = effectiveNow - mtimeMs > OPEN_TURN_FLUSH_MS;
-        const { turns, hasOpenTurns } = parseAntigravityTranscriptDetailed(content, {
+        const activeEmail = readActiveAntigravityEmail(this.geminiRoot);
+        const { turns: rawTurns, hasOpenTurns } = parseAntigravityTranscriptDetailed(content, {
           sessionId,
           host: effectiveHost,
           workspacePath: convMeta?.workspacePath || null,
           speedIndex,
           flushOpenTurns,
         });
+        const turns = activeEmail
+          ? rawTurns.map((t) => ({ ...t, accountId: t.accountId || activeEmail }))
+          : rawTurns;
         scanStats.filesParsed += 1;
         scanStats.turnsParsed += turns.length;
 

@@ -18,6 +18,9 @@ export const TOOL_LABELS = {
   cursor: 'Cursor',
   codebuddy: 'CodeBuddy',
   devin: 'Devin',
+  opencode: 'OpenCode',
+  'gemini-cli': 'Gemini CLI',
+  cline: 'Cline / Roo',
 };
 
 /**
@@ -186,6 +189,7 @@ export function normalizeTurn(raw) {
     model: String(raw.model || 'unknown'),
     workspacePath: raw.workspacePath ? String(raw.workspacePath) : null,
     workspaceHash: raw.workspaceHash ? String(raw.workspaceHash) : null,
+    accountId: typeof raw.accountId === 'string' && raw.accountId.trim() ? raw.accountId.trim() : null,
     startedAtMs: toNonNegInt(raw.startedAtMs),
     completedAtMs: toNonNegInt(raw.completedAtMs) ?? Date.now(),
     callCount,

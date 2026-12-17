@@ -48,6 +48,11 @@ final class QuotaAlertManager {
     init(remaining: Int) { self.remaining = remaining }
   }
 
+  var alertConfig: QuotaAlertConfig {
+    get { evaluator.config }
+    set { evaluator.config = newValue }
+  }
+
   private var evaluator: QuotaAlertEvaluator
   private var didRequestAuthPrompt = false
   private var deliveryBatchSeq: UInt64 = 0
@@ -130,11 +135,12 @@ final class QuotaAlertManager {
     enabledTools: Set<String>? = nil
   ) {
     guard enabled else { return }
+    let now = Date()
     let events = evaluator.evaluate(
       usage: usage,
       apps: apps,
       displayNames: displayNames,
-      now: Date(),
+      now: now,
       masterEnabled: masterEnabled,
       enabledTools: enabledTools
     )
