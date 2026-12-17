@@ -672,7 +672,8 @@ export class DevinAdapter {
 
   async start() {
     this._stopped = false;
-    await this.scan({ maxRecentSessions: 20 });
+    await this.scan({ maxRecentSessions: 20 }).catch(() => {});
+    if (this._stopped) return;
     this.backfillTimer = setTimeout(() => {
       this.backfillTimer = null;
       if (!this._stopped) this.scan({ maxRecentSessions: Infinity }).catch(() => {});

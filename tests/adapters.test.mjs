@@ -3403,3 +3403,228 @@ test('scanGuarded absorbs synchronous scan failures instead of crashing the daem
     }
   }
 });
+
+test('ClaudeCodeAdapter.scanGuarded drops fileParsers entry on transient DB error so subsequent scan persists turns', async () => {
+  const { ClaudeCodeAdapter } = await import('../packages/daemon/src/adapters/claude-code.mjs');
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'atm-cl-rollback-'));
+  const store = new TurnStore(':memory:');
+  const adapter = new ClaudeCodeAdapter({ store, onTurns: null, claudeRoot: tmpRoot });
+  try {
+    const projDir = join(tmpRoot, 'projects', '-Users-dev-repo');
+    mkdirSync(projDir, { recursive: true });
+    const fp = join(projDir, 'sess-rb.jsonl');
+    const line1User = JSON.stringify({
+      type: 'user',
+      sessionId: 'sess-rb',
+      cwd: '/Users/dev/repo',
+      timestamp: '2026-12-10T08:00:00.000Z',
+      message: { role: 'user', content: 'turn 1' },
+    });
+    const line1Asst = JSON.stringify({
+      type: 'assistant',
+      sessionId: 'sess-rb',
+      cwd: '/Users/dev/repo',
+      timestamp: '2026-12-10T08:00:05.000Z',
+      message: {
+        id: 'msg-1',
+        model: 'claude-sonnet-4-6',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'reply 1' }],
+        usage: { input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 50 },
+      },
+    });
+    writeFileSync(fp, `${line1User}\n${line1Asst}\n`);
+
+    const origBatch = store.upsertTurnsBatch.bind(store);
+    store.upsertTurnsBatch = () => {
+      throw new Error('SQLITE_BUSY');
+    };
+    adapter.scanGuarded({ maxRecentFiles: Infinity });
+    assert.equal(adapter.scanErrorCount, 1);
+    assert.equal(adapter.fileParsers.size, 0, 'failed DB write must evict cached parser offset');
+    assert.equal(store.getRecentTurns(10, 'claude').length, 0);
+
+    store.upsertTurnsBatch = origBatch;
+    adapter.scanGuarded({ maxRecentFiles: Infinity });
+    assert.equal(adapter.lastScanError, null);
+    assert.equal(store.getRecentTurns(10, 'claude').length, 1);
+    assert.equal(adapter.fileParsers.size, 1);
+
+    // Incremental append also evicts fileParsers on DB write failure and recovers on retry.
+    const line2User = JSON.stringify({
+      type: 'user',
+      sessionId: 'sess-rb',
+      cwd: '/Users/dev/repo',
+      timestamp: '2026-12-10T08:01:00.000Z',
+      message: { role: 'user', content: 'turn 2' },
+    });
+    const line2Asst = JSON.stringify({
+      type: 'assistant',
+      sessionId: 'sess-rb',
+      cwd: '/Users/dev/repo',
+      timestamp: '2026-12-10T08:01:05.000Z',
+      message: {
+        id: 'msg-2',
+        model: 'claude-sonnet-4-6',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'reply 2' }],
+        usage: { input_tokens: 120, cache_read_input_tokens: 0, output_tokens: 60 },
+      },
+    });
+    writeFileSync(fp, `${readFileSync(fp, 'utf8')}${line2User}\n${line2Asst}\n`);
+
+    store.upsertTurnsBatch = () => {
+      throw new Error('SQLITE_BUSY');
+    };
+    adapter.scanGuarded({ maxRecentFiles: Infinity });
+    assert.equal(adapter.scanErrorCount, 2);
+    assert.equal(adapter.fileParsers.size, 0, 'failed incremental DB write must evict cached parser');
+    assert.equal(store.getRecentTurns(10, 'claude').length, 1);
+
+    store.upsertTurnsBatch = origBatch;
+    adapter.scanGuarded({ maxRecentFiles: Infinity });
+    assert.equal(adapter.lastScanError, null);
+    assert.equal(store.getRecentTurns(10, 'claude').length, 2);
+  } finally {
+    adapter.stop();
+    store.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ClaudeCode parser aligns timedOutputTokens with visibleOutputTokens on e2e fallback', async () => {
+  const { parseClaudeCodeSessionContent } = await import('../packages/daemon/src/adapters/claude-code.mjs');
+  const content = [
+    JSON.stringify({
+      type: 'user',
+      sessionId: 'sess-tps-align',
+      cwd: '/Users/dev/repo',
+      timestamp: '2026-12-10T08:00:00.000Z',
+      message: { role: 'user', content: 'go' },
+    }),
+    JSON.stringify({
+      type: 'api-request',
+      sessionId: 'sess-tps-align',
+      id: 'req-1',
+      timestamp: '2026-12-10T08:00:01.000Z',
+      params: { model: 'claude-sonnet-4-6' },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      sessionId: 'sess-tps-align',
+      requestRef: 'req-1',
+      timestamp: '2026-12-10T08:00:01.050Z',
+      message: {
+        id: 'm1',
+        model: 'claude-sonnet-4-6',
+        role: 'assistant',
+        content: [{ type: 'thinking', thinking: 'hmm' }],
+        usage: { input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 100 },
+      },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      sessionId: 'sess-tps-align',
+      timestamp: '2026-12-10T08:00:02.000Z',
+      message: {
+        id: 'm2',
+        model: 'claude-sonnet-4-6',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'done' }],
+        usage: { input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 400 },
+      },
+    }),
+  ].join('\n');
+
+  const turns = parseClaudeCodeSessionContent(content, { sessionId: 'sess-tps-align' });
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].tpsMethod, 'e2e_turn');
+  assert.equal(turns[0].tps, 250);
+  assert.equal(turns[0].timedOutputTokens, 500);
+});
+
+test('AntigravityAdapter.stop() during pending initial scan prevents start() from arming timers', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'atm-ag-race-'));
+  const store = new TurnStore(':memory:');
+  const adapter = new AntigravityAdapter({ store, geminiRoot: tmpRoot, enableRpc: false });
+  let resolveScan;
+  adapter.scan = () => new Promise((resolve) => { resolveScan = resolve; });
+  try {
+    const startPromise = adapter.start();
+    adapter.stop();
+    resolveScan([]);
+    await startPromise;
+    assert.equal(adapter.timer, null);
+    assert.equal(adapter.backfillTimer, null);
+    assert.equal(adapter.watchers.length, 0);
+  } finally {
+    adapter.stop();
+    store.close();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('processCursorHookPayload closes open tools on token-bearing afterAgentResponse and mismatched tool_use_id', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'cursor-hook-close-'));
+  try {
+    // Case A: tokenless afterAgentResponse keeps open tool timer, then token-bearing afterAgentResponse closes it.
+    processCursorHookPayload(
+      { hook_event_name: 'beforeSubmitPrompt', conversation_id: 'c-a', generation_id: 'g-a' },
+      { stateDir, nowMs: 10_000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'preToolUse', conversation_id: 'c-a', generation_id: 'g-a', tool_use_id: 't1', tool_name: 'Read' },
+      { stateDir, nowMs: 11_000 }
+    );
+    assert.equal(
+      processCursorHookPayload(
+        { hook_event_name: 'afterAgentResponse', conversation_id: 'c-a', generation_id: 'g-a', text: 'partial' },
+        { stateDir, nowMs: 12_000 }
+      ),
+      null
+    );
+    const turnA = processCursorHookPayload(
+      {
+        hook_event_name: 'afterAgentResponse',
+        conversation_id: 'c-a',
+        generation_id: 'g-a',
+        model_id: 'gemini-4-neon',
+        input_tokens: 1000,
+        output_tokens: 200,
+      },
+      { stateDir, nowMs: 15_000 }
+    );
+    assert.equal(turnA.durationMs, 5000);
+    assert.equal(turnA.modelActiveMs, 1000);
+    assert.equal(turnA.tpsMethod, 'e2e_minus_tools');
+
+    // Case B: beforeShellExecution without tool_use_id closed by afterShellExecution with tool_use_id.
+    processCursorHookPayload(
+      { hook_event_name: 'beforeSubmitPrompt', conversation_id: 'c-b', generation_id: 'g-b' },
+      { stateDir, nowMs: 20_000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'beforeShellExecution', conversation_id: 'c-b', generation_id: 'g-b' },
+      { stateDir, nowMs: 21_000 }
+    );
+    processCursorHookPayload(
+      { hook_event_name: 'afterShellExecution', conversation_id: 'c-b', generation_id: 'g-b', tool_use_id: 'shell-1' },
+      { stateDir, nowMs: 23_000 }
+    );
+    const turnB = processCursorHookPayload(
+      {
+        hook_event_name: 'afterAgentResponse',
+        conversation_id: 'c-b',
+        generation_id: 'g-b',
+        model_id: 'gemini-4-neon',
+        input_tokens: 1000,
+        output_tokens: 300,
+      },
+      { stateDir, nowMs: 25_000 }
+    );
+    assert.equal(turnB.durationMs, 5000);
+    assert.equal(turnB.modelActiveMs, 3000);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

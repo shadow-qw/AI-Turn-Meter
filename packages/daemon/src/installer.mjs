@@ -1308,7 +1308,7 @@ export async function runDoctor({
     try {
       const cfg = JSON.parse(readFileSync(hooksPath, 'utf8'));
       hooksReport.validVersion = typeof cfg.version === 'number';
-      hooksReport.configured = ['afterAgentResponse', 'stop'].every(
+      hooksReport.configured = CURSOR_EVENTS.every(
         (ev) =>
           Array.isArray(cfg.hooks?.[ev]) &&
           cfg.hooks[ev].some((x) => typeof x?.command === 'string' && x.command.includes('cursor-hook.mjs'))

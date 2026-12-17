@@ -156,12 +156,16 @@ function findInflightEntry(state, convId, inflightKey, genId) {
 const TOOL_START_EVENTS = new Set(['preToolUse', 'beforeShellExecution', 'beforeMCPExecution']);
 const TOOL_END_EVENTS = new Set(['postToolUse', 'postToolUseFailure', 'afterShellExecution', 'afterMCPExecution']);
 
-function toolEventKey(eventName, payload) {
-  const rawId = typeof payload?.tool_use_id === 'string' ? payload.tool_use_id.trim() : '';
-  if (rawId) return `id:${rawId}`;
+function toolEventKind(eventName) {
   if (eventName === 'beforeShellExecution' || eventName === 'afterShellExecution') return 'shell';
   if (eventName === 'beforeMCPExecution' || eventName === 'afterMCPExecution') return 'mcp';
   return 'tool';
+}
+
+function toolEventKey(eventName, payload) {
+  const rawId = typeof payload?.tool_use_id === 'string' ? payload.tool_use_id.trim() : '';
+  if (rawId) return `id:${rawId}`;
+  return toolEventKind(eventName);
 }
 
 function parseOptionalNonNegInt(val) {
@@ -259,7 +263,14 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
       if (entry) {
         const key = toolEventKey(eventName, payload);
         if (entry.activeTools && typeof entry.activeTools === 'object') {
-          delete entry.activeTools[key];
+          if (Object.hasOwn(entry.activeTools, key)) {
+            delete entry.activeTools[key];
+          } else if (key.startsWith('id:')) {
+            const fallbackKind = toolEventKind(eventName);
+            if (Object.hasOwn(entry.activeTools, fallbackKind)) {
+              delete entry.activeTools[fallbackKind];
+            }
+          }
           if (Object.keys(entry.activeTools).length === 0) {
             if (entry.toolActiveStartMs !== null && nowMs >= entry.toolActiveStartMs) {
               entry.toolWaitMs += nowMs - entry.toolActiveStartMs;
@@ -312,6 +323,14 @@ export function processCursorHookPayload(payload, { stateDir = defaultStateDir()
         typeof payload.input_tokens === 'number' || typeof payload.output_tokens === 'number';
       if (!hasTokens) {
         return null;
+      }
+
+      if (entry && entry.toolActiveStartMs !== null) {
+        if (nowMs >= entry.toolActiveStartMs) {
+          entry.toolWaitMs += nowMs - entry.toolActiveStartMs;
+        }
+        entry.toolActiveStartMs = null;
+        entry.activeTools = {};
       }
 
       const startedAtMs = entry?.startedAtMs ?? null;

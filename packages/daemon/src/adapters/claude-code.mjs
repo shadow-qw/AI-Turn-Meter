@@ -764,7 +764,7 @@ export class ClaudeSessionStreamParser {
     if (tps === null) {
       tpsMethod = 'unavailable';
     }
-    const timedOutputTokens = measuredOutputTokens > 0 ? measuredOutputTokens : visibleOutputTokens;
+    const timedOutputTokens = tpsMethod === 'active_model' ? measuredOutputTokens : visibleOutputTokens;
 
     return {
       turnUid,
@@ -1600,23 +1600,28 @@ export class ClaudeCodeAdapter {
 
       scanStats.filesParsed += 1;
       scanStats.turnsParsed += feedResult.turns.length;
-      this.store.claimCallKeys?.(fp, seenCallKeys);
-      if (typeof this.store.upsertTurnsBatch === 'function') {
-        const batch = this.store.upsertTurnsBatch(feedResult.turns, {
-          enrichChanged: Boolean(this.onTurns) || feedResult.turns.length <= 200,
-        });
-        if (batch.changedCount > 0) changed.push(...batch.changedRecords);
-      } else {
-        for (const t of feedResult.turns) {
-          const res = this.store.upsertTurn(t);
-          if (res.changed) changed.push(res.record);
+      try {
+        this.store.claimCallKeys?.(fp, seenCallKeys);
+        if (typeof this.store.upsertTurnsBatch === 'function') {
+          const batch = this.store.upsertTurnsBatch(feedResult.turns, {
+            enrichChanged: Boolean(this.onTurns) || feedResult.turns.length <= 200,
+          });
+          if (batch.changedCount > 0) changed.push(...batch.changedRecords);
+        } else {
+          for (const t of feedResult.turns) {
+            const res = this.store.upsertTurn(t);
+            if (res.changed) changed.push(res.record);
+          }
         }
-      }
-      // Rows written before turn provenance existed: turns of this file that only repeated calls
-      // owned by another file were double counted.
-      this.store.deleteTurns?.(droppedTurnUids);
-      if (!usedIncremental || feedResult.addedNewTurnUid || droppedTurnUids.length > 0) {
-        this.store.syncFileTurns?.(fp, Array.from(feedResult.allTurnUids));
+        // Rows written before turn provenance existed: turns of this file that only repeated calls
+        // owned by another file were double counted.
+        this.store.deleteTurns?.(droppedTurnUids);
+        if (!usedIncremental || feedResult.addedNewTurnUid || droppedTurnUids.length > 0) {
+          this.store.syncFileTurns?.(fp, Array.from(feedResult.allTurnUids));
+        }
+      } catch (err) {
+        this.fileParsers.delete(fp);
+        throw err;
       }
       if (nextOffset === sizeBytes) {
         this.stalledFiles.delete(fp);

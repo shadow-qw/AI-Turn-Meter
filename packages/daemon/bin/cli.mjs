@@ -1298,14 +1298,17 @@ async function cmdDaemon(flags) {
   const shutdown = async (sig, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const forceExitTimer = setTimeout(() => process.exit(exitCode || 1), 2000);
+    process.exitCode = exitCode;
+    const forceExitTimer = setTimeout(() => process.exit(exitCode || 1), exitCode !== 0 ? 2000 : 4000);
     forceExitTimer.unref?.();
     logLine(`[${ts()}] [ai-turn-meter] received ${sig}, shutting down daemon (pid ${process.pid})...`);
     try {
       await meter.stop();
+      clearTimeout(forceExitTimer);
       logLine(`[${ts()}] [ai-turn-meter] daemon stopped cleanly.`);
       process.exit(exitCode);
     } catch (err) {
+      clearTimeout(forceExitTimer);
       console.error(`[${ts()}] [ai-turn-meter] error during shutdown: ${err?.message || err}`);
       process.exit(1);
     }
@@ -1317,29 +1320,7 @@ async function cmdDaemon(flags) {
     });
   }
 
-  try {
-    await meter.start();
-  } catch (err) {
-    handleServerError(err);
-    return;
-  }
-  if (onceMode) {
-    logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
-    try {
-      console.log(JSON.stringify(meter.store.getState(5), null, 2));
-      await meter.stop();
-      logLine(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
-      process.exit(0);
-    } catch (err) {
-      console.error(`[${ts()}] [ai-turn-meter] daemon --once failed: ${err?.stack || err}`);
-      const forceExitTimer = setTimeout(() => process.exit(1), 2000);
-      forceExitTimer.unref?.();
-      try {
-        await meter.stop();
-      } catch {}
-      process.exit(1);
-    }
-  } else {
+  if (!onceMode) {
     installDaemonErrorGuards({
       ts,
       onFatal: () => {
@@ -1349,7 +1330,38 @@ async function cmdDaemon(flags) {
         shutdown('uncaughtException', 1);
       },
     });
-    logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
+  }
+
+  try {
+    await meter.start();
+  } catch (err) {
+    handleServerError(err);
+    return;
+  }
+  logLine(`[${ts()}] [ai-turn-meter] daemon listening on http://127.0.0.1:${port} (pid ${process.pid})`);
+  if (onceMode) {
+    let onceExitCode = 0;
+    try {
+      console.log(JSON.stringify(meter.store.getState(5), null, 2));
+    } catch (err) {
+      onceExitCode = 1;
+      console.error(`[${ts()}] [ai-turn-meter] daemon --once failed: ${err?.stack || err}`);
+    }
+    process.exitCode = onceExitCode;
+    const forceExitTimer = setTimeout(() => process.exit(1), 4000);
+    forceExitTimer.unref?.();
+    try {
+      await meter.stop();
+      if (onceExitCode === 0) {
+        logLine(`[${ts()}] [ai-turn-meter] daemon --once complete, stopped cleanly.`);
+      }
+    } catch (err) {
+      onceExitCode = 1;
+      console.error(`[${ts()}] [ai-turn-meter] error stopping daemon --once: ${err?.stack || err}`);
+    } finally {
+      clearTimeout(forceExitTimer);
+    }
+    process.exit(onceExitCode);
   }
 }
 

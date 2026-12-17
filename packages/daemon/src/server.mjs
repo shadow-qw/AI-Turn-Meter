@@ -1850,7 +1850,7 @@ export function createMeterServer({
       codexAdapter.start();
       claudeCodeAdapter.start();
       devinAdapter.start().catch(() => {});
-      await antigravityAdapter.start();
+      antigravityAdapter.start().catch(() => {});
       codeBuddyAdapter.start();
       spoolTimer = setInterval(() => {
         try {
@@ -1973,7 +1973,7 @@ export function installDaemonErrorGuards({
 
   const onUnhandledRejection = (reason) => {
     const now = nowFn();
-    if (windowStartMs === 0 || now - windowStartMs >= windowMs) {
+    if (windowStartMs === 0 || now < windowStartMs || now - windowStartMs >= windowMs) {
       if (suppressedInWindow > 0) {
         try {
           logError(

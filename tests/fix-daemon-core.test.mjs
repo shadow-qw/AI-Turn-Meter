@@ -1308,13 +1308,82 @@ test('server: installDaemonErrorGuards deduplicates/rate-limits unhandledRejecti
     assert.match(logs[2], /suppressed 2 duplicate\/excess/);
     assert.match(logs[3], /after-window/);
 
+    // Backward system clock jump resets the rate-limit window instead of suppressing forever.
+    fakeNow -= 5000;
+    proc.emit('unhandledRejection', new Error('after-window'));
+    assert.equal(logs.length, 5, 'backward clock jump must reset deduplication window');
+    assert.match(logs[4], /after-window/);
+
     proc.emit('uncaughtException', new Error('fatal-one'));
     proc.emit('uncaughtException', new Error('fatal-two'));
     assert.equal(fatalCalls, 1, 'onFatal must be called at most once');
-    assert.equal(logs.length, 5);
-    assert.match(logs[4], /uncaughtException \(exiting\):.*fatal-one/);
+    assert.equal(logs.length, 6);
+    assert.match(logs[5], /uncaughtException \(exiting\):.*fatal-one/);
   } finally {
     uninstall();
+  }
+});
+
+test('store: getRecentSessions and getReceiptData weight avgTps by timed_output_tokens and fall back on NULL', () => {
+  const store = new TurnStore(':memory:');
+  try {
+    const d = new Date(2026, 10, 23, 14, 0, 0);
+    const nowMs = d.getTime();
+    const dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    store.upsertTurn({
+      turnUid: 'claude:sess-timed:turn-1',
+      tool: 'claude',
+      host: 'claude-magpie',
+      sessionId: 'sess-timed',
+      turnId: 'turn-1',
+      model: 'claude-sonnet-4-6',
+      completedAtMs: nowMs - 2000,
+      totalInputTokens: 1000,
+      uncachedInputTokens: 1000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 1000,
+      timedOutputTokens: 100,
+      tps: 100,
+      tpsMethod: 'active_model',
+    });
+    store.upsertTurn({
+      turnUid: 'claude:sess-timed:turn-2',
+      tool: 'claude',
+      host: 'claude-magpie',
+      sessionId: 'sess-timed',
+      turnId: 'turn-2',
+      model: 'claude-sonnet-4-6',
+      completedAtMs: nowMs - 1000,
+      totalInputTokens: 1000,
+      uncachedInputTokens: 1000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+      timedOutputTokens: 100,
+      tps: 10,
+      tpsMethod: 'active_model',
+    });
+
+    const sessions = store.getRecentSessions({ tool: 'claude', limit: 5, nowMs });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].avgTps, 18.2);
+
+    const receipt = store.getReceiptData({ date: dateKey, scope: 'day', tool: 'claude', nowMs });
+    assert.equal(receipt.totals.avgTps, 18.2);
+
+    // NULL timed_output_tokens on legacy rows must fall back to output_tokens (not Number(null) === 0).
+    store.db.prepare('UPDATE turns SET timed_output_tokens = NULL WHERE turn_uid = ?').run('claude:sess-timed:turn-1');
+    store._invalidateWriteCaches();
+    store._receiptCache.clear();
+
+    const sessionsAfterNull = store.getRecentSessions({ tool: 'claude', limit: 5, nowMs });
+    assert.equal(sessionsAfterNull[0].avgTps, 55);
+
+    const receiptAfterNull = store.getReceiptData({ date: dateKey, scope: 'day', tool: 'claude', nowMs });
+    assert.equal(receiptAfterNull.totals.avgTps, 55);
+  } finally {
+    store.close();
   }
 });
 

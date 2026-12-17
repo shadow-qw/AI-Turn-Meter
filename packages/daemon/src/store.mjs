@@ -152,6 +152,13 @@ function createUsageAccumulator() {
   };
 }
 
+function resolveTimedOutputTokens(row, out) {
+  const raw = row?.timed_output_tokens;
+  if (raw === null || raw === undefined || raw === '') return out;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? Math.min(out, num) : out;
+}
+
 function addTurnToAccumulator(acc, row, customRates) {
   const totalIn = Number(row.total_input_tokens) || 0;
   const uncachedIn = Number(row.uncached_input_tokens) || 0;
@@ -161,8 +168,7 @@ function addTurnToAccumulator(acc, row, customRates) {
   const thinking = Number(row.thinking_tokens) || 0;
   const calls = Math.max(1, Number(row.call_count) || 1);
   const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
-  const rawTimedOut = Number(row.timed_output_tokens);
-  const timedOut = Number.isFinite(rawTimedOut) && rawTimedOut >= 0 ? Math.min(out, rawTimedOut) : out;
+  const timedOut = resolveTimedOutputTokens(row, out);
 
   acc.turnCount += 1;
   acc.callCount += calls;
@@ -214,8 +220,7 @@ function addCachedRowToAccumulator(acc, row) {
   const thinking = Number(row.thinking_tokens) || 0;
   const calls = Math.max(1, Number(row.call_count) || 1);
   const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
-  const rawTimedOut = Number(row.timed_output_tokens);
-  const timedOut = Number.isFinite(rawTimedOut) && rawTimedOut >= 0 ? Math.min(out, rawTimedOut) : out;
+  const timedOut = resolveTimedOutputTokens(row, out);
 
   acc.turnCount += 1;
   acc.callCount += calls;
@@ -2471,7 +2476,7 @@ export class TurnStore {
           `SELECT
             tool, host, session_id, model, workspace_path, completed_at_ms,
             call_count, total_input_tokens, uncached_input_tokens,
-            cache_read_tokens, cache_write_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, output_tokens, timed_output_tokens,
             thinking_tokens, tps, reply_preview,
             cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
            FROM turns
@@ -3608,7 +3613,7 @@ export class TurnStore {
           .prepare(
             `SELECT tool, model, workspace_path, completed_at_ms, call_count,
                     total_input_tokens, uncached_input_tokens, cache_read_tokens,
-                    cache_write_tokens, output_tokens, thinking_tokens, tps,
+                    cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
                     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
              FROM turns
              WHERE tool = ? AND completed_at_ms >= ? AND completed_at_ms < ?
@@ -3620,7 +3625,7 @@ export class TurnStore {
           .prepare(
             `SELECT tool, model, workspace_path, completed_at_ms, call_count,
                     total_input_tokens, uncached_input_tokens, cache_read_tokens,
-                    cache_write_tokens, output_tokens, thinking_tokens, tps,
+                    cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
                     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
              FROM turns
              WHERE completed_at_ms >= ? AND completed_at_ms < ?

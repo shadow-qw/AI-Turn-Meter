@@ -1277,6 +1277,7 @@ export class AntigravityAdapter {
   async start() {
     this._stopped = false;
     await this.scan({ maxRecentFiles: 12 }).catch(() => {});
+    if (this._stopped) return;
     const runBackfill = () => {
       this.backfillTimer = null;
       if (this._stopped) return;

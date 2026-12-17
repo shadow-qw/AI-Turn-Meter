@@ -18,6 +18,7 @@ import {
   installVsix,
   LAUNCH_AGENT_LABEL,
   needsExperimentalSqliteFlag,
+  patchCursorHooks,
   readInstalledVsixVersion,
   runDoctor,
   VSIX_EXT_ID,
@@ -1295,5 +1296,37 @@ test('daemon.mjs exits non-zero on startup failure and --once failure without ha
       await closeServer(probe);
     } catch {}
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor requires all CURSOR_EVENTS for cursorHooks.configured', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'atm-doctor-hooks-'));
+  const probe = http.createServer((_req, res) => res.end('ok'));
+  try {
+    const port = await listenServer(probe);
+    await closeServer(probe);
+    const hooksPath = join(tmpHome, '.cursor', 'hooks.json');
+    mkdirSync(join(tmpHome, '.cursor'), { recursive: true });
+    writeFileSync(
+      hooksPath,
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          afterAgentResponse: [{ command: 'node /tmp/cursor-hook.mjs' }],
+          stop: [{ command: 'node /tmp/cursor-hook.mjs' }],
+        },
+      })
+    );
+    const partialReport = await runDoctor({ port, homeDir: tmpHome });
+    assert.equal(partialReport.cursorHooks.configured, false);
+
+    patchCursorHooks({ homeDir: tmpHome, hookCmd: 'node /tmp/cursor-hook.mjs', log: () => {} });
+    const fullReport = await runDoctor({ port, homeDir: tmpHome });
+    assert.equal(fullReport.cursorHooks.configured, true);
+  } finally {
+    try {
+      await closeServer(probe);
+    } catch {}
+    rmSync(tmpHome, { recursive: true, force: true });
   }
 });
