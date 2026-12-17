@@ -1,8 +1,8 @@
 class AiTurnMeter < Formula
   desc "Unified local daemon and inline token/TPS meter for Antigravity, Codex, Cursor, and CodeBuddy CN"
   homepage "https://github.com/shadow-qw/AI-Turn-Meter"
-  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.2.43/ai-turn-meter-0.2.43.tar.gz"
-  sha256 "6a921137d447e43c7dc3d83814c5534ab48d5adff73267805ed8f9819bbb5895"
+  url "https://github.com/shadow-qw/AI-Turn-Meter/releases/download/v0.2.44/ai-turn-meter-0.2.44.tar.gz"
+  sha256 "ad72d728d1358b0c88d471df42405bff11f58ca40123fbfe12459b2eda306c65"
 
   depends_on :macos
   depends_on "node"
