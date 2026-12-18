@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs'
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 function defaultOpenCodeRoots(homeDir = homedir()) {
   const roots = [
@@ -138,6 +139,8 @@ export class OpenCodeAdapter {
     this.roots = opencodeRoot ? [opencodeRoot] : defaultOpenCodeRoots();
     this.isEnabled = isEnabled;
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.fileMtimes = new Map();
     this.timer = null;
     this.backfillTimer = null;
@@ -324,6 +327,30 @@ export class OpenCodeAdapter {
     });
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: this.roots.filter(Boolean),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 4000,
+      createWatcher: (root) =>
+        watch(root, { recursive: false }, (_, fn) => {
+          if (typeof fn === 'string' && fn.startsWith('opencode.db')) this.scheduleScan();
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scanGuarded({ maxRecentFiles: 40 });
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   start() {
     this._stopped = false;
     this.scanGuarded({ maxRecentFiles: 40 });
@@ -333,21 +360,7 @@ export class OpenCodeAdapter {
     }, 500);
     this.backfillTimer.unref?.();
 
-    for (const root of this.roots) {
-      if (!existsSync(root)) continue;
-      try {
-        const w = watch(root, { recursive: false }, (_, fn) => {
-          if (typeof fn === 'string' && fn.startsWith('opencode.db')) this.scheduleScan();
-        });
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {}
-    }
-    const pollMs = this.watchers.length > 0 ? 10_000 : 4000;
-    this.timer = setInterval(() => {
-      this.scanGuarded({ maxRecentFiles: 40 });
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -368,10 +381,12 @@ export class OpenCodeAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) clearInterval(this.timer);
     if (this.backfillTimer) clearTimeout(this.backfillTimer);
     if (this.pending) clearTimeout(this.pending);
     this.timer = null;
+    this._pollMs = null;
     this.backfillTimer = null;
     this.pending = null;
   }

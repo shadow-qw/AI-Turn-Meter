@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs'
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { accumulateUsageBucket, finalizeUsageBuckets } from '../pricing.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 const OPEN_TURN_FLUSH_MS = 120_000;
 const CLI_TRAILING_META_EVENTS = new Set([
@@ -457,6 +458,8 @@ export class CodeBuddyAdapter {
     this.cliMtimes = new Map();
     this.pendingOpenCliFiles = new Map();
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.timer = null;
     this.backfillTimer = null;
     this.pending = null;
@@ -709,21 +712,28 @@ export class CodeBuddyAdapter {
       this.scanGuarded({ maxRecent: Infinity });
     }, 250);
     this.backfillTimer.unref?.();
-    for (const dir of [this.extDataDir, this.cliProjectsDir]) {
-      if (!existsSync(dir)) continue;
-      try {
-        const w = watch(dir, { recursive: true }, () => this.scheduleScan());
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {
-        // Poll covers fallback
-      }
+    this._syncWatchersAndTimer();
+  }
+
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: [this.extDataDir, this.cliProjectsDir].filter(Boolean),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 2000,
+      createWatcher: (dir) => watch(dir, { recursive: true }, () => this.scheduleScan()),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scanGuarded({ maxRecent: 10 });
+      }, next.pollMs);
+      this.timer.unref?.();
     }
-    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
-    this.timer = setInterval(() => {
-      if (!this._stopped) this.scanGuarded({ maxRecent: 10 });
-    }, pollMs);
-    this.timer.unref?.();
   }
 
   scheduleScan() {
@@ -740,10 +750,12 @@ export class CodeBuddyAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this._pollMs = null;
     if (this.backfillTimer) {
       clearTimeout(this.backfillTimer);
       this.backfillTimer = null;

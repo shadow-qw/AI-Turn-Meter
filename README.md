@@ -35,15 +35,15 @@
 - **套餐配额、燃尽曲线与多账号管理**：
   - 追踪 5 小时 / 每日 / 每周等多窗口配额与 `pacePct` 消耗节奏，并将快照持久化到 `quota_snapshots` 表，在详情页呈现 `24h / 7d / 30d` 燃尽曲线与历史周期最低余量。
   - 支持同厂商多账号（如 Antigravity 多活跃 LanguageServer 并行探测、切换账号保留 `account_quotas` 快照、独立配置目录与 Cookie 备注）。
-- **可配置告警、静默时段与 Webhook 推送**：支持自定义低额 / 告急阈值、按当前消耗速率提前预警、跨零点静默时段、月度与分工具预算上限，以及飞书、钉钉、Slack、Discord、Bark 与通用 Webhook（支持 HMAC-SHA256 签名）。
-- **深度用量分析与每日热敏小票**：
-  - 提供订阅月费回本 ROI 估算、会话逐轮时间轴（标注超过 5 分钟间隔的缓存 TTL 失效掉落）、活跃编码时长与 24h 时段分布，支持按日 / 会话 / 轮次导出 CSV 或 JSON。
+- **可配置告警、静默时段与 Webhook 推送**：支持自定义低额 / 告急阈值、按当前消耗速率提前预警、跨零点静默时段、月度与 9 款内置工具分项预算上限，以及飞书、钉钉、Slack、Discord、Bark 与通用 Webhook（支持 HMAC-SHA256 签名）。
+- **深度用量分析、会话视图与每日热敏小票**：
+  - 提供订阅月费回本 ROI 估算（覆盖全部 9 款内置工具）、「最近记录」页签支持**轮次 / 会话**双视图切换与会话逐轮时间轴（标注超过 5 分钟间隔的缓存 TTL 失效掉落）、活跃编码时长与 24h 时段分布，支持按日 / 会话 / 轮次导出 CSV 或 JSON。
   - 内置「每日 AI 账单」热敏小票（支持米白热敏纸 / 暗夜双主题与 `USD+¥` / `USD` / `CNY ¥` 切换），一键复制高清图片、导出 2x PNG、矢量 SVG 或纯文本小票。
-- **自动定价源、官方状态监测与模型指纹检测**：
-  - 内置模型定价表并自动同步 `models.dev`（LiteLLM 兜底），支持通过 `~/.local/share/ai-turn-meter/custom-pricing.json` 覆盖或补充私有模型单价。
+- **自动定价源、未定价诊断与模型指纹检测**：
+  - 内置模型定价表并自动同步 `models.dev`（LiteLLM 兜底），支持在通用设置直接展开未定价模型清单并一键复制 `custom-pricing.json` 配置模板，覆盖或补充私有模型单价。
   - 接入 OpenAI、Claude、Cursor、Devin 与 Google GCP（Gemini / Vertex AI）官方 Statuspage 状态监测。
   - 集成手动触发的 `lmfpd` 3 轮模型指纹检测，支持本机 CLI（Codex / Claude / CodeBuddy / Cursor）与自定义 `openai` / `responses` / `anthropic` / `gemini` 端点。
-- **终端 StatusLine、只读 MCP 与外部插件生态**：内置兼容 Claude Code 的单行 `statusline`、提供 5 个只读工具的 stdio MCP Server，以及支持热加载和 worker 隔离的 `.mjs` 外部数据源插件系统（附带 7 个官方模板）。
+- **终端 StatusLine、10 工具只读 MCP 与外部插件生态**：内置 `/v1/statusline` 轻量端点与离线 `daily_rollup` 快读路径（兼容 Claude Code 单行 `statusline`）、提供 10 个只读工具的 stdio MCP Server，以及支持热加载和 worker 隔离的 `.mjs` 外部数据源插件系统（附带 7 个官方模板）。
 - **全局隐私模式与 Keychain 托管**：按 `⌘⇧P`（或在设置 / 菜单栏右键菜单）一键隐藏金额、Token、邮箱、工作区路径与预览文本；敏感凭证默认托管到 macOS 系统钥匙串（自动压缩分片以兼容系统单行限制）。
 
 ---
@@ -156,12 +156,17 @@ wick uninstall
 }
 ```
 
-当前暴露 5 个只读工具：
-- `get_usage_summary`：查询指定天数与工具维度的用量、费用及模型统计
+当前暴露 10 个只读工具：
+- `get_usage_summary`：查询指定天数与工具维度的用量、费用、模型统计与 ROI
 - `get_quotas`：查询各客户端与已配置账号的配额窗口与消耗节奏
-- `get_recent_turns`：读取最近对话轮次与 Token / 速度明细
+- `get_recent_turns`：搜索或读取最近对话轮次与 Token / 速度明细
 - `get_statusline`：生成紧凑状态栏文本摘要
 - `get_provider_incidents`：查询各官方服务的实时 Statuspage 事件状态
+- `get_recent_sessions`：按会话聚合查询最近编程会话的标题、工作区、模型、Token 与费用
+- `get_session_timeline`：获取指定会话的逐轮时间轴、上下文增长与缓存 TTL 失效诊断
+- `get_analytics`：获取活跃编码时长估算、24h 时段分布与缓存 TTL 命中率诊断
+- `get_quota_history`：查询配额燃尽历史时间序列与历史重置周期最低余量
+- `get_pricing_overview`：查询定价源元数据、内置/同步/自定义模型数量与未定价模型清单
 
 ### 终端 StatusLine（支持 Claude Code）
 
@@ -285,7 +290,7 @@ wick daemon [--port=47831]        # 前台运行守护进程（支持 --once --j
 - `GET /v1/apps`、`GET /v1/state?limit=20`：客户端与插件列表、最新全局状态与 `byTool` 摘要
 - `GET /v1/turns?limit=30&tool=&excludeCloud=1`、`GET /v1/turns/search`：最近轮次列表与条件分页检索
 - `GET /v1/sessions?tool=&limit=10`、`GET /v1/sessions/turns`：会话聚合列表与逐轮时间轴（含 5 分钟 TTL 失效标注）
-- `GET /v1/usage?days=7&tool=`、`GET /v1/analytics`、`GET /v1/export`：多维度用量卡片、24h 活跃分布、ROI 与 CSV/JSON 导出
+- `GET /v1/statusline?days=1&tool=`、`GET /v1/usage?days=7&tool=`、`GET /v1/analytics`、`GET /v1/export`：轻量状态行摘要、多维度用量卡片、24h 活跃分布、ROI 与 CSV/JSON 导出
 - `GET /v1/quota/history`、`GET /v1/incidents`：配额燃尽历史快照、重置周期统计与官方 Statuspage 事件
 - `GET /v1/receipt?date=&scope=day&groupBy=model&format=json|ascii|svg`：每日/周期热敏小票数据、纯文本与 SVG
 - `GET / POST /v1/config`、`POST /v1/cursor/sync-local`、`POST /v1/claude/sync-local`：读取与更新配置、同步本机 Cookie/凭据
@@ -328,8 +333,8 @@ wick daemon [--port=47831]        # 前台运行守护进程（支持 --once --j
 <details>
 <summary>核心源码目录映射</summary>
 
-- 守护进程与服务入口：[packages/daemon/bin/daemon.mjs](packages/daemon/bin/daemon.mjs)、[packages/daemon/bin/cli.mjs](packages/daemon/bin/cli.mjs)、[packages/daemon/src/server.mjs](packages/daemon/src/server.mjs)
-- 存储、定价与配额引擎：[packages/daemon/src/store.mjs](packages/daemon/src/store.mjs)、[packages/daemon/src/pricing.mjs](packages/daemon/src/pricing.mjs)、[packages/daemon/src/pricing-feed.mjs](packages/daemon/src/pricing-feed.mjs)、[packages/daemon/src/quota.mjs](packages/daemon/src/quota.mjs)、[packages/daemon/src/format.mjs](packages/daemon/src/format.mjs)
+- 守护进程与服务入口：[packages/daemon/bin/daemon.mjs](packages/daemon/bin/daemon.mjs)、[packages/daemon/bin/cli.mjs](packages/daemon/bin/cli.mjs)、[packages/daemon/src/tools.mjs](packages/daemon/src/tools.mjs)、[packages/daemon/src/server.mjs](packages/daemon/src/server.mjs)（路由、配置与指标模块化拆分于 [packages/daemon/src/server/](packages/daemon/src/server/)）
+- 存储、定价与配额引擎：[packages/daemon/src/store.mjs](packages/daemon/src/store.mjs)（辅助、Schema 与分析拆分子模块位于 [packages/daemon/src/store/](packages/daemon/src/store/)）、[packages/daemon/src/pricing.mjs](packages/daemon/src/pricing.mjs)、[packages/daemon/src/pricing-feed.mjs](packages/daemon/src/pricing-feed.mjs)、[packages/daemon/src/quota.mjs](packages/daemon/src/quota.mjs)、[packages/daemon/src/format.mjs](packages/daemon/src/format.mjs)
 - 安全、通知与状态监测：[packages/daemon/src/keychain.mjs](packages/daemon/src/keychain.mjs)、[packages/daemon/src/alerts.mjs](packages/daemon/src/alerts.mjs)、[packages/daemon/src/statuspage.mjs](packages/daemon/src/statuspage.mjs)
 - 小票、终端与 MCP：[packages/daemon/src/receipt.mjs](packages/daemon/src/receipt.mjs)、[packages/daemon/src/statusline.mjs](packages/daemon/src/statusline.mjs)、[packages/daemon/src/mcp-server.mjs](packages/daemon/src/mcp-server.mjs)
 - 模型指纹检测：[packages/daemon/src/fingerprint.mjs](packages/daemon/src/fingerprint.mjs)、[packages/daemon/src/vendor/lmfpd-sdk.mjs](packages/daemon/src/vendor/lmfpd-sdk.mjs)

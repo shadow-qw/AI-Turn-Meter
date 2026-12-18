@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs'
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { normalizePreviewText } from '../format.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 function parseIsoMs(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
@@ -130,6 +131,8 @@ export class GeminiCliAdapter {
     this.geminiRoot = geminiRoot;
     this.isEnabled = isEnabled;
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.fileMtimes = new Map();
     this.timer = null;
     this.backfillTimer = null;
@@ -244,6 +247,30 @@ export class GeminiCliAdapter {
     });
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: [join(this.geminiRoot, 'tmp')],
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 4000,
+      createWatcher: (dir) =>
+        watch(dir, { recursive: true }, (_, fn) => {
+          if (typeof fn === 'string' && (fn.endsWith('.jsonl') || fn.endsWith('.json'))) this.scheduleScan();
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scanGuarded({ maxRecentFiles: 20 });
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   start() {
     this._stopped = false;
     this.scanGuarded({ maxRecentFiles: 20 });
@@ -253,21 +280,7 @@ export class GeminiCliAdapter {
     }, 500);
     this.backfillTimer.unref?.();
 
-    const tmpDir = join(this.geminiRoot, 'tmp');
-    if (existsSync(tmpDir)) {
-      try {
-        const w = watch(tmpDir, { recursive: true }, (_, fn) => {
-          if (typeof fn === 'string' && (fn.endsWith('.jsonl') || fn.endsWith('.json'))) this.scheduleScan();
-        });
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {}
-    }
-    const pollMs = this.watchers.length > 0 ? 10_000 : 4000;
-    this.timer = setInterval(() => {
-      this.scanGuarded({ maxRecentFiles: 20 });
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -288,10 +301,12 @@ export class GeminiCliAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) clearInterval(this.timer);
     if (this.backfillTimer) clearTimeout(this.backfillTimer);
     if (this.pending) clearTimeout(this.pending);
     this.timer = null;
+    this._pollMs = null;
     this.backfillTimer = null;
     this.pending = null;
   }

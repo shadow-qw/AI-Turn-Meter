@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { ClineAdapter } from '../packages/daemon/src/adapters/cline.mjs';
+import { CodexAdapter } from '../packages/daemon/src/adapters/codex.mjs';
+import { GeminiCliAdapter } from '../packages/daemon/src/adapters/gemini-cli.mjs';
+import {
+  MISSING_ROOT_POLL_MS,
+  WATCHED_POLL_MS,
+  resolveAdapterPollMs,
+} from '../packages/daemon/src/adapters/poll-policy.mjs';
 import { CdpInlineInjector } from '../packages/daemon/src/cdp-injector.mjs';
 import { createKeychainStore } from '../packages/daemon/src/keychain.mjs';
 import { createMeterServer } from '../packages/daemon/src/server.mjs';
@@ -253,4 +261,65 @@ test('CdpInlineInjector applies adaptive idle backoff when 0 targets exist and r
   // Force push clears backoff immediately.
   await injector.pushTool(injector.specs[0], { force: true });
   assert.equal(findCalls, 3);
+});
+
+test('resolveAdapterPollMs distinguishes watched, fallback, and missing root directories', () => {
+  assert.equal(resolveAdapterPollMs({ watcherCount: 1, existingRootCount: 1, fallbackMs: 2000 }), WATCHED_POLL_MS);
+  assert.equal(resolveAdapterPollMs({ watcherCount: 0, existingRootCount: 1, fallbackMs: 2000 }), 2000);
+  assert.equal(resolveAdapterPollMs({ watcherCount: 0, existingRootCount: 1, fallbackMs: 4000 }), 4000);
+  assert.equal(resolveAdapterPollMs({ watcherCount: 0, existingRootCount: 0, fallbackMs: 2000 }), MISSING_ROOT_POLL_MS);
+});
+
+test('missing-root adapters poll at 30s, auto-attach watcher when root appears, and clean up on stop', () => {
+  const base = mkdtempSync(join(tmpdir(), 'atm-missing-roots-'));
+  const store = new TurnStore(':memory:');
+  const geminiRoot = join(base, 'gemini');
+  const clineRoot = join(base, 'cline-storage');
+  const codexRoot = join(base, 'codex-sessions');
+
+  const gemini = new GeminiCliAdapter({ store, geminiRoot });
+  const cline = new ClineAdapter({ store, storageRoots: [{ dir: clineRoot, host: 'cline' }] });
+  const codex = new CodexAdapter({ store, sessionsDir: codexRoot, archivedDir: null });
+
+  try {
+    gemini.start();
+    cline.start();
+    codex.start();
+
+    assert.equal(gemini.watchers.length, 0);
+    assert.equal(gemini._pollMs, 30_000);
+    assert.equal(cline.watchers.length, 0);
+    assert.equal(cline._pollMs, 30_000);
+    assert.equal(codex.watchers.length, 0);
+    assert.equal(codex._pollMs, 30_000);
+
+    mkdirSync(join(geminiRoot, 'tmp'), { recursive: true });
+    mkdirSync(clineRoot, { recursive: true });
+    mkdirSync(codexRoot, { recursive: true });
+    assert.ok(existsSync(clineRoot));
+
+    gemini._syncWatchersAndTimer();
+    cline._syncWatchersAndTimer();
+    codex._syncWatchersAndTimer();
+
+    assert.equal(gemini.watchers.length, 1);
+    assert.equal(gemini._pollMs, 10_000);
+    assert.equal(cline.watchers.length, 1);
+    assert.equal(cline._pollMs, 10_000);
+    assert.equal(codex.watchers.length, 1);
+    assert.equal(codex._pollMs, 10_000);
+  } finally {
+    gemini.stop();
+    cline.stop();
+    codex.stop();
+    assert.equal(gemini.watchers.length, 0);
+    assert.equal(gemini._pollMs, null);
+    assert.equal(gemini._watchedDirs.size, 0);
+    assert.equal(cline.watchers.length, 0);
+    assert.equal(cline._pollMs, null);
+    assert.equal(codex.watchers.length, 0);
+    assert.equal(codex._pollMs, null);
+    store.close();
+    rmSync(base, { recursive: true, force: true });
+  }
 });

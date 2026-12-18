@@ -319,13 +319,9 @@ private struct GeneralAdvancedSettingsSection: View {
   @State private var userEditedFees: Bool = false
   @State private var userEditedToolBudgets: Bool = false
 
-  private let roiTools: [(String, String)] = [
-    ("codex", "Codex"),
-    ("claude", "Claude"),
-    ("cursor", "Cursor"),
-    ("antigravity", "Antigravity"),
-    ("devin", "Devin"),
-  ]
+  private var configurableTools: [(String, String)] {
+    ProviderOrder.defaultBuiltIn.map { ($0, vm.toolShortTitle(for: $0)) }
+  }
 
   private func syncFromVm(force: Bool = false) {
     if !loaded || (force && !userEditedAlerts) {
@@ -337,7 +333,7 @@ private struct GeneralAdvancedSettingsSection: View {
       monthlyBudgetText = vm.costBudgetMonthlyUsd > 0 ? String(vm.costBudgetMonthlyUsd) : ""
     }
     if !loaded || (force && !userEditedFees) {
-      for (k, _) in roiTools {
+      for (k, _) in configurableTools {
         if let f = vm.planFeesUsd[k], f > 0 {
           feeTexts[k] = String(f)
         } else if force {
@@ -346,7 +342,7 @@ private struct GeneralAdvancedSettingsSection: View {
       }
     }
     if !loaded || (force && !userEditedToolBudgets) {
-      for (k, _) in roiTools {
+      for (k, _) in configurableTools {
         if let tb = vm.toolBudgetsConfig[k] {
           toolBudgetTexts[k] = (
             daily: tb.dailyUsd.map { $0 > 0 ? String($0) : "" } ?? "",
@@ -525,23 +521,23 @@ private struct GeneralAdvancedSettingsSection: View {
             Spacer()
             Button("保存月费") {
               userEditedFees = false
-              var out: [String: Double] = [:]
-              for (k, _) in roiTools {
-                if let val = Double((feeTexts[k] ?? "").trimmingCharacters(in: .whitespaces)), val > 0 {
-                  out[k] = val
-                }
-              }
+              let out = BudgetConfigMerge.mergePlanFees(
+                existing: vm.planFeesUsd,
+                editedTexts: feeTexts,
+                managedKeys: configurableTools.map(\.0)
+              )
               vm.savePlanFees(out)
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
           }
-          HStack(spacing: 8) {
-            ForEach(roiTools, id: \.0) { k, title in
+          LazyVGrid(columns: [GridItem(.adaptive(minimum: 95), spacing: 8)], alignment: .leading, spacing: 8) {
+            ForEach(configurableTools, id: \.0) { k, title in
               VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                   .font(.system(size: 10.5))
                   .foregroundColor(.secondary)
+                  .lineLimit(1)
                 TextField("0", text: Binding(
                   get: { feeTexts[k] ?? "" },
                   set: { feeTexts[k] = $0; userEditedFees = true }
@@ -564,33 +560,24 @@ private struct GeneralAdvancedSettingsSection: View {
             Spacer()
             Button("保存工具预算") {
               userEditedToolBudgets = false
-              var out: [String: ToolBudgetConfig] = [:]
-              for (k, _) in roiTools {
-                let row = toolBudgetTexts[k] ?? ("", "", "")
-                let d = Double(row.daily.trimmingCharacters(in: .whitespaces))
-                let w = Double(row.weekly.trimmingCharacters(in: .whitespaces))
-                let m = Double(row.monthly.trimmingCharacters(in: .whitespaces))
-                let cfg = ToolBudgetConfig(
-                  dailyUsd: (d ?? 0) > 0 ? d : nil,
-                  weeklyUsd: (w ?? 0) > 0 ? w : nil,
-                  monthlyUsd: (m ?? 0) > 0 ? m : nil
-                )
-                if cfg.dailyUsd != nil || cfg.weeklyUsd != nil || cfg.monthlyUsd != nil {
-                  out[k] = cfg
-                }
-              }
+              let out = BudgetConfigMerge.mergeToolBudgets(
+                existing: vm.toolBudgetsConfig,
+                editedTexts: toolBudgetTexts,
+                managedKeys: configurableTools.map(\.0)
+              )
               vm.saveToolBudgets(out)
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
           }
           VStack(spacing: 6) {
-            ForEach(roiTools, id: \.0) { k, title in
+            ForEach(configurableTools, id: \.0) { k, title in
               let snap = vm.usageData?.costBudgets?.byTool?[k]
               HStack(spacing: 8) {
                 Text(title)
                   .font(.system(size: 11, weight: .medium))
-                  .frame(width: 72, alignment: .leading)
+                  .frame(width: 82, alignment: .leading)
+                  .lineLimit(1)
                 TextField("日 $", text: Binding(
                   get: { toolBudgetTexts[k]?.daily ?? "" },
                   set: { val in

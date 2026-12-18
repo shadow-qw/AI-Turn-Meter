@@ -7,6 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { accumulateUsageBucket, finalizeUsageBuckets } from '../pricing.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 const execFileAsync = promisify(execFile);
 const MIN_STREAMING_SEC = 0.15;
@@ -1121,6 +1122,8 @@ export class AntigravityAdapter {
     this.fileMtimes = new Map();
     this.pendingOpenFiles = new Map();
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.timer = null;
     this.backfillTimer = null;
     this.pending = null;
@@ -1318,6 +1321,32 @@ export class AntigravityAdapter {
     }
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: ['antigravity', 'antigravity-ide', 'antigravity-cli'].map((sub) => join(this.geminiRoot, sub, 'brain')),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 2000,
+      createWatcher: (brainDir) =>
+        watch(brainDir, { recursive: true }, (_, fn) => {
+          if (typeof fn === 'string' && fn.endsWith('transcript.jsonl')) {
+            this.scheduleScan();
+          }
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scan({ maxRecentFiles: 8 }).catch(() => {});
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   async start() {
     this._stopped = false;
     await this.scan({ maxRecentFiles: 12 }).catch(() => {});
@@ -1334,26 +1363,7 @@ export class AntigravityAdapter {
     };
     this.backfillTimer = setTimeout(runBackfill, 300);
     this.backfillTimer.unref?.();
-    for (const sub of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
-      const brainDir = join(this.geminiRoot, sub, 'brain');
-      if (!existsSync(brainDir)) continue;
-      try {
-        const w = watch(brainDir, { recursive: true }, (_, fn) => {
-          if (typeof fn === 'string' && fn.endsWith('transcript.jsonl')) {
-            this.scheduleScan();
-          }
-        });
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {
-        // Poll covers fallback
-      }
-    }
-    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
-    this.timer = setInterval(() => {
-      this.scan({ maxRecentFiles: 8 }).catch(() => {});
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -1374,10 +1384,12 @@ export class AntigravityAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this._pollMs = null;
     if (this.backfillTimer) {
       clearTimeout(this.backfillTimer);
       this.backfillTimer = null;

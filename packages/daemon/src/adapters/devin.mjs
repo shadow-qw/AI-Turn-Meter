@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizePreviewText } from '../format.mjs';
 import { accumulateUsageBucket, finalizeUsageBuckets } from '../pricing.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 function parseIsoMs(ts) {
   if (typeof ts !== 'string' || !ts.trim()) return null;
@@ -583,6 +584,8 @@ export class DevinAdapter {
     this.dbPath = join(devinRoot, 'sessions.db');
     this.isEnabled = isEnabled;
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.timer = null;
     this.backfillTimer = null;
     this.pending = null;
@@ -684,6 +687,30 @@ export class DevinAdapter {
     }
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: [this.devinRoot].filter(Boolean),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 2500,
+      createWatcher: (dir) =>
+        watch(dir, { recursive: false }, (_, fn) => {
+          if (typeof fn === 'string' && fn.startsWith('sessions.db')) this.scheduleScan();
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scan({ maxRecentSessions: 20 }).catch(() => {});
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   async start() {
     this._stopped = false;
     await this.scan({ maxRecentSessions: 20 }).catch(() => {});
@@ -693,18 +720,7 @@ export class DevinAdapter {
       if (!this._stopped) this.scan({ maxRecentSessions: Infinity }).catch(() => {});
     }, 300);
     this.backfillTimer.unref?.();
-    try {
-      const w = watch(this.devinRoot, { recursive: false }, (_, fn) => {
-        if (typeof fn === 'string' && fn.startsWith('sessions.db')) this.scheduleScan();
-      });
-      w.on('error', () => {});
-      this.watchers.push(w);
-    } catch {}
-    const pollMs = this.watchers.length > 0 ? 10_000 : 2500;
-    this.timer = setInterval(() => {
-      this.scan({ maxRecentSessions: 20 }).catch(() => {});
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -725,10 +741,12 @@ export class DevinAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) clearInterval(this.timer);
     if (this.backfillTimer) clearTimeout(this.backfillTimer);
     if (this.pending) clearTimeout(this.pending);
     this.timer = null;
+    this._pollMs = null;
     this.backfillTimer = null;
     this.pending = null;
   }

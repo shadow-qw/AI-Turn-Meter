@@ -3,6 +3,7 @@ import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { forEachFileLine } from '../zstd.mjs';
 import { accumulateUsageBucket, finalizeUsageBuckets, normalizeServiceTier } from '../pricing.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 const CODEX_OPENAI_MODEL_RE = /^(?:openai\/)?(?:gpt-|o1|o3|o4|codex-|chatgpt-)/i;
 const OPEN_TURN_FLUSH_MS = 120_000;
@@ -788,6 +789,8 @@ export class CodexAdapter {
     this.fileMtimes = new Map();
     this.pendingOpenFiles = new Map();
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.timer = null;
     this.backfillTimer = null;
     this.pending = null;
@@ -1026,6 +1029,30 @@ export class CodexAdapter {
     }
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: [this.sessionsDir, this.archivedDir].filter(Boolean),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 2000,
+      createWatcher: (dir) =>
+        watch(dir, { recursive: true }, () => {
+          this.scheduleScan();
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scan({ maxRecentFiles: 12 }).catch(() => {});
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   start() {
     this._stopped = false;
     const resetPending = Boolean(this.store.getCodexIngestResetPending?.());
@@ -1051,22 +1078,7 @@ export class CodexAdapter {
       this.backfillTimer = setTimeout(runBackfill, 150);
       this.backfillTimer.unref?.();
     }
-    for (const dir of [this.sessionsDir, this.archivedDir].filter(Boolean)) {
-      try {
-        const w = watch(dir, { recursive: true }, () => {
-          this.scheduleScan();
-        });
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {
-        // Directory may not exist yet; poll fallback covers it
-      }
-    }
-    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
-    this.timer = setInterval(() => {
-      if (!this._stopped) this.scan({ maxRecentFiles: 12 }).catch(() => {});
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -1087,10 +1099,12 @@ export class CodexAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this._pollMs = null;
     if (this.backfillTimer) {
       clearTimeout(this.backfillTimer);
       this.backfillTimer = null;

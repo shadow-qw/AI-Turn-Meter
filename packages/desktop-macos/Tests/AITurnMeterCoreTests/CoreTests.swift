@@ -1683,4 +1683,54 @@ struct AITurnMeterCoreTests {
     #expect(decodedConfig.toolBudgets?["codex"]?.monthlyUsd == 120.0)
     #expect(decodedConfig.toolBudgets?["codex"]?.dailyUsd == nil)
   }
+
+  @Test("BudgetConfigMerge supports all 9 built-in tools, clears empty managed entries, and preserves external keys")
+  func budgetConfigMergePreservesUnmanagedKeys() {
+    let managed = ProviderOrder.defaultBuiltIn
+    #expect(managed.count == 9)
+    #expect(managed.contains("codebuddy"))
+    #expect(managed.contains("opencode"))
+    #expect(managed.contains("gemini-cli"))
+    #expect(managed.contains("cline"))
+
+    let existingFees: [String: Double] = [
+      "codex": 200,
+      "opencode": 15,
+      "openrouter": 50,
+    ]
+    let mergedFees = BudgetConfigMerge.mergePlanFees(
+      existing: existingFees,
+      editedTexts: [
+        "codex": "20",
+        "opencode": "",
+        "gemini-cli": " 12.5 ",
+        "cline": "0",
+      ],
+      managedKeys: managed
+    )
+    #expect(mergedFees["codex"] == 20)
+    #expect(mergedFees["gemini-cli"] == 12.5)
+    #expect(mergedFees["opencode"] == nil)
+    #expect(mergedFees["cline"] == nil)
+    #expect(mergedFees["openrouter"] == 50)
+
+    let existingBudgets: [String: ToolBudgetConfig] = [
+      "claude": ToolBudgetConfig(dailyUsd: 5, weeklyUsd: 20, monthlyUsd: 80),
+      "opencode": ToolBudgetConfig(monthlyUsd: 30),
+      "openrouter": ToolBudgetConfig(dailyUsd: 10, monthlyUsd: 100),
+    ]
+    let mergedBudgets = BudgetConfigMerge.mergeToolBudgets(
+      existing: existingBudgets,
+      editedTexts: [
+        "claude": (daily: "", weekly: "25", monthly: ""),
+        "opencode": (daily: "", weekly: "", monthly: ""),
+        "cline": (daily: "2.5", weekly: "", monthly: "40"),
+      ],
+      managedKeys: managed
+    )
+    #expect(mergedBudgets["claude"] == ToolBudgetConfig(dailyUsd: nil, weeklyUsd: 25, monthlyUsd: nil))
+    #expect(mergedBudgets["opencode"] == nil)
+    #expect(mergedBudgets["cline"] == ToolBudgetConfig(dailyUsd: 2.5, weeklyUsd: nil, monthlyUsd: 40))
+    #expect(mergedBudgets["openrouter"] == ToolBudgetConfig(dailyUsd: 10, weeklyUsd: nil, monthlyUsd: 100))
+  }
 }

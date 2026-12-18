@@ -989,6 +989,59 @@ public struct ToolBudgetConfig: Codable, Equatable, Sendable {
   }
 }
 
+public enum BudgetConfigMerge {
+  public static func mergePlanFees(
+    existing: [String: Double],
+    editedTexts: [String: String],
+    managedKeys: [String]
+  ) -> [String: Double] {
+    let managed = Set(managedKeys)
+    var out: [String: Double] = [:]
+    for (k, v) in existing where !managed.contains(k) && v.isFinite && v > 0 {
+      out[k] = v
+    }
+    for k in managedKeys {
+      let trimmed = (editedTexts[k] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if let val = Double(trimmed), val.isFinite, val > 0 {
+        out[k] = val
+      }
+    }
+    return out
+  }
+
+  public static func mergeToolBudgets(
+    existing: [String: ToolBudgetConfig],
+    editedTexts: [String: (daily: String, weekly: String, monthly: String)],
+    managedKeys: [String]
+  ) -> [String: ToolBudgetConfig] {
+    let managed = Set(managedKeys)
+    var out: [String: ToolBudgetConfig] = [:]
+    for (k, tb) in existing where !managed.contains(k) {
+      let d = (tb.dailyUsd ?? 0) > 0 ? tb.dailyUsd : nil
+      let w = (tb.weeklyUsd ?? 0) > 0 ? tb.weeklyUsd : nil
+      let m = (tb.monthlyUsd ?? 0) > 0 ? tb.monthlyUsd : nil
+      if d != nil || w != nil || m != nil {
+        out[k] = ToolBudgetConfig(dailyUsd: d, weeklyUsd: w, monthlyUsd: m)
+      }
+    }
+    for k in managedKeys {
+      let row = editedTexts[k] ?? ("", "", "")
+      let d = Double(row.daily.trimmingCharacters(in: .whitespacesAndNewlines))
+      let w = Double(row.weekly.trimmingCharacters(in: .whitespacesAndNewlines))
+      let m = Double(row.monthly.trimmingCharacters(in: .whitespacesAndNewlines))
+      let cfg = ToolBudgetConfig(
+        dailyUsd: (d ?? 0) > 0 ? d : nil,
+        weeklyUsd: (w ?? 0) > 0 ? w : nil,
+        monthlyUsd: (m ?? 0) > 0 ? m : nil
+      )
+      if cfg.dailyUsd != nil || cfg.weeklyUsd != nil || cfg.monthlyUsd != nil {
+        out[k] = cfg
+      }
+    }
+    return out
+  }
+}
+
 public struct MeterConfigPayload: Decodable {
   public let enabled: Bool
   public let tools: [String: Bool]

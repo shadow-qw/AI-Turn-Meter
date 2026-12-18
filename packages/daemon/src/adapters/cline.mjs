@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs'
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { normalizePreviewText } from '../format.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 const EXTENSION_HOSTS = [
   ['saoudrizwan.claude-dev', 'cline'],
@@ -94,6 +95,8 @@ export class ClineAdapter {
       : defaultClineStorageRoots();
     this.isEnabled = isEnabled;
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.fileMtimes = new Map();
     this.timer = null;
     this.backfillTimer = null;
@@ -208,6 +211,30 @@ export class ClineAdapter {
     });
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: this.roots.map((r) => r.dir).filter(Boolean),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 4000,
+      createWatcher: (dir) =>
+        watch(dir, { recursive: true }, (_, fn) => {
+          if (typeof fn === 'string' && fn.endsWith('ui_messages.json')) this.scheduleScan();
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scanGuarded({ maxRecentFiles: 20 });
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   start() {
     this._stopped = false;
     this.scanGuarded({ maxRecentFiles: 20 });
@@ -217,21 +244,7 @@ export class ClineAdapter {
     }, 500);
     this.backfillTimer.unref?.();
 
-    for (const { dir } of this.roots) {
-      if (!dir || !existsSync(dir)) continue;
-      try {
-        const w = watch(dir, { recursive: true }, (_, fn) => {
-          if (typeof fn === 'string' && fn.endsWith('ui_messages.json')) this.scheduleScan();
-        });
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {}
-    }
-    const pollMs = this.watchers.length > 0 ? 10_000 : 4000;
-    this.timer = setInterval(() => {
-      this.scanGuarded({ maxRecentFiles: 20 });
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -252,10 +265,12 @@ export class ClineAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) clearInterval(this.timer);
     if (this.backfillTimer) clearTimeout(this.backfillTimer);
     if (this.pending) clearTimeout(this.pending);
     this.timer = null;
+    this._pollMs = null;
     this.backfillTimer = null;
     this.pending = null;
   }

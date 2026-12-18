@@ -8,6 +8,7 @@ import {
   normalizeInferenceGeo,
   normalizeServiceTier,
 } from '../pricing.mjs';
+import { syncAdapterWatchers } from './poll-policy.mjs';
 
 function parseTimestampMs(ts) {
   if (typeof ts === 'number' && Number.isFinite(ts)) {
@@ -1338,6 +1339,8 @@ export class ClaudeCodeAdapter {
     this.stalledFiles = new Map();
     this._inPendingResetPass = false;
     this.watchers = [];
+    this._watchedDirs = new Set();
+    this._pollMs = null;
     this.timer = null;
     this.backfillTimer = null;
     this.pending = null;
@@ -1654,6 +1657,32 @@ export class ClaudeCodeAdapter {
     return changed;
   }
 
+  _syncWatchersAndTimer() {
+    if (this._stopped) return;
+    const next = syncAdapterWatchers({
+      dirs: this.roots.map((r) => r.projectsDir).filter(Boolean),
+      watchedDirs: this._watchedDirs,
+      watchers: this.watchers,
+      fallbackMs: 2000,
+      createWatcher: (dir) =>
+        watch(dir, { recursive: true }, (_, fn) => {
+          if (!fn || (typeof fn === 'string' && fn.endsWith('.jsonl'))) {
+            this.scheduleScan();
+          }
+        }),
+    });
+    if (!this.timer || this._pollMs !== next.pollMs) {
+      if (this.timer) clearInterval(this.timer);
+      this._pollMs = next.pollMs;
+      this.timer = setInterval(() => {
+        if (this._stopped) return;
+        this._syncWatchersAndTimer();
+        this.scanGuarded({ maxRecentFiles: 12 });
+      }, next.pollMs);
+      this.timer.unref?.();
+    }
+  }
+
   start() {
     this._stopped = false;
     this.scanGuarded({ maxRecentFiles: this.store.ingestResetPending ? Infinity : 24 });
@@ -1664,26 +1693,7 @@ export class ClaudeCodeAdapter {
     }, 200);
     this.backfillTimer.unref?.();
 
-    for (const root of this.roots) {
-      if (!existsSync(root.projectsDir)) continue;
-      try {
-        const w = watch(root.projectsDir, { recursive: true }, (_, fn) => {
-          if (!fn || (typeof fn === 'string' && fn.endsWith('.jsonl'))) {
-            this.scheduleScan();
-          }
-        });
-        w.on('error', () => {});
-        this.watchers.push(w);
-      } catch {
-        // Poll fallback covers missing/unwatchable directory
-      }
-    }
-
-    const pollMs = this.watchers.length > 0 ? 10_000 : 2000;
-    this.timer = setInterval(() => {
-      if (!this._stopped) this.scanGuarded({ maxRecentFiles: 12 });
-    }, pollMs);
-    this.timer.unref?.();
+    this._syncWatchersAndTimer();
   }
 
   scheduleScan() {
@@ -1700,10 +1710,12 @@ export class ClaudeCodeAdapter {
     this._stopped = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
+    this._watchedDirs.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this._pollMs = null;
     if (this.backfillTimer) {
       clearTimeout(this.backfillTimer);
       this.backfillTimer = null;
