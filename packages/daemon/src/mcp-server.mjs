@@ -276,7 +276,7 @@ export function createDefaultMcpClient({ port = DEFAULT_DAEMON_PORT, token = nul
   };
 }
 
-export async function handleMcpMessage(msg, { client, version = '0.3.2' } = {}) {
+export async function handleMcpMessage(msg, { client, version = '0.3.3' } = {}) {
   if (!msg || typeof msg !== 'object') return null;
   const id = msg.id !== undefined ? msg.id : null;
   const method = msg.method;
@@ -358,7 +358,7 @@ export async function handleMcpMessage(msg, { client, version = '0.3.2' } = {}) 
 
 export async function runMcpServer({
   port = DEFAULT_DAEMON_PORT,
-  version = '0.3.2',
+  version = '0.3.3',
   input = process.stdin,
   output = process.stdout,
   client = null,

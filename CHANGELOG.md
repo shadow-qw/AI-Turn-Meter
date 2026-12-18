@@ -2,6 +2,20 @@
 
 本文件记录 Wick（原名 AI Turn Meter）的功能演进与问题修复。完整发布包与各版本归档也可查看 [GitHub Releases](https://github.com/shadow-qw/wick/releases)。
 
+## [0.3.3] - 2026-12-18
+
+### 新增
+- **只读 MCP Server 扩展至 10 工具**：在原有 5 个工具基础上新增 `get_recent_sessions`、`get_session_timeline`、`get_analytics`、`get_quota_history` 与 `get_pricing_overview`，覆盖会话聚合、逐轮时间轴诊断、活跃编码分布、配额燃尽历史与未定价模型查询。
+- **轻量 `statusline` 链路**：新增只读 `GET /v1/statusline` 端点与离线 `daily_rollup` 快读路径（`readStatuslineFastOffline`），显著降低 CLI `wick statusline` 终端查询延迟与内存开销。
+- **桌面端会话列表、分工具预算与未定价诊断**：
+  - 「最近记录」页签支持「**轮次 / 会话**」双视图切换，可直接展开会话卡片查看逐轮时间轴（含隐私模式脱敏）。
+  - 「设置 → 通用」支持全部 9 款内置工具的订阅月费与按工具日/周/月成本预算（保存时保留外部插件独立配置），并新增可折叠未定价模型清单与 `custom-pricing.json` 模板一键复制按钮。
+
+### 优化与修复
+- **安全与稳定性加固**：加固外部数据源插件的 Worker 沙箱与 RPC 校验；支持异步 Keychain 写入与写穿缓存；隔离多账号 Claude 配额缓存与 429 限流状态；静默时段告警改为延后补发而非静默丢弃。
+- **SQLite 与守护进程性能优化**：补充高频查询复合索引与 `daily_rollup` 更新 `WHEN` 守卫以减少无意义触发；无目标 CDP 轮询采用自适应退避；为目录尚未存在的未安装适配器引入 `poll-policy.mjs`（30 秒低频探测并在目录出现后自动挂载 `fs.watch`）。
+- **核心架构模块化拆分**：引入统一工具注册表 `tools.mjs`；将 `store.mjs`、`server.mjs` HTTP 路由组以及桌面端 `MeterViewModel` / `SettingsPanesView` 按职责拆分为清晰子模块与独立视图文件。
+
 ## [0.3.2] - 2026-12-17
 
 ### 变更与新增
