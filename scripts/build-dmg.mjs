@@ -200,13 +200,41 @@ function findStandaloneNode() {
   );
 }
 
-function generateAppIcon(iconsetDir, icnsOut) {
+export function generateAppIcon(iconsetDir, icnsOut) {
   mkdirSync(iconsetDir, { recursive: true });
   const swiftScript = join(dirname(icnsOut), 'gen-icon.swift');
   const scriptSrc = `
 import AppKit
 import CoreGraphics
 import Foundation
+
+func makeFlamePath(cx: CGFloat, baseY: CGFloat, tipY: CGFloat, halfW: CGFloat) -> CGMutablePath {
+  let h = tipY - baseY
+  let p = CGMutablePath()
+  p.move(to: CGPoint(x: cx, y: baseY))
+  p.addCurve(
+    to: CGPoint(x: cx + halfW, y: baseY + h * 0.34),
+    control1: CGPoint(x: cx + halfW * 0.62, y: baseY),
+    control2: CGPoint(x: cx + halfW, y: baseY + h * 0.14)
+  )
+  p.addCurve(
+    to: CGPoint(x: cx, y: tipY),
+    control1: CGPoint(x: cx + halfW, y: baseY + h * 0.60),
+    control2: CGPoint(x: cx + halfW * 0.28, y: baseY + h * 0.80)
+  )
+  p.addCurve(
+    to: CGPoint(x: cx - halfW, y: baseY + h * 0.34),
+    control1: CGPoint(x: cx - halfW * 0.28, y: baseY + h * 0.80),
+    control2: CGPoint(x: cx - halfW, y: baseY + h * 0.60)
+  )
+  p.addCurve(
+    to: CGPoint(x: cx, y: baseY),
+    control1: CGPoint(x: cx - halfW, y: baseY + h * 0.14),
+    control2: CGPoint(x: cx - halfW * 0.62, y: baseY)
+  )
+  p.closeSubpath()
+  return p
+}
 
 let iconset = CommandLine.arguments[1]
 let sizes: [(String, Int)] = [
@@ -233,56 +261,258 @@ for (name, px) in sizes {
   let nsCtx = NSGraphicsContext(bitmapImageRep: rep)
   NSGraphicsContext.current = nsCtx
   let ctx = nsCtx!.cgContext
+  let cs = CGColorSpaceCreateDeviceRGB()
 
-  let inset = s * 0.06
+  // 1) Apple HIG squircle frame & soft drop shadow
+  let inset = s * 0.095
   let box = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-  let path = CGPath(roundedRect: box, cornerWidth: s * 0.22, cornerHeight: s * 0.22, transform: nil)
-  ctx.addPath(path)
+  let w = box.width
+  let h = box.height
+  let cx = box.midX
+  let corner = w * 0.225
+  let squircle = CGPath(roundedRect: box, cornerWidth: corner, cornerHeight: corner, transform: nil)
+
+  ctx.saveGState()
+  ctx.setShadow(
+    offset: CGSize(width: 0, height: -s * 0.018),
+    blur: s * 0.030,
+    color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.34)
+  )
+  ctx.setFillColor(CGColor(red: 0.06, green: 0.06, blue: 0.08, alpha: 1.0))
+  ctx.addPath(squircle)
+  ctx.fillPath()
+  ctx.restoreGState()
+
+  // 2) Obsidian base gradient + warm candlelight ambient halos
+  ctx.saveGState()
+  ctx.addPath(squircle)
   ctx.clip()
 
-  let cs = CGColorSpaceCreateDeviceRGB()
-  let grad = CGGradient(
+  let bgGrad = CGGradient(
     colorsSpace: cs,
     colors: [
-      CGColor(red: 0.09, green: 0.12, blue: 0.19, alpha: 1.0),
-      CGColor(red: 0.15, green: 0.21, blue: 0.34, alpha: 1.0),
+      CGColor(red: 0.118, green: 0.114, blue: 0.148, alpha: 1.0),
+      CGColor(red: 0.055, green: 0.055, blue: 0.076, alpha: 1.0),
     ] as CFArray,
     locations: [0.0, 1.0]
   )!
-  ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: s), end: CGPoint(x: s, y: 0), options: [])
+  ctx.drawLinearGradient(bgGrad, start: CGPoint(x: cx, y: box.maxY), end: CGPoint(x: cx, y: box.minY), options: [])
 
-  ctx.resetClip()
-  ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
-  ctx.setLineWidth(max(1.0, s * 0.015))
-  ctx.addPath(path)
-  ctx.strokePath()
+  let haloCenter = CGPoint(x: cx, y: box.minY + h * 0.65)
+  let mainHalo = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 1.00, green: 0.68, blue: 0.22, alpha: 0.34),
+      CGColor(red: 0.95, green: 0.44, blue: 0.12, alpha: 0.14),
+      CGColor(red: 0.95, green: 0.44, blue: 0.12, alpha: 0.0),
+    ] as CFArray,
+    locations: [0.0, 0.40, 1.0]
+  )!
+  ctx.drawRadialGradient(mainHalo, startCenter: haloCenter, startRadius: 0, endCenter: haloCenter, endRadius: w * 0.62, options: [])
 
-  // Clean speedometer / pulse arc
-  let cx = s * 0.5
-  let cy = s * 0.48
-  let r = s * 0.27
+  let crownGlowCenter = CGPoint(x: cx, y: box.minY + h * 0.47)
+  let crownHalo = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 1.00, green: 0.78, blue: 0.40, alpha: 0.16),
+      CGColor(red: 1.00, green: 0.78, blue: 0.40, alpha: 0.0),
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )!
+  ctx.drawRadialGradient(crownHalo, startCenter: crownGlowCenter, startRadius: 0, endCenter: crownGlowCenter, endRadius: w * 0.34, options: [])
+
+  // 3) Sculpted ivory candle pillar (flat top meeting crown ellipse seamlessly, rounded bottom)
+  let candleW = w * 0.31
+  let candleBottom = box.minY + h * 0.125
+  let crownH = candleW * 0.21
+  let crownCenterY = box.minY + h * 0.445
+  let candleLeft = cx - candleW * 0.5
+  let candleRight = cx + candleW * 0.5
+  let bottomR = candleW * 0.14
+  let candlePath = CGMutablePath()
+  candlePath.move(to: CGPoint(x: candleLeft, y: crownCenterY))
+  candlePath.addLine(to: CGPoint(x: candleRight, y: crownCenterY))
+  candlePath.addLine(to: CGPoint(x: candleRight, y: candleBottom + bottomR))
+  candlePath.addQuadCurve(to: CGPoint(x: candleRight - bottomR, y: candleBottom), control: CGPoint(x: candleRight, y: candleBottom))
+  candlePath.addLine(to: CGPoint(x: candleLeft + bottomR, y: candleBottom))
+  candlePath.addQuadCurve(to: CGPoint(x: candleLeft, y: candleBottom + bottomR), control: CGPoint(x: candleLeft, y: candleBottom))
+  candlePath.closeSubpath()
+  let candleRect = CGRect(x: candleLeft, y: candleBottom, width: candleW, height: crownCenterY - candleBottom)
+  let candleH = candleRect.height
+  let candleTop = crownCenterY + crownH * 0.5
+
+  ctx.saveGState()
+  ctx.addPath(candlePath)
+  ctx.clip()
+
+  let waxGrad = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 0.79, green: 0.76, blue: 0.71, alpha: 1.0),
+      CGColor(red: 0.97, green: 0.95, blue: 0.91, alpha: 1.0),
+      CGColor(red: 0.89, green: 0.86, blue: 0.80, alpha: 1.0),
+      CGColor(red: 0.66, green: 0.62, blue: 0.57, alpha: 1.0),
+    ] as CFArray,
+    locations: [0.0, 0.30, 0.70, 1.0]
+  )!
+  ctx.drawLinearGradient(
+    waxGrad,
+    start: CGPoint(x: candleRect.minX, y: candleRect.midY),
+    end: CGPoint(x: candleRect.maxX, y: candleRect.midY),
+    options: []
+  )
+
+  let topGlowGrad = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 1.00, green: 0.74, blue: 0.32, alpha: 0.38),
+      CGColor(red: 1.00, green: 0.74, blue: 0.32, alpha: 0.0),
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )!
+  ctx.drawLinearGradient(
+    topGlowGrad,
+    start: CGPoint(x: cx, y: crownCenterY),
+    end: CGPoint(x: cx, y: crownCenterY - candleH * 0.50),
+    options: []
+  )
+
+  // Subtle burndown gauge ticks on larger sizes
+  if px >= 64 {
+    ctx.setStrokeColor(CGColor(red: 0.30, green: 0.27, blue: 0.24, alpha: 0.34))
+    ctx.setLineCap(.round)
+    ctx.setLineWidth(max(1.2, w * 0.015))
+    let tickRight = candleRect.maxX - candleW * 0.12
+    let tickYs = [
+      candleBottom + candleH * 0.22,
+      candleBottom + candleH * 0.40,
+      candleBottom + candleH * 0.58,
+    ]
+    let tickLens = [candleW * 0.13, candleW * 0.21, candleW * 0.13]
+    for i in 0..<3 {
+      ctx.move(to: CGPoint(x: tickRight - tickLens[i], y: tickYs[i]))
+      ctx.addLine(to: CGPoint(x: tickRight, y: tickYs[i]))
+      ctx.strokePath()
+    }
+  }
+  ctx.restoreGState()
+
+  // Wax crown ellipse aligned seamlessly with cylinder sides
+  let crownRect = CGRect(x: candleLeft, y: crownCenterY - crownH * 0.5, width: candleW, height: crownH)
+  ctx.saveGState()
+  ctx.addEllipse(in: crownRect)
+  ctx.clip()
+  let crownGrad = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 1.00, green: 0.91, blue: 0.72, alpha: 1.0),
+      CGColor(red: 0.94, green: 0.91, blue: 0.85, alpha: 1.0),
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )!
+  ctx.drawRadialGradient(
+    crownGrad,
+    startCenter: CGPoint(x: cx, y: crownCenterY),
+    startRadius: 0,
+    endCenter: CGPoint(x: cx, y: crownCenterY),
+    endRadius: candleW * 0.52,
+    options: []
+  )
+  ctx.restoreGState()
+
+  ctx.setStrokeColor(CGColor(red: 0.35, green: 0.30, blue: 0.26, alpha: 0.18))
+  ctx.setLineWidth(max(0.8, w * 0.009))
+  ctx.strokeEllipse(in: crownRect.insetBy(dx: w * 0.004, dy: w * 0.004))
+
+  // 4) Braided dark wick + glowing ember tip
+  let wickStart = CGPoint(x: cx, y: crownCenterY + crownH * 0.08)
+  let wickCtrl = CGPoint(x: cx - w * 0.012, y: candleTop + h * 0.042)
+  let wickEnd = CGPoint(x: cx + w * 0.008, y: candleTop + h * 0.088)
   ctx.setLineCap(.round)
-  ctx.setLineWidth(max(1.5, s * 0.068))
-  ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.18))
-  ctx.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: .pi * 1.15, endAngle: -.pi * 0.15, clockwise: true)
+  ctx.setLineWidth(max(1.4, w * 0.026))
+  ctx.setStrokeColor(CGColor(red: 0.18, green: 0.14, blue: 0.13, alpha: 1.0))
+  ctx.move(to: wickStart)
+  ctx.addQuadCurve(to: wickEnd, control: wickCtrl)
   ctx.strokePath()
 
-  ctx.setStrokeColor(CGColor(red: 0.36, green: 0.85, blue: 0.98, alpha: 1.0))
-  ctx.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: .pi * 1.15, endAngle: .pi * 0.22, clockwise: true)
+  let emberR = max(1.0, w * 0.017)
+  ctx.setFillColor(CGColor(red: 1.00, green: 0.50, blue: 0.15, alpha: 1.0))
+  ctx.fillEllipse(in: CGRect(x: wickEnd.x - emberR, y: wickEnd.y - emberR, width: emberR * 2, height: emberR * 2))
+
+  // 5) Luminous amber-gold teardrop flame
+  let flameBaseY = candleTop + h * 0.062
+  let flameTipY = box.minY + h * 0.865
+  let flameH = flameTipY - flameBaseY
+  let flameHalfW = w * 0.150
+  let outerFlame = makeFlamePath(cx: cx, baseY: flameBaseY, tipY: flameTipY, halfW: flameHalfW)
+
+  ctx.saveGState()
+  ctx.addPath(outerFlame)
+  ctx.clip()
+
+  let flameGrad = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 0.99, green: 0.36, blue: 0.09, alpha: 1.0),
+      CGColor(red: 1.00, green: 0.67, blue: 0.14, alpha: 1.0),
+      CGColor(red: 1.00, green: 0.88, blue: 0.40, alpha: 1.0),
+      CGColor(red: 1.00, green: 0.97, blue: 0.78, alpha: 1.0),
+    ] as CFArray,
+    locations: [0.0, 0.38, 0.76, 1.0]
+  )!
+  ctx.drawLinearGradient(
+    flameGrad,
+    start: CGPoint(x: cx, y: flameBaseY),
+    end: CGPoint(x: cx, y: flameTipY),
+    options: []
+  )
+
+  let blueCenter = CGPoint(x: cx, y: flameBaseY + flameH * 0.11)
+  let blueSpot = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 0.45, green: 0.65, blue: 1.00, alpha: 0.24),
+      CGColor(red: 0.45, green: 0.65, blue: 1.00, alpha: 0.0),
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )!
+  ctx.drawRadialGradient(blueSpot, startCenter: blueCenter, startRadius: 0, endCenter: blueCenter, endRadius: flameHalfW * 0.72, options: [])
+
+  // Inner bright core teardrop
+  let innerBaseY = flameBaseY + flameH * 0.085
+  let innerTipY = innerBaseY + flameH * 0.56
+  let innerFlame = makeFlamePath(cx: cx, baseY: innerBaseY, tipY: innerTipY, halfW: flameHalfW * 0.50)
+  ctx.saveGState()
+  ctx.addPath(innerFlame)
+  ctx.clip()
+  let innerGrad = CGGradient(
+    colorsSpace: cs,
+    colors: [
+      CGColor(red: 1.00, green: 0.99, blue: 0.94, alpha: 1.0),
+      CGColor(red: 1.00, green: 0.88, blue: 0.46, alpha: 1.0),
+    ] as CFArray,
+    locations: [0.0, 1.0]
+  )!
+  ctx.drawLinearGradient(
+    innerGrad,
+    start: CGPoint(x: cx, y: innerBaseY),
+    end: CGPoint(x: cx, y: innerTipY),
+    options: []
+  )
+  ctx.restoreGState()
+  ctx.restoreGState() // end outer flame clip
+
+  // 6) Crisp inner rim finish inside squircle clip
+  let rimW = max(1.0, s * 0.012)
+  let rimBox = box.insetBy(dx: rimW * 0.5, dy: rimW * 0.5)
+  let rimCorner = max(1.0, corner - rimW * 0.5)
+  let rimPath = CGPath(roundedRect: rimBox, cornerWidth: rimCorner, cornerHeight: rimCorner, transform: nil)
+  ctx.setStrokeColor(CGColor(red: 1.0, green: 0.973, blue: 0.922, alpha: 0.14))
+  ctx.setLineWidth(rimW)
+  ctx.addPath(rimPath)
   ctx.strokePath()
 
-  // Center pulse dot
-  let dotR = s * 0.06
-  ctx.setFillColor(CGColor(red: 0.98, green: 0.99, blue: 1.0, alpha: 0.96))
-  ctx.fillEllipse(in: CGRect(x: cx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2))
-
-  // Needle toward 0.22 pi
-  let ang = CGFloat.pi * 0.22
-  ctx.setLineWidth(max(1.2, s * 0.045))
-  ctx.setStrokeColor(CGColor(red: 0.98, green: 0.99, blue: 1.0, alpha: 0.96))
-  ctx.move(to: CGPoint(x: cx, y: cy))
-  ctx.addLine(to: CGPoint(x: cx + cos(ang) * r * 0.78, y: cy + sin(ang) * r * 0.78))
-  ctx.strokePath()
+  ctx.restoreGState() // end squircle clip
 
   NSGraphicsContext.restoreGraphicsState()
   if let png = rep.representation(using: .png, properties: [:]) {

@@ -29,6 +29,7 @@ import {
   resolveAppPaths,
 } from '../src/apps.mjs';
 import { formatTokens, formatTps } from '../src/format.mjs';
+import { buildDefaultToolFlags, TOOL_KEYS } from '../src/tools.mjs';
 import { AUTH_TOKEN_HEADER, defaultTokenPath, readDaemonToken, readIngestToken } from '../src/auth.mjs';
 
 function cliAuthHeaders() {
@@ -106,43 +107,13 @@ export function parseDaemonPortFlag(flags, fallbackPort = PORT) {
 }
 
 function readLocalPublicConfig() {
-  const toolKeys = [
-    'antigravity',
-    'codex',
-    'claude',
-    'cursor',
-    'codebuddy',
-    'devin',
-    'opencode',
-    'gemini-cli',
-    'cline',
-  ];
+  const toolKeys = TOOL_KEYS;
   const defaultProxy = resolveClaudeProxyConfig({});
   const defaults = {
     enabled: true,
-    tools: {
-      antigravity: true,
-      codex: true,
-      claude: true,
-      cursor: true,
-      codebuddy: true,
-      devin: true,
-      opencode: true,
-      'gemini-cli': true,
-      cline: true,
-    },
+    tools: buildDefaultToolFlags(true),
     inlineEnabled: true,
-    inlineTools: {
-      antigravity: true,
-      codex: true,
-      claude: true,
-      cursor: true,
-      codebuddy: true,
-      devin: true,
-      opencode: true,
-      'gemini-cli': true,
-      cline: true,
-    },
+    inlineTools: buildDefaultToolFlags(true),
     hasCursorCookie: false,
     hasClaudeCookie: false,
     claudeProxyUrl: null,
@@ -193,7 +164,7 @@ function printHelp() {
 
 Usage:
   wick [status]                         查看后台守护进程、CDP 与各客户端最近一轮指标
-  wick providers [import|remove]        管理本地外部数据源插件（列表、导入 .mjs 或移除）
+  wick providers [import|remove|auth]   管理本地外部数据源插件（列表、导入 .mjs、移除或配置凭证）
   wick cost [--days=7]                  查看今日/本周/历史 Token 用量与 API 等效费用估算
   wick search [--q=...]                 检索历史轮次（支持 --tool= --model= --workspace= --from= --to= --limit=）
   wick statusline [--format=]           输出单行终端状态栏（支持 Claude Code stdin JSON 及 --install-claude）
@@ -968,36 +939,62 @@ async function cmdStatusline(flags, jsonMode = false) {
     return;
   }
 
+  const { readStdinJson, readStatuslineFastOffline, renderStatusline } = await import('../src/statusline.mjs');
   const stdinData = await readStdinJson();
   let usage = null;
   let latestTurn = null;
   try {
-    const qs = new URLSearchParams({ days: '1' });
-    const [usageRes, stateRes] = await Promise.all([
-      fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
-        signal: AbortSignal.timeout(1500),
-        headers: cliAuthHeaders(),
-      }),
-      fetch(`http://127.0.0.1:${PORT}/v1/state?limit=1`, {
-        signal: AbortSignal.timeout(1500),
-        headers: cliAuthHeaders(),
-      }).catch(() => null),
-    ]);
-    if (usageRes.ok) usage = await usageRes.json();
-    if (stateRes?.ok) {
-      const st = await stateRes.json();
-      latestTurn = Array.isArray(st?.turns) ? st.turns[0] || null : null;
+    const slQs = new URLSearchParams({ days: '1' });
+    if (tool && tool !== 'all') slQs.set('tool', tool);
+    const slRes = await fetch(`http://127.0.0.1:${PORT}/v1/statusline?${slQs.toString()}`, {
+      signal: AbortSignal.timeout(600),
+      headers: cliAuthHeaders(),
+    });
+    if (slRes.ok) {
+      const slData = await slRes.json();
+      if (slData?.usage) usage = slData.usage;
+      if (slData?.latestTurn !== undefined) latestTurn = slData.latestTurn;
     }
   } catch {}
   if (!usage) {
-    ensureSqliteRuntime();
-    const { TurnStore } = await import('../src/store.mjs');
-    const store = new TurnStore(undefined, { allowIngestReset: false });
     try {
-      usage = store.getUsageSummary({ days: 1 });
-      latestTurn = store.getRecentTurns(1)?.[0] || null;
-    } finally {
-      store.close();
+      const qs = new URLSearchParams({ days: '1', quotas: '0' });
+      const [usageRes, stateRes] = await Promise.all([
+        fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
+          signal: AbortSignal.timeout(1500),
+          headers: cliAuthHeaders(),
+        }),
+        fetch(`http://127.0.0.1:${PORT}/v1/state?limit=1`, {
+          signal: AbortSignal.timeout(1500),
+          headers: cliAuthHeaders(),
+        }).catch(() => null),
+      ]);
+      if (usageRes.ok) usage = await usageRes.json();
+      if (stateRes?.ok) {
+        const st = await stateRes.json();
+        latestTurn = Array.isArray(st?.recent)
+          ? st.recent[0] || null
+          : Array.isArray(st?.turns)
+            ? st.turns[0] || null
+            : null;
+      }
+    } catch {}
+  }
+  if (!usage) {
+    ensureSqliteRuntime();
+    const fastOffline = await readStatuslineFastOffline();
+    if (fastOffline?.usage) {
+      usage = fastOffline.usage;
+      latestTurn = fastOffline.latestTurn ?? null;
+    } else {
+      const { TurnStore } = await import('../src/store.mjs');
+      const store = new TurnStore(undefined, { allowIngestReset: false });
+      try {
+        usage = store.getUsageSummary({ days: 1 });
+        latestTurn = store.getRecentTurns(1)?.[0] || null;
+      } finally {
+        store.close();
+      }
     }
   }
   const rendered = renderStatusline({ stdinData, usage, latestTurn, format, tool });
@@ -1343,6 +1340,109 @@ async function cmdPricing(flags, jsonMode = false) {
 async function cmdProviders(args = [], flags = [], jsonMode = false) {
   const sub = args[0] || 'list';
 
+  if (sub === 'auth') {
+    const target = args[1];
+    if (!target) {
+      const msg = 'Usage: wick providers auth <ext:id|id> [--token=<val>] [--extra-<key>=<val>] [--clear] [--json]';
+      if (jsonMode) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+      else console.error(msg);
+      process.exit(1);
+    }
+    const key = target.startsWith('ext:') ? target : `ext:${target}`;
+    const clear = flags.includes('--clear');
+    const token = readFlagValue(flags, '--token=');
+    const extraJsonRaw = readFlagValue(flags, '--extra-json=');
+    const extra = {};
+    if (extraJsonRaw) {
+      try {
+        const parsed = JSON.parse(extraJsonRaw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('not object');
+        }
+        Object.assign(extra, parsed);
+      } catch {
+        const msg = 'Invalid --extra-json payload (must be a JSON object)';
+        if (jsonMode) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+        else console.error(msg);
+        process.exit(1);
+      }
+    }
+    for (const f of flags) {
+      if (!f.startsWith('--extra-')) continue;
+      if (f.startsWith('--extra-json=')) continue;
+      const eq = f.indexOf('=');
+      if (eq === -1) continue;
+      const k = f.slice('--extra-'.length, eq).trim();
+      const v = f.slice(eq + 1);
+      if (k) extra[k] = v;
+    }
+    if (!clear && !token && Object.keys(extra).length === 0) {
+      const msg = '请提供 --token=<value>、--extra-<key>=<value> 或 --clear';
+      if (jsonMode) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+      else console.error(msg);
+      process.exit(1);
+    }
+    const credentials = {
+      ...(token ? { token } : {}),
+      ...(Object.keys(extra).length > 0 ? { extra } : {}),
+    };
+    const tok = readDaemonToken();
+    let result = null;
+    let daemonError = null;
+    if (tok) {
+      try {
+        const reqUrl = clear
+          ? `http://127.0.0.1:${PORT}/v1/providers/auth?key=${encodeURIComponent(key)}`
+          : `http://127.0.0.1:${PORT}/v1/providers/auth`;
+        const res = await fetch(reqUrl, {
+          method: clear ? 'DELETE' : 'POST',
+          headers: clear ? { [AUTH_TOKEN_HEADER]: tok } : { 'Content-Type': 'application/json', [AUTH_TOKEN_HEADER]: tok },
+          ...(clear ? {} : { body: JSON.stringify({ key, credentials }) }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (res.status !== 404) {
+          let data = null;
+          try {
+            data = await res.json();
+          } catch {}
+          if (!res.ok || data?.ok === false) {
+            daemonError = { status: res.status, error: data?.error || `凭证操作失败 (HTTP ${res.status})` };
+          } else {
+            result = data;
+          }
+        }
+      } catch {}
+    }
+    if (daemonError) {
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: false, status: daemonError.status, error: daemonError.error }, null, 2));
+      } else {
+        console.error(daemonError.error);
+      }
+      process.exit(1);
+    }
+    if (!result) {
+      const { ExternalProviderRegistry } = await import('../src/external-providers.mjs');
+      const reg = new ExternalProviderRegistry();
+      if (clear) {
+        reg.clearCredentials(key);
+        result = { ok: true, key, cleared: true };
+      } else {
+        reg.setCredentials(key, credentials);
+        result = { ok: true, key, saved: true };
+      }
+    }
+    if (jsonMode) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (clear) {
+      console.log(`已清除插件凭证: ${key}`);
+    } else {
+      const provErr = result?.provider?.ok === false ? result.provider.error : null;
+      console.log(provErr ? `已保存插件凭证: ${key}（同步提示: ${provErr}）` : `已保存插件凭证: ${key}`);
+    }
+    return;
+  }
+
   if (sub === 'import') {
     const srcPath = args[1];
     if (!srcPath) {
@@ -1390,7 +1490,9 @@ async function cmdProviders(args = [], flags = [], jsonMode = false) {
         const imp = await reg.importPluginSource({ fileName, content });
         result = { ok: true, imported: imp.meta, providersDir: reg.providersDir };
       } catch (err) {
-        console.error(err?.message || '导入失败');
+        const msg = err?.message || '导入失败';
+        if (jsonMode) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+        else console.error(msg);
         process.exit(1);
       }
     }
@@ -1450,6 +1552,7 @@ async function cmdProviders(args = [], flags = [], jsonMode = false) {
     }
     if (jsonMode) {
       console.log(JSON.stringify(result, null, 2));
+      if (!result.deleted) process.exit(1);
     } else if (result.deleted) {
       console.log(`已移除插件: ${result.fileName || target}`);
     } else {

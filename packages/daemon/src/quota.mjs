@@ -52,14 +52,17 @@ let lastGoodByTool = {
   antigravity: null,
   devin: null,
 };
-let claudeFetchCache = {
-  atMs: 0,
-  cookieKey: '',
-  proxyKey: '',
-  credKey: '',
-  rateLimitUntilMs: 0,
-  snapshot: null,
-};
+const claudeFetchCacheMap = new Map();
+const MAX_CLAUDE_FETCH_CACHE_ENTRIES = 16;
+
+function setClaudeFetchCacheEntry(identityKey, entry) {
+  if (claudeFetchCacheMap.has(identityKey)) claudeFetchCacheMap.delete(identityKey);
+  while (claudeFetchCacheMap.size >= MAX_CLAUDE_FETCH_CACHE_ENTRIES) {
+    const oldest = claudeFetchCacheMap.keys().next().value;
+    claudeFetchCacheMap.delete(oldest);
+  }
+  claudeFetchCacheMap.set(identityKey, entry);
+}
 
 export function resetQuotaCacheForTests() {
   cachedResult = null;
@@ -70,7 +73,7 @@ export function resetQuotaCacheForTests() {
   inflightCacheKey = '';
   quotaRequestSeq += 1;
   lastGoodByTool = { codex: null, claude: null, cursor: null, antigravity: null, devin: null };
-  claudeFetchCache = { atMs: 0, cookieKey: '', proxyKey: '', credKey: '', rateLimitUntilMs: 0, snapshot: null };
+  claudeFetchCacheMap.clear();
   resetNetProxyCacheForTests();
 }
 
@@ -2364,29 +2367,23 @@ export async function fetchClaudeQuota(
           .slice(0, 16)
       : '';
   const canUseCache = !fetchImpl && _proxyState === undefined && !_directFetch && _nativeHelperBin === undefined;
-  const sameCacheIdentity = () =>
-    claudeFetchCache.cookieKey === cookieKey &&
-    claudeFetchCache.proxyKey === proxyKey &&
-    claudeFetchCache.credKey === credKey;
-  // A 429 keeps the previous snapshot only when it belongs to the same identity; otherwise
-  // the backoff window would keep serving another account's quota.
+  const cacheIdentityKey = `${cookieKey}|${proxyKey}|${credKey}`;
+  // Key cache & 429 backoff per account/proxy/credential identity so multi-account probes never clobber one another.
   const markRateLimited = (headers) => {
     if (!canUseCache) return;
-    const keepSnapshot = sameCacheIdentity();
-    claudeFetchCache = {
-      atMs: keepSnapshot ? claudeFetchCache.atMs : 0,
-      snapshot: keepSnapshot ? claudeFetchCache.snapshot : null,
-      cookieKey,
-      proxyKey,
-      credKey,
+    const prevEntry = claudeFetchCacheMap.get(cacheIdentityKey);
+    setClaudeFetchCacheEntry(cacheIdentityKey, {
+      atMs: prevEntry?.atMs || 0,
+      snapshot: prevEntry?.snapshot || null,
       rateLimitUntilMs: nowMs + parseRetryAfterMs(headers, CLAUDE_RATE_LIMIT_BACKOFF_MS, nowMs),
-    };
+    });
   };
 
   if (!forceRefresh && allowNetwork && canUseCache) {
-    if (claudeFetchCache.rateLimitUntilMs > nowMs && sameCacheIdentity()) {
-      if (claudeFetchCache.snapshot) {
-        return { ...claudeFetchCache.snapshot, _errorKind: 'rate_limit' };
+    const cachedEntry = claudeFetchCacheMap.get(cacheIdentityKey);
+    if (cachedEntry && cachedEntry.rateLimitUntilMs > nowMs) {
+      if (cachedEntry.snapshot) {
+        return { ...cachedEntry.snapshot, _errorKind: 'rate_limit' };
       }
       return {
         accountEmail: null,
@@ -2399,8 +2396,8 @@ export async function fetchClaudeQuota(
         _errorKind: 'rate_limit',
       };
     }
-    if (claudeFetchCache.snapshot && sameCacheIdentity() && nowMs - claudeFetchCache.atMs < CLAUDE_CACHE_TTL_MS) {
-      return claudeFetchCache.snapshot;
+    if (cachedEntry?.snapshot && nowMs - cachedEntry.atMs < CLAUDE_CACHE_TTL_MS) {
+      return cachedEntry.snapshot;
     }
   }
 
@@ -2564,7 +2561,7 @@ export async function fetchClaudeQuota(
             _errorKind: null,
           };
           if (canUseCache) {
-            claudeFetchCache = { atMs: nowMs, cookieKey, proxyKey, credKey, rateLimitUntilMs: 0, snapshot: result };
+            setClaudeFetchCacheEntry(cacheIdentityKey, { atMs: nowMs, rateLimitUntilMs: 0, snapshot: result });
           }
           return result;
         }
@@ -2685,7 +2682,7 @@ export async function fetchClaudeQuota(
               _errorKind: null,
             };
             if (canUseCache) {
-              claudeFetchCache = { atMs: nowMs, cookieKey, proxyKey, credKey, rateLimitUntilMs: 0, snapshot: result };
+              setClaudeFetchCacheEntry(cacheIdentityKey, { atMs: nowMs, rateLimitUntilMs: 0, snapshot: result });
             }
             return result;
           }

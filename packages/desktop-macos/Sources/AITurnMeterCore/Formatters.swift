@@ -143,6 +143,37 @@ public enum MeterFormat {
     f.dateFormat = "yyyy-MM-dd"
     return f
   }
+
+  public static func localDayBoundsMs(
+    isoDay: String,
+    calendar: Calendar = .current
+  ) -> (startMs: Double, endMs: Double)? {
+    let trimmed = isoDay.trimmingCharacters(in: .whitespacesAndNewlines)
+    let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count == 3,
+          parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+          let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+          (1970...2100).contains(year), (1...12).contains(month), (1...31).contains(day) else {
+      return nil
+    }
+    var comps = DateComponents()
+    comps.calendar = calendar
+    comps.timeZone = calendar.timeZone
+    comps.year = year
+    comps.month = month
+    comps.day = day
+    comps.hour = 0
+    comps.minute = 0
+    comps.second = 0
+    guard let start = calendar.date(from: comps) else { return nil }
+    let verify = calendar.dateComponents([.year, .month, .day], from: start)
+    guard verify.year == year, verify.month == month, verify.day == day else { return nil }
+    guard let nextDay = calendar.date(byAdding: .day, value: 1, to: start) else { return nil }
+    return (
+      startMs: start.timeIntervalSince1970 * 1000.0,
+      endMs: nextDay.timeIntervalSince1970 * 1000.0 - 1.0
+    )
+  }
 }
 
 public enum CookieUtils {

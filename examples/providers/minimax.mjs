@@ -11,6 +11,14 @@ export default {
     type: 'token',
     label: '配置 API Key',
     hint: '填写 MiniMax API Key（或设置环境变量 MINIMAX_API_KEY）',
+    fields: [
+      {
+        key: 'endpoint',
+        label: '接口地址（可选）',
+        placeholder: 'https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains',
+        required: false,
+      },
+    ],
   },
   async fetch({ credentials, helpers }) {
     const apiKey = String(credentials?.token || process.env.MINIMAX_API_KEY || '').trim();

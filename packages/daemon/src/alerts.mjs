@@ -71,6 +71,18 @@ export function validateWebhookUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('::ffff:169.254.') ||
+      host.startsWith('::ffff:a9fe:')
+    ) {
+      return null;
+    }
     return parsed.toString();
   } catch {
     return null;
@@ -139,13 +151,25 @@ export async function sendWebhook(
     return { ok: false, status: null, error: '无效的 Webhook URL（仅支持 http/https）' };
   }
   const payload = formatWebhookPayload(safeUrl, event);
+  const trimmedSecret = typeof secret === 'string' && secret.trim() ? secret.trim() : '';
+  if (trimmedSecret) {
+    try {
+      const host = new URL(safeUrl).hostname.toLowerCase();
+      if (host.includes('open.feishu.cn') || host.includes('open.larksuite.com')) {
+        const tsSec = String(Math.floor(Date.now() / 1000));
+        const feishuSign = createHmac('sha256', `${tsSec}\n${trimmedSecret}`).update('').digest('base64');
+        payload.timestamp = tsSec;
+        payload.sign = feishuSign;
+      }
+    } catch {}
+  }
   const rawBody = JSON.stringify(payload);
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'User-Agent': 'ai-turn-meter',
   };
-  if (typeof secret === 'string' && secret.trim()) {
-    const sig = createHmac('sha256', secret.trim()).update(rawBody).digest('hex');
+  if (trimmedSecret) {
+    const sig = createHmac('sha256', trimmedSecret).update(rawBody).digest('hex');
     headers['X-ATM-Signature'] = `sha256=${sig}`;
   }
   try {
@@ -153,6 +177,7 @@ export async function sendWebhook(
       method: 'POST',
       headers,
       body: rawBody,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
@@ -230,6 +255,19 @@ export function createAlertDispatcher({
       }
     }
 
+    const seedBudget = (key, status) => {
+      if (!status || !(status.limitUsd > 0)) return;
+      const pct = (status.usedUsd / status.limitUsd) * 100;
+      const tiers = new Set();
+      if (pct >= cfg.budgetCriticalPct) {
+        tiers.add('warning');
+        tiers.add('critical');
+      } else if (pct >= cfg.budgetWarningPct) {
+        tiers.add('warning');
+      }
+      alertedBudgetTiers.set(key, tiers);
+    };
+
     if (!baselineSeeded) {
       baselineSeeded = true;
       for (const item of quotaEntries) {
@@ -243,9 +281,22 @@ export function createAlertDispatcher({
         }
         alertedTiersByWindow.set(item.windowKey, tiers);
       }
+      if (costBudgets) {
+        seedBudget('global:daily', costBudgets.daily);
+        seedBudget('global:weekly', costBudgets.weekly);
+        seedBudget('global:monthly', costBudgets.monthly);
+        if (costBudgets.byTool && typeof costBudgets.byTool === 'object') {
+          for (const [tKey, tb] of Object.entries(costBudgets.byTool)) {
+            seedBudget(`tool:${tKey}:daily`, tb?.daily);
+            seedBudget(`tool:${tKey}:weekly`, tb?.weekly);
+            seedBudget(`tool:${tKey}:monthly`, tb?.monthly);
+          }
+        }
+      }
       return [];
     }
 
+    const inQuietHours = isWithinQuietHours(new Date(nowMs), cfg.quietHoursStart, cfg.quietHoursEnd);
     const events = [];
     for (const item of quotaEntries) {
       const { windowKey, label, win } = item;
@@ -254,15 +305,17 @@ export function createAlertDispatcher({
 
       if (prev !== undefined && prev < 50 && win.remainingPct >= 95) {
         alertedTiersByWindow.set(windowKey, new Set());
-        const dk = `quota-reset:${windowKey}`;
-        if (shouldEmit(dk, nowMs)) {
-          events.push({
-            type: 'quota_reset',
-            dedupeKey: dk,
-            title: `${label} 配额已重置`,
-            body: `${win.title} 已恢复至 ${Math.round(win.remainingPct)}%`,
-            timestampMs: nowMs,
-          });
+        if (!inQuietHours) {
+          const dk = `quota-reset:${windowKey}`;
+          if (shouldEmit(dk, nowMs)) {
+            events.push({
+              type: 'quota_reset',
+              dedupeKey: dk,
+              title: `${label} 配额已重置`,
+              body: `${win.title} 已恢复至 ${Math.round(win.remainingPct)}%`,
+              timestampMs: nowMs,
+            });
+          }
         }
         continue;
       }
@@ -270,6 +323,8 @@ export function createAlertDispatcher({
       if (win.remainingPct > cfg.quotaWarningPct + 5) {
         alertedTiersByWindow.set(windowKey, new Set());
       }
+
+      if (inQuietHours) continue;
 
       const tiers = alertedTiersByWindow.get(windowKey) || new Set();
       const resetSuffix = win.resetText ? `（${win.resetText}）` : '';
@@ -340,6 +395,7 @@ export function createAlertDispatcher({
         alertedBudgetTiers.set(key, new Set());
         return;
       }
+      if (inQuietHours) return;
       const tiers = alertedBudgetTiers.get(key) || new Set();
       if (pct >= cfg.budgetCriticalPct && !tiers.has('critical')) {
         tiers.add('warning');
@@ -385,7 +441,7 @@ export function createAlertDispatcher({
       }
     }
 
-    if (events.length > 0 && webhookUrl && !isWithinQuietHours(new Date(nowMs), cfg.quietHoursStart, cfg.quietHoursEnd)) {
+    if (events.length > 0 && webhookUrl && !inQuietHours) {
       for (const ev of events) {
         sendWebhook(webhookUrl, ev, { secret: webhookSecret, fetchImpl }).catch(() => {});
       }

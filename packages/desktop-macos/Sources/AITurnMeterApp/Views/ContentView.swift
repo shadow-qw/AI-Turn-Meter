@@ -38,21 +38,32 @@ struct ContentView: View {
   @State private var hoveredPane: SettingsPane? = nil
   @State private var draggingProviderKey: String? = nil
 
-  private let appPanes: [SettingsAppPaneItem] = [
-    SettingsAppPaneItem(id: "general", pane: .general, title: "通用", icon: "gearshape"),
-    SettingsAppPaneItem(id: "usage", pane: .usage, title: "用量", icon: "chart.bar"),
-    SettingsAppPaneItem(id: "turns", pane: .turns, title: "轮次", icon: "clock"),
+  private let monitoringPanes: [SettingsAppPaneItem] = [
+    SettingsAppPaneItem(id: "usage", pane: .usage, title: "用量", icon: "chart.bar.xaxis"),
+    SettingsAppPaneItem(id: "turns", pane: .turns, title: "轮次", icon: "clock.arrow.circlepath"),
     SettingsAppPaneItem(id: "fingerprint", pane: .fingerprint, title: "降智检测", icon: "checkmark.shield"),
-    SettingsAppPaneItem(id: "plugins", pane: .plugins, title: "插件", icon: "puzzlepiece.extension"),
+  ]
+
+  private let systemPanes: [SettingsAppPaneItem] = [
+    SettingsAppPaneItem(id: "general", pane: .general, title: "通用", icon: "gearshape"),
     SettingsAppPaneItem(id: "menubar", pane: .menuBar, title: "菜单栏", icon: "menubar.rectangle"),
+    SettingsAppPaneItem(id: "plugins", pane: .plugins, title: "插件", icon: "puzzlepiece.extension"),
     SettingsAppPaneItem(id: "remote", pane: .remote, title: "远程", icon: "network"),
     SettingsAppPaneItem(id: "about", pane: .about, title: "关于", icon: "info.circle"),
   ]
 
-  private var filteredAppPanes: [SettingsAppPaneItem] {
+  private func filterPanes(_ panes: [SettingsAppPaneItem]) -> [SettingsAppPaneItem] {
     let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !q.isEmpty else { return appPanes }
-    return appPanes.filter { $0.title.lowercased().contains(q) }
+    guard !q.isEmpty else { return panes }
+    return panes.filter { $0.title.lowercased().contains(q) }
+  }
+
+  private var filteredMonitoringPanes: [SettingsAppPaneItem] {
+    filterPanes(monitoringPanes)
+  }
+
+  private var filteredSystemPanes: [SettingsAppPaneItem] {
+    filterPanes(systemPanes)
   }
 
   private var isSearching: Bool {
@@ -150,18 +161,27 @@ struct ContentView: View {
 
           ScrollView {
             VStack(alignment: .leading, spacing: 2) {
-              ForEach(filteredAppPanes) { item in
-                let isSelected = vm.settingsPane == item.pane
-                sidebarRow(pane: item.pane, isSelected: isSelected) {
-                  Image(systemName: item.icon)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(isSelected ? .primary : .secondary)
-                    .frame(width: 18)
-                  Text(item.title)
-                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                  Spacer(minLength: 0)
+              if !filteredMonitoringPanes.isEmpty {
+                Text("监控")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundColor(.secondary)
+                  .padding(.horizontal, 10)
+                  .padding(.top, 2)
+                  .padding(.bottom, 3)
+
+                ForEach(filteredMonitoringPanes) { item in
+                  let isSelected = vm.settingsPane == item.pane
+                  sidebarRow(pane: item.pane, isSelected: isSelected) {
+                    Image(systemName: item.icon)
+                      .font(.system(size: 12.5, weight: .medium))
+                      .foregroundColor(isSelected ? WickPalette.accent : .secondary)
+                      .frame(width: 18)
+                    Text(item.title)
+                      .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                      .foregroundColor(.primary)
+                      .lineLimit(1)
+                    Spacer(minLength: 0)
+                  }
                 }
               }
 
@@ -187,7 +207,7 @@ struct ContentView: View {
                   .help("导入 .mjs 插件")
                 }
                 .padding(.horizontal, 10)
-                .padding(.top, 14)
+                .padding(.top, 12)
                 .padding(.bottom, 4)
 
                 ForEach(unifiedProviderKeys, id: \.self) { key in
@@ -206,24 +226,24 @@ struct ContentView: View {
                   let dotColor: Color = {
                     if !installed || !enabled || !vm.isActiveOverall { return Color.gray.opacity(0.35) }
                     if isExternal {
-                      return meta?.ok == false ? .orange : Color(red: 0.20, green: 0.72, blue: 0.42)
+                      return meta?.ok == false ? WickPalette.warning : WickPalette.paceGreen
                     }
                     if key == "claude" {
                       if !vm.claudeQuotaEnabled {
-                        return Color(red: 0.20, green: 0.72, blue: 0.42)
+                        return WickPalette.paceGreen
                       }
                       let hasQuotaOrAuth = !(card?.quotaWindows ?? []).isEmpty || card?.accountEmail != nil || vm.hasClaudeCookie
                       return (vm.hasUsableClaudeProxy && hasQuotaOrAuth)
-                        ? Color(red: 0.20, green: 0.72, blue: 0.42)
-                        : .orange
+                        ? WickPalette.paceGreen
+                        : WickPalette.warning
                     }
-                    if vm.shouldLaunchWithInlineTPS(key) && entry?.needsInlineRestart == true { return .orange }
-                    return Color(red: 0.20, green: 0.72, blue: 0.42)
+                    if vm.shouldLaunchWithInlineTPS(key) && entry?.needsInlineRestart == true { return WickPalette.warning }
+                    return WickPalette.paceGreen
                   }()
 
                   let rowView = sidebarRow(pane: pane, isSelected: isSelected) {
                     ToolGlyph.iconView(for: key, sfSymbolOverride: vm.toolIconSymbol(for: key), size: 14)
-                      .foregroundColor(installed && enabled && vm.isActiveOverall ? .primary : .secondary.opacity(0.6))
+                      .foregroundColor(installed && enabled && vm.isActiveOverall ? (isSelected ? WickPalette.accent : .primary) : .secondary.opacity(0.6))
                       .frame(width: 18)
                     Text(vm.toolShortTitle(for: key))
                       .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
@@ -262,6 +282,30 @@ struct ContentView: View {
                   }
                 }
               }
+
+              if !filteredSystemPanes.isEmpty {
+                Text("配置")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundColor(.secondary)
+                  .padding(.horizontal, 10)
+                  .padding(.top, 12)
+                  .padding(.bottom, 3)
+
+                ForEach(filteredSystemPanes) { item in
+                  let isSelected = vm.settingsPane == item.pane
+                  sidebarRow(pane: item.pane, isSelected: isSelected) {
+                    Image(systemName: item.icon)
+                      .font(.system(size: 12.5, weight: .medium))
+                      .foregroundColor(isSelected ? WickPalette.accent : .secondary)
+                      .frame(width: 18)
+                    Text(item.title)
+                      .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                      .foregroundColor(.primary)
+                      .lineLimit(1)
+                    Spacer(minLength: 0)
+                  }
+                }
+              }
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 12)
@@ -277,6 +321,7 @@ struct ContentView: View {
           switch vm.settingsPane {
           case .provider(let key):
             ProviderSettingsDetailView(vm: vm, key: key)
+              .id(key)
           case .general:
             GeneralSettingsPaneView(vm: vm)
           case .menuBar:
@@ -299,7 +344,7 @@ struct ContentView: View {
           }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.30))
+        .background(WickPalette.surfaceCanvas)
       }
     }
     .frame(minWidth: 720, minHeight: 520)
@@ -309,6 +354,10 @@ struct ContentView: View {
       case .usage:
         vm.activeTab = .usage
         vm.fetchUsageSummary()
+        vm.fetchHeatmapIfNeeded()
+        if vm.usageAnalytics == nil {
+          vm.fetchAnalytics()
+        }
       case .turns:
         vm.activeTab = .turns
         vm.fetchRecentTurns()
@@ -347,7 +396,7 @@ struct ContentView: View {
             .font(.system(size: 12))
             .foregroundColor(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-          TextField("WorkosCursorSessionToken=user_...%3A%3AeyJ...", text: $vm.cursorCookieDraft)
+          SecureField("WorkosCursorSessionToken=user_...%3A%3AeyJ...", text: $vm.cursorCookieDraft)
             .textFieldStyle(.roundedBorder)
             .font(.system(size: 11.5, design: .monospaced))
           HStack {
@@ -386,7 +435,7 @@ struct ContentView: View {
             .font(.system(size: 12))
             .foregroundColor(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-          TextField("sessionKey=sk-ant-sid01-...", text: $vm.claudeCookieDraft)
+          SecureField("sessionKey=sk-ant-sid01-...", text: $vm.claudeCookieDraft)
             .textFieldStyle(.roundedBorder)
             .font(.system(size: 11.5, design: .monospaced))
           HStack {
@@ -485,8 +534,16 @@ struct ContentView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(isSelected ? Color.primary.opacity(0.08) : (isHovered ? Color.primary.opacity(0.04) : Color.clear))
+          .fill(isSelected ? WickPalette.sidebarSelected : (isHovered ? WickPalette.surfaceSubtle : Color.clear))
       )
+      .overlay(alignment: .leading) {
+        if isSelected {
+          Capsule()
+            .fill(WickPalette.accent)
+            .frame(width: 2.5, height: 14)
+            .padding(.leading, 2)
+        }
+      }
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -513,11 +570,11 @@ struct SettingsGroupCard<Content: View>: View {
     VStack(spacing: 0) {
       content
     }
-    .background(Color(nsColor: .controlBackgroundColor))
+    .background(WickPalette.surfaceCard)
     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 10, style: .continuous)
-        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        .stroke(WickPalette.surfaceBorder, lineWidth: 1)
     )
   }
 }

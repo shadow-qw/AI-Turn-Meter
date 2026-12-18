@@ -6,9 +6,11 @@ struct RecentTurnsTabView: View {
   @ObservedObject var vm: MeterViewModel
   @State private var hoveredTurnChip: String? = nil
   @State private var hideCursorCloud: Bool = false
+  @State private var viewMode: Int = 0 // 0: 轮次, 1: 会话
 
   private var isSearching: Bool {
-    !vm.recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !vm.recentTurnsSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      !(vm.recentTurnsDateFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
   }
 
   private var filteredTurns: [TurnSummary] {
@@ -27,7 +29,21 @@ struct RecentTurnsTabView: View {
       Color.clear.frame(width: 0, height: 0)
         .onChange(of: vm.recentTurnsSearch) { _ in vm.scheduleServerSearch() }
         .onChange(of: vm.recentTurnsFilterTool) { _ in vm.scheduleServerSearch() }
+        .onChange(of: vm.recentTurnsDateFilter) { _ in vm.scheduleServerSearch() }
       HStack(spacing: 8) {
+        Picker("", selection: $viewMode) {
+          Text("轮次").tag(0)
+          Text("会话").tag(1)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 96)
+        .onChange(of: viewMode) { next in
+          if next == 1 {
+            vm.fetchRecentSessions()
+          }
+        }
+
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 4) {
             turnToolChip(key: "all", label: "全部")
@@ -37,7 +53,7 @@ struct RecentTurnsTabView: View {
           }
         }
 
-        if vm.recentTurnsFilterTool == "all" || vm.recentTurnsFilterTool == "cursor" {
+        if viewMode == 0 && (vm.recentTurnsFilterTool == "all" || vm.recentTurnsFilterTool == "cursor") {
           Button {
             hideCursorCloud.toggle()
           } label: {
@@ -46,106 +62,156 @@ struct RecentTurnsTabView: View {
               .foregroundColor(hideCursorCloud ? .white : .secondary)
               .padding(.horizontal, 8)
               .padding(.vertical, 4.5)
-              .background(hideCursorCloud ? CodexBarPalette.accentBlue : Color.primary.opacity(0.05))
+              .background(hideCursorCloud ? WickPalette.accentFill : WickPalette.surfaceSubtle)
               .clipShape(Capsule())
           }
           .buttonStyle(.plain)
           .help("隐藏 Cursor Cloud API 同步的云端摘要记录")
         }
 
-        HStack(spacing: 5) {
-          Image(systemName: "magnifyingglass")
-            .font(.system(size: 11))
-            .foregroundColor(.secondary)
-          TextField("搜索模型 / 目录 / 回复摘要…", text: $vm.recentTurnsSearch)
-            .textFieldStyle(.plain)
-            .font(.system(size: 11.5))
-            .accessibilityLabel("搜索历史轮次")
-          if !vm.recentTurnsSearch.isEmpty {
-            Button {
-              vm.recentTurnsSearch = ""
-            } label: {
-              Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
+        if viewMode == 0 {
+          HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass")
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+            TextField("搜索模型 / 目录 / 回复摘要…", text: $vm.recentTurnsSearch)
+              .textFieldStyle(.plain)
+              .font(.system(size: 11.5))
+              .accessibilityLabel("搜索历史轮次")
+            if !vm.recentTurnsSearch.isEmpty {
+              Button {
+                vm.recentTurnsSearch = ""
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .font(.system(size: 11))
+                  .foregroundColor(.secondary)
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel("清除搜索")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("清除搜索")
           }
+          .padding(.horizontal, 9)
+          .padding(.vertical, 5)
+          .frame(width: 195)
+          .background(Color(nsColor: .controlBackgroundColor))
+          .clipShape(Capsule())
+          .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .frame(width: 195)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
 
-        if vm.recentTurnsLoading {
+        if (viewMode == 0 && vm.recentTurnsLoading) || (viewMode == 1 && vm.recentSessionsLoading) {
           ProgressView().controlSize(.small)
         } else {
           Button {
-            vm.fetchRecentTurns()
+            if viewMode == 1 {
+              vm.fetchRecentSessions(refresh: true)
+            } else {
+              vm.fetchRecentTurns()
+            }
           } label: {
             Image(systemName: "arrow.clockwise")
               .font(.system(size: 12))
               .foregroundColor(.secondary)
           }
           .buttonStyle(.borderless)
-          .help("刷新最近轮次")
-          .accessibilityLabel("刷新最近轮次")
+          .help(viewMode == 1 ? "刷新最近会话" : "刷新最近轮次")
+          .accessibilityLabel(viewMode == 1 ? "刷新最近会话" : "刷新最近轮次")
         }
       }
 
-      if isSearching {
-        HStack(spacing: 5) {
-          Text("全历史搜索")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundColor(.secondary)
-          if vm.searchLoading {
-            ProgressView().controlSize(.mini)
+      if viewMode == 1 {
+        if vm.recentSessionsList.isEmpty {
+          Spacer()
+          VStack(spacing: 6) {
+            Image(systemName: "rectangle.stack")
+              .font(.system(size: 24))
+              .foregroundColor(.secondary.opacity(0.55))
+            Text(vm.recentSessionsLoading ? "正在读取最近会话…" : "暂无匹配的会话记录")
+              .font(.system(size: 12.5))
+              .foregroundColor(.secondary)
           }
           Spacer()
-        }
-      }
-
-      if filteredTurns.isEmpty {
-        Spacer()
-        VStack(spacing: 6) {
-          Image(systemName: "tray")
-            .font(.system(size: 24))
-            .foregroundColor(.secondary.opacity(0.55))
-          Text(vm.recentTurnsLoading ? "正在读取历史轮次…" : "暂无匹配的轮次记录")
-            .font(.system(size: 12.5))
-            .foregroundColor(.secondary)
-        }
-        Spacer()
-      } else {
-        ScrollView {
-          LazyVStack(spacing: 8) {
-            ForEach(filteredTurns) { t in
-              turnCard(t)
-            }
-            if isSearching, vm.searchNextCursor != nil {
-              Button {
-                vm.performServerSearch(cursor: vm.searchNextCursor)
-              } label: {
-                HStack(spacing: 5) {
-                  if vm.searchLoading {
-                    ProgressView().controlSize(.mini)
-                  }
-                  Text("加载更多历史结果")
-                    .font(.system(size: 11.5, weight: .medium))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
+        } else {
+          ScrollView {
+            LazyVStack(spacing: 8) {
+              ForEach(vm.recentSessionsList) { s in
+                sessionCard(s)
               }
-              .buttonStyle(.plain)
-              .foregroundColor(.accentColor)
-              .background(Color.accentColor.opacity(0.08))
-              .clipShape(RoundedRectangle(cornerRadius: 8))
             }
+            .padding(.bottom, 4)
           }
-          .padding(.bottom, 4)
+        }
+      } else {
+        if isSearching {
+          HStack(spacing: 6) {
+            Text("全历史搜索")
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundColor(.secondary)
+            if let day = vm.recentTurnsDateFilter, !day.isEmpty {
+              HStack(spacing: 4) {
+                Text("日期: \(day)")
+                  .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                  .foregroundColor(WickPalette.accent)
+                Button {
+                  vm.recentTurnsDateFilter = nil
+                } label: {
+                  Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(WickPalette.accent.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除日期筛选")
+              }
+              .padding(.horizontal, 7)
+              .padding(.vertical, 2)
+              .background(WickPalette.accent.opacity(0.12))
+              .clipShape(Capsule())
+            }
+            if vm.searchLoading {
+              ProgressView().controlSize(.mini)
+            }
+            Spacer()
+          }
+        }
+
+        if filteredTurns.isEmpty {
+          Spacer()
+          VStack(spacing: 6) {
+            Image(systemName: "tray")
+              .font(.system(size: 24))
+              .foregroundColor(.secondary.opacity(0.55))
+            Text(vm.recentTurnsLoading ? "正在读取历史轮次…" : "暂无匹配的轮次记录")
+              .font(.system(size: 12.5))
+              .foregroundColor(.secondary)
+          }
+          Spacer()
+        } else {
+          ScrollView {
+            LazyVStack(spacing: 8) {
+              ForEach(filteredTurns) { t in
+                turnCard(t)
+              }
+              if isSearching, vm.searchNextCursor != nil {
+                Button {
+                  vm.performServerSearch(cursor: vm.searchNextCursor)
+                } label: {
+                  HStack(spacing: 5) {
+                    if vm.searchLoading {
+                      ProgressView().controlSize(.mini)
+                    }
+                    Text("加载更多历史结果")
+                      .font(.system(size: 11.5, weight: .medium))
+                  }
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 7)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.accentColor)
+                .background(Color.accentColor.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+              }
+            }
+            .padding(.bottom, 4)
+          }
         }
       }
     }
@@ -157,7 +223,11 @@ struct RecentTurnsTabView: View {
     let color = vm.toolAccentColor(for: key)
     return Button {
       vm.recentTurnsFilterTool = key
-      vm.fetchRecentTurns()
+      if viewMode == 1 {
+        vm.fetchRecentSessions()
+      } else {
+        vm.fetchRecentTurns()
+      }
     } label: {
       HStack(spacing: 4) {
         if key != "all" {
@@ -254,10 +324,10 @@ struct RecentTurnsTabView: View {
             Text(PrivacyRedactor.redactCost(MeterFormat.usd(cost), enabled: vm.privacyMode))
               .font(.system(size: 11, weight: .semibold))
               .monospacedDigit()
-              .foregroundColor(CodexBarPalette.accentBlue)
+              .foregroundColor(WickPalette.accent)
               .padding(.horizontal, 6)
               .padding(.vertical, 1.5)
-              .background(CodexBarPalette.accentBlue.opacity(0.10))
+              .background(WickPalette.accent.opacity(0.12))
               .clipShape(Capsule())
               .help(vm.privacyMode ? "隐私模式" : (costBreakdownText(t) ?? "估算成本"))
           }
@@ -344,11 +414,129 @@ struct RecentTurnsTabView: View {
       .padding(.horizontal, 10)
       .padding(.vertical, 9)
     }
-    .background(Color(nsColor: .controlBackgroundColor))
+    .background(WickPalette.surfaceCard)
     .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 11, style: .continuous)
-        .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+        .stroke(WickPalette.surfaceBorder, lineWidth: 1)
+    )
+  }
+
+  private func sessionCard(_ s: CardSessionSummary) -> some View {
+    let accent = vm.toolAccentColor(for: s.tool)
+    let toolName = vm.displayTitle(for: s.tool)
+    let wsPath = s.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let wsName = wsPath.flatMap { $0.isEmpty ? nil : ($0 as NSString).lastPathComponent }
+    let titleText = PrivacyRedactor.redactText(s.title, enabled: vm.privacyMode)
+
+    return HStack(spacing: 0) {
+      RoundedRectangle(cornerRadius: 2)
+        .fill(accent)
+        .frame(width: 3.5)
+        .padding(.vertical, 8)
+        .padding(.leading, 6)
+
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 6) {
+          Text(toolName)
+            .font(.system(size: 10.5, weight: .semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(accent.opacity(0.14))
+            .foregroundColor(accent)
+            .clipShape(Capsule())
+
+          if s.isActive == true {
+            Text("进行中")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundColor(.green)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1.5)
+              .background(Color.green.opacity(0.14))
+              .clipShape(Capsule())
+          }
+
+          Text(titleText)
+            .font(.system(size: 12, weight: .semibold))
+            .lineLimit(1)
+
+          if let ws = wsName, !ws.isEmpty {
+            HStack(spacing: 3) {
+              Image(systemName: "folder")
+                .font(.system(size: 9.5))
+              Text(PrivacyRedactor.redactPath(ws, enabled: vm.privacyMode))
+                .lineLimit(1)
+            }
+            .font(.system(size: 10.5))
+            .foregroundColor(.secondary)
+          }
+
+          Spacer()
+
+          if let cost = s.estimatedCostUsd {
+            Text(PrivacyRedactor.redactCost(MeterFormat.usd(cost), enabled: vm.privacyMode))
+              .font(.system(size: 11, weight: .semibold))
+              .monospacedDigit()
+              .foregroundColor(WickPalette.accent)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1.5)
+              .background(WickPalette.accent.opacity(0.12))
+              .clipShape(Capsule())
+          }
+
+          if let lastMs = s.lastActiveAtMs {
+            Text(MeterFormat.timeText(lastMs))
+              .font(.system(size: 10.5))
+              .monospacedDigit()
+              .foregroundColor(.secondary)
+          }
+        }
+
+        HStack(spacing: 6) {
+          if let model = s.model, !model.isEmpty, model != "unknown" {
+            metricPill(model + ((s.modelCount ?? 1) > 1 ? " +\((s.modelCount ?? 1) - 1)" : ""))
+          }
+          if let turns = s.turnCount {
+            metricPill("\(turns) 轮")
+          }
+          metricPill(PrivacyRedactor.redactTokens(MeterFormat.tokens(s.totalTokens), enabled: vm.privacyMode))
+          if let tps = s.avgTps, tps > 0 {
+            metricPill(MeterFormat.tps(tps))
+          }
+          Spacer()
+          Button {
+            vm.selectedSessionForTimeline = SessionTimelineSelection(
+              tool: s.tool,
+              sessionId: s.sessionId,
+              title: wsName ?? s.title
+            )
+          } label: {
+            Label("时间轴", systemImage: "list.bullet.below.rectangle")
+              .font(.system(size: 10.5))
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+
+          if let ws = wsPath, !ws.isEmpty {
+            Button {
+              openWorkspacePath(ws)
+            } label: {
+              Label("打开目录", systemImage: "folder")
+                .font(.system(size: 10.5))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+          }
+        }
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 9)
+    }
+    .background(WickPalette.surfaceCard)
+    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 11, style: .continuous)
+        .stroke(WickPalette.surfaceBorder, lineWidth: 1)
     )
   }
 
@@ -359,7 +547,7 @@ struct RecentTurnsTabView: View {
       .foregroundColor(.primary.opacity(0.85))
       .padding(.horizontal, 7)
       .padding(.vertical, 2.5)
-      .background(Color.primary.opacity(0.055))
+      .background(WickPalette.surfaceSubtle)
       .clipShape(Capsule())
   }
 }

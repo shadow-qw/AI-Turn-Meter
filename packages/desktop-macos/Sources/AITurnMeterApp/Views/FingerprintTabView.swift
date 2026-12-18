@@ -27,7 +27,7 @@ struct FingerprintTabView: View {
   private func verdictColor(_ verdict: String) -> Color {
     switch verdict {
     case "healthy", "pass":
-      return CodexBarPalette.paceGreen
+      return WickPalette.paceGreen
     case "warning", "uncertain", "insufficient_data", "unavailable":
       return .orange
     case "degraded", "suspected_swap", "error":
@@ -97,7 +97,7 @@ struct FingerprintTabView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 14) {
         // 0. Official Provider Status Strip
-        let incMap = vm.fingerprintOverview?.incidents ?? vm.incidents
+        let incMap = (vm.fingerprintOverview?.incidents ?? [:]).merging(vm.incidents) { _, newer in newer }
         SettingsGroupCard {
           VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -115,7 +115,7 @@ struct FingerprintTabView: View {
             }
             HStack(spacing: 10) {
               ForEach(["codex", "claude", "cursor", "devin", "google"], id: \.self) { src in
-                let st = incMap[src]
+                let st = incMap[src] ?? (src == "google" ? (incMap["antigravity"] ?? incMap["gemini-cli"]) : nil)
                 let ind = st?.indicator ?? "unknown"
                 let dotColor: Color = ind == "none"
                   ? .green
@@ -222,7 +222,7 @@ struct FingerprintTabView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     }
-                    Text("\(codex.modelProvider) · \(codex.baseUrl)")
+                    Text("\(codex.modelProvider) · \(PrivacyRedactor.redactText(codex.baseUrl, enabled: vm.privacyMode))")
                       .font(.system(size: 10, design: .monospaced))
                       .foregroundColor(.secondary)
                       .lineLimit(1)
@@ -254,7 +254,8 @@ struct FingerprintTabView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     }
-                    Text(isCli ? (claude.cliPath ?? "claude CLI") : (claude.baseUrl ?? "https://api.anthropic.com"))
+                    let claudeTarget = isCli ? PrivacyRedactor.redactPath(claude.cliPath ?? "claude CLI", enabled: vm.privacyMode) : PrivacyRedactor.redactText(claude.baseUrl ?? "https://api.anthropic.com", enabled: vm.privacyMode)
+                    Text(claudeTarget)
                       .font(.system(size: 10, design: .monospaced))
                       .foregroundColor(.secondary)
                       .lineLimit(1)
@@ -285,7 +286,7 @@ struct FingerprintTabView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     }
-                    Text(codebuddy.cliPath ?? "codebuddy CLI")
+                    Text(PrivacyRedactor.redactPath(codebuddy.cliPath ?? "codebuddy CLI", enabled: vm.privacyMode))
                       .font(.system(size: 10, design: .monospaced))
                       .foregroundColor(.secondary)
                       .lineLimit(1)
@@ -316,7 +317,7 @@ struct FingerprintTabView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     }
-                    Text(cursor.cliPath ?? "cursor-agent CLI")
+                    Text(PrivacyRedactor.redactPath(cursor.cliPath ?? "cursor-agent CLI", enabled: vm.privacyMode))
                       .font(.system(size: 10, design: .monospaced))
                       .foregroundColor(.secondary)
                       .lineLimit(1)
@@ -351,7 +352,7 @@ struct FingerprintTabView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     }
-                    Text("\(protocolBadge(ep.protocolType)) · \(ep.baseUrl)")
+                    Text("\(protocolBadge(ep.protocolType)) · \(PrivacyRedactor.redactText(ep.baseUrl, enabled: vm.privacyMode))")
                       .font(.system(size: 10, design: .monospaced))
                       .foregroundColor(.secondary)
                       .lineLimit(1)
@@ -416,7 +417,7 @@ struct FingerprintTabView: View {
                   }
                   .buttonStyle(.plain)
                   .font(.system(size: 11))
-                  .foregroundColor(CodexBarPalette.accentBlue)
+                  .foregroundColor(WickPalette.accent)
                 }
               }
 
@@ -545,7 +546,7 @@ struct FingerprintTabView: View {
                             HStack(spacing: 6) {
                               Image(systemName: rd.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
                                 .font(.system(size: 10))
-                                .foregroundColor(rd.ok ? CodexBarPalette.paceGreen : .red)
+                                .foregroundColor(rd.ok ? WickPalette.paceGreen : WickPalette.critical)
                               Text("第 \(rd.index) 次")
                                 .font(.system(size: 10.5, weight: .medium))
                               if rd.ok {

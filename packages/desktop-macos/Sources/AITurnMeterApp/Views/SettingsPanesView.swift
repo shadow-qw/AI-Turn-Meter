@@ -221,9 +221,10 @@ struct ProviderSettingsDetailView: View {
 
             if (key != "claude" || vm.claudeQuotaEnabled), (card?.accountEmail != nil || card?.planTitle != nil) {
               Divider().padding(.leading, 14)
+              let acctDisplay = card?.accountEmail.map { PrivacyRedactor.redactEmail($0, enabled: vm.privacyMode) }
               settingsKVRow(
                 title: "账户",
-                value: [card?.accountEmail, card?.planTitle].compactMap { $0 }.joined(separator: " · ")
+                value: [acctDisplay, card?.planTitle].compactMap { $0 }.joined(separator: " · ")
               )
             }
           }
@@ -250,7 +251,7 @@ struct ProviderSettingsDetailView: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 12))
-                    .foregroundColor(CodexBarPalette.accentBlue)
+                    .foregroundColor(WickPalette.accent)
                   }
                   .padding(.horizontal, 14)
                   .padding(.vertical, 10)
@@ -276,7 +277,7 @@ struct ProviderSettingsDetailView: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 12))
-                    .foregroundColor(CodexBarPalette.accentBlue)
+                    .foregroundColor(WickPalette.accent)
                   }
                   .padding(.horizontal, 14)
                   .padding(.vertical, 10)
@@ -285,7 +286,7 @@ struct ProviderSettingsDetailView: View {
                     Text("网络代理")
                       .font(.system(size: 12.5))
                     Spacer()
-                    Text(vm.claudeActiveProxySummary)
+                    Text(vm.claudeProxyUrl.isEmpty ? vm.claudeActiveProxySummary : PrivacyRedactor.redactText(vm.claudeActiveProxySummary, enabled: vm.privacyMode))
                       .font(.system(size: 11.5))
                       .monospacedDigit()
                       .foregroundColor(vm.hasUsableClaudeProxy ? .secondary : .orange)
@@ -310,7 +311,7 @@ struct ProviderSettingsDetailView: View {
                       Text("最近轮次")
                         .font(.system(size: 12.5))
                       Spacer()
-                      Text(summary)
+                      Text(PrivacyRedactor.redactText(summary, enabled: vm.privacyMode))
                         .font(.system(size: 12))
                         .monospacedDigit()
                         .foregroundColor(.secondary)
@@ -322,7 +323,7 @@ struct ProviderSettingsDetailView: View {
                       }
                       .buttonStyle(.borderless)
                       .font(.system(size: 12))
-                      .foregroundColor(CodexBarPalette.accentBlue)
+                      .foregroundColor(WickPalette.accent)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -351,7 +352,7 @@ struct ProviderSettingsDetailView: View {
                 Divider().padding(.leading, 14)
                 settingsKVRow(
                   title: key == "cursor" ? "按需超额用量" : (key == "claude" ? "额外按量用量" : "附加额度"),
-                  value: resetCredits
+                  value: PrivacyRedactor.redactText(resetCredits, enabled: vm.privacyMode)
                 )
               }
               Divider().padding(.leading, 14)
@@ -378,7 +379,7 @@ struct ProviderSettingsDetailView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
-                .tint(CodexBarPalette.accentBlue)
+                .tint(WickPalette.accentFill)
                 .disabled(vm.busy)
 
                 Button(vm.hasCursorCookie ? "重登…" : "网页登录…") {
@@ -398,7 +399,7 @@ struct ProviderSettingsDetailView: View {
               .padding(.vertical, 10)
               if let resetCredits = card?.resetCreditsText, !resetCredits.isEmpty {
                 Divider().padding(.leading, 14)
-                settingsKVRow(title: "按需超额用量", value: resetCredits)
+                settingsKVRow(title: "按需超额用量", value: PrivacyRedactor.redactText(resetCredits, enabled: vm.privacyMode))
               }
               Divider().padding(.leading, 14)
             } else if key == "claude", !vm.claudeQuotaEnabled {
@@ -446,7 +447,7 @@ struct ProviderSettingsDetailView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
-                .tint(CodexBarPalette.accentBlue)
+                .tint(WickPalette.accentFill)
                 .disabled(vm.busy)
 
                 Button(vm.hasClaudeCookie ? "重登…" : "网页登录…") {
@@ -466,7 +467,7 @@ struct ProviderSettingsDetailView: View {
               .padding(.vertical, 10)
               if let resetCredits = card?.resetCreditsText, !resetCredits.isEmpty {
                 Divider().padding(.leading, 14)
-                settingsKVRow(title: "额外按量用量", value: resetCredits)
+                settingsKVRow(title: "额外按量用量", value: PrivacyRedactor.redactText(resetCredits, enabled: vm.privacyMode))
               }
               Divider().padding(.leading, 14)
             } else if let hint = card?.quotaHint, !hint.isEmpty {
@@ -488,12 +489,12 @@ struct ProviderSettingsDetailView: View {
             }
             settingsKVRow(
               title: "今日",
-              value: "\(MeterFormat.usd(card?.today.costUsd)) · \(MeterFormat.tokens(card?.today.totalTokens ?? 0))"
+              value: "\(PrivacyRedactor.redactCost(MeterFormat.usd(card?.today.costUsd), enabled: vm.privacyMode)) · \(PrivacyRedactor.redactTokens(MeterFormat.tokens(card?.today.totalTokens ?? 0), enabled: vm.privacyMode))"
             )
             Divider().padding(.leading, 14)
             settingsKVRow(
               title: "近 30 天",
-              value: "\(MeterFormat.usd(card?.days30.costUsd)) · \(MeterFormat.tokens(card?.days30.totalTokens ?? 0))"
+              value: "\(PrivacyRedactor.redactCost(MeterFormat.usd(card?.days30.costUsd), enabled: vm.privacyMode)) · \(PrivacyRedactor.redactTokens(MeterFormat.tokens(card?.days30.totalTokens ?? 0), enabled: vm.privacyMode))"
             )
           }
         }
@@ -521,9 +522,9 @@ struct ProviderSettingsDetailView: View {
 
   private func quotaBarColor(for level: QuotaHealthLevel) -> Color {
     switch level {
-    case .normal: return CodexBarPalette.tealBar
-    case .warning: return Color(red: 0.94, green: 0.56, blue: 0.14)
-    case .critical: return Color(red: 0.88, green: 0.24, blue: 0.24)
+    case .normal: return WickPalette.quotaNormal
+    case .warning: return WickPalette.warning
+    case .critical: return WickPalette.critical
     }
   }
 
@@ -564,7 +565,7 @@ struct ProviderSettingsDetailView: View {
                 .fill(Color(nsColor: .controlBackgroundColor))
                 .frame(width: 5.0, height: 8)
               RoundedRectangle(cornerRadius: 0.75)
-                .fill(CodexBarPalette.paceGreen)
+                .fill(WickPalette.paceGreen)
                 .frame(width: 2.0, height: 8)
             }
             .offset(x: paceX)
@@ -574,7 +575,7 @@ struct ProviderSettingsDetailView: View {
       .frame(height: 6)
 
       if let sub = win.subtitle, !sub.isEmpty {
-        Text(sub)
+        Text(PrivacyRedactor.redactText(sub, enabled: vm.privacyMode))
           .font(.system(size: 11))
           .monospacedDigit()
           .foregroundColor(.secondary)
@@ -729,23 +730,23 @@ struct ExternalProviderDetailView: View {
             .opacity(isDimmed ? 0.55 : 1.0)
             .disabled(isDimmed)
 
-            if let auth = meta?.auth, auth.isWebCookie {
+            if let auth = meta?.auth, auth.supportsUiAuth {
               Divider().padding(.leading, 14)
               HStack(spacing: 8) {
-                Text("登录授权")
+                Text(auth.isWebCookie ? "登录授权" : "凭证授权")
                   .font(.system(size: 12.5))
                 Spacer()
-                Text(meta?.hasCredentials == true ? "已授权" : "未授权")
+                Text(meta?.hasCredentials == true ? (auth.isWebCookie ? "已授权" : "已配置") : (auth.isWebCookie ? "未授权" : "未配置"))
                   .font(.system(size: 12))
                   .foregroundColor(meta?.hasCredentials == true ? .secondary : .orange)
-                Button(meta?.hasCredentials == true ? "同步登录态…" : auth.displayLabel + "…") {
+                Button(meta?.hasCredentials == true ? (auth.isWebCookie ? "同步登录态…" : "更新凭证…") : auth.displayLabel + "…") {
                   vm.startPluginLogin(key)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
-                .tint(CodexBarPalette.accentBlue)
+                .tint(WickPalette.accentFill)
                 if meta?.hasCredentials == true {
-                  Button("退出登录") {
+                  Button(auth.isWebCookie ? "退出登录" : "清除凭证") {
                     vm.clearPluginCredentials(key)
                   }
                   .buttonStyle(.borderless)
@@ -772,7 +773,7 @@ struct ExternalProviderDetailView: View {
                 }
                 .buttonStyle(.borderless)
                 .font(.system(size: 12))
-                .foregroundColor(CodexBarPalette.accentBlue)
+                .foregroundColor(WickPalette.accent)
                 Button("目录") {
                   vm.openProvidersFolder()
                 }
@@ -794,9 +795,10 @@ struct ExternalProviderDetailView: View {
 
             if card?.accountEmail != nil || card?.planTitle != nil {
               Divider().padding(.leading, 14)
+              let acctDisplay = card?.accountEmail.map { PrivacyRedactor.redactEmail($0, enabled: vm.privacyMode) }
               settingsKVRow(
                 title: "账户",
-                value: [card?.accountEmail, card?.planTitle].compactMap { $0 }.joined(separator: " · ")
+                value: [acctDisplay, card?.planTitle].compactMap { $0 }.joined(separator: " · ")
               )
               .opacity(isDimmed ? 0.55 : 1.0)
             }
@@ -848,47 +850,47 @@ struct ExternalProviderDetailView: View {
               if vm.quotaDisplayMode == .used, let used = periodUsed {
                 settingsKVRow(
                   title: "\(periodLabel)已消耗",
-                  value: MeterFormat.money(used, symbol: curSym),
+                  value: PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode),
                   valueColor: .primary
                 )
                 Divider().padding(.leading, 14)
                 settingsKVRow(
                   title: "\(periodLabel)剩余余额",
-                  value: MeterFormat.money(rem, symbol: curSym)
+                  value: PrivacyRedactor.redactCost(MeterFormat.money(rem, symbol: curSym), enabled: vm.privacyMode)
                 )
               } else {
                 settingsKVRow(
                   title: "\(periodLabel)剩余余额",
-                  value: MeterFormat.money(rem, symbol: curSym),
+                  value: PrivacyRedactor.redactCost(MeterFormat.money(rem, symbol: curSym), enabled: vm.privacyMode),
                   valueColor: .primary
                 )
                 if let used = periodUsed {
                   Divider().padding(.leading, 14)
-                  settingsKVRow(title: "\(periodLabel)已消耗", value: MeterFormat.money(used, symbol: curSym))
+                  settingsKVRow(title: "\(periodLabel)已消耗", value: PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode))
                 }
               }
               if let limit = b?.periodLimit, limit > 0 {
                 Divider().padding(.leading, 14)
-                settingsKVRow(title: "\(periodLabel)限额", value: MeterFormat.money(limit, symbol: curSym))
+                settingsKVRow(title: "\(periodLabel)限额", value: PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode))
               }
               Divider().padding(.leading, 14)
               settingsKVRow(
                 title: "今日消耗",
-                value: MeterFormat.money(b?.todayCost ?? card?.today.costUsd, symbol: curSym)
+                value: PrivacyRedactor.redactCost(MeterFormat.money(b?.todayCost ?? card?.today.costUsd, symbol: curSym), enabled: vm.privacyMode)
               )
             } else {
               settingsKVRow(
                 title: "今日消耗",
-                value: MeterFormat.money(b?.todayCost ?? card?.today.costUsd, symbol: curSym)
+                value: PrivacyRedactor.redactCost(MeterFormat.money(b?.todayCost ?? card?.today.costUsd, symbol: curSym), enabled: vm.privacyMode)
               )
               Divider().padding(.leading, 14)
               settingsKVRow(
                 title: "\(periodLabel)已消耗",
-                value: MeterFormat.money(periodUsed ?? card?.days30.costUsd, symbol: curSym)
+                value: PrivacyRedactor.redactCost(MeterFormat.money(periodUsed ?? card?.days30.costUsd, symbol: curSym), enabled: vm.privacyMode)
               )
               if let limit = b?.periodLimit, limit > 0 {
                 Divider().padding(.leading, 14)
-                settingsKVRow(title: "\(periodLabel)限额", value: MeterFormat.money(limit, symbol: curSym))
+                settingsKVRow(title: "\(periodLabel)限额", value: PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode))
               }
             }
           }
@@ -911,12 +913,12 @@ struct ExternalProviderDetailView: View {
               VStack(alignment: .leading, spacing: 10) {
                 HStack {
                   if let pt = hoveredDay {
-                    Text("\(pt.date) · \(MeterFormat.money(pt.costUsd, symbol: curSym))")
+                    Text("\(pt.date) · \(PrivacyRedactor.redactCost(MeterFormat.money(pt.costUsd, symbol: curSym), enabled: vm.privacyMode))")
                       .font(.system(size: 11.5, weight: .medium))
                       .monospacedDigit()
                   } else {
                     let peakCost = daily.compactMap(\.costUsd).max() ?? 0
-                    Text("日峰值 \(MeterFormat.money(peakCost, symbol: curSym))")
+                    Text("日峰值 \(PrivacyRedactor.redactCost(MeterFormat.money(peakCost, symbol: curSym), enabled: vm.privacyMode))")
                       .font(.system(size: 11.5))
                       .monospacedDigit()
                       .foregroundColor(.secondary)
@@ -938,7 +940,7 @@ struct ExternalProviderDetailView: View {
                       RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(
                           val > 0
-                            ? (isHov ? CodexBarPalette.accentBlue : CodexBarPalette.tealBar)
+                            ? (isHov ? WickPalette.accentFill : WickPalette.chartBar)
                             : Color.primary.opacity(isHov ? 0.24 : 0.08)
                         )
                         .frame(maxWidth: .infinity)
@@ -1050,11 +1052,13 @@ struct ExternalProviderDetailView: View {
                           .foregroundColor(.secondary)
                       }
                       if let limit = item.limit, limit > 0 {
-                        Text("\(MeterFormat.money(item.cost, symbol: curSym)) / \(MeterFormat.money(limit, symbol: curSym))")
+                        let usedStr = PrivacyRedactor.redactCost(MeterFormat.money(item.cost, symbol: curSym), enabled: vm.privacyMode)
+                        let limStr = PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode)
+                        Text("\(usedStr) / \(limStr)")
                           .font(.system(size: 12, weight: .semibold))
                           .monospacedDigit()
                       } else if let cost = item.cost {
-                        Text(MeterFormat.money(cost, symbol: curSym))
+                        Text(PrivacyRedactor.redactCost(MeterFormat.money(cost, symbol: curSym), enabled: vm.privacyMode))
                           .font(.system(size: 12, weight: .semibold))
                           .monospacedDigit()
                       }
@@ -1065,7 +1069,7 @@ struct ExternalProviderDetailView: View {
                         ZStack(alignment: .leading) {
                           Capsule().fill(Color.primary.opacity(0.08))
                           Capsule()
-                            .fill((item.usagePct ?? 0) >= 90 && item.limit != nil ? Color.red.opacity(0.85) : CodexBarPalette.tealBar)
+                            .fill((item.usagePct ?? 0) >= 90 && item.limit != nil ? WickPalette.critical : WickPalette.quotaNormal)
                             .frame(width: max(4, geo.size.width * CGFloat(barFrac)))
                         }
                       }
@@ -1073,7 +1077,7 @@ struct ExternalProviderDetailView: View {
                     }
 
                     if let sub = item.subtitle, !sub.isEmpty {
-                      Text(sub)
+                      Text(PrivacyRedactor.redactText(sub, enabled: vm.privacyMode))
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -1105,9 +1109,9 @@ struct ExternalProviderDetailView: View {
 
   private func externalQuotaBarColor(for level: QuotaHealthLevel) -> Color {
     switch level {
-    case .normal: return CodexBarPalette.tealBar
-    case .warning: return Color(red: 0.94, green: 0.56, blue: 0.14)
-    case .critical: return Color(red: 0.88, green: 0.24, blue: 0.24)
+    case .normal: return WickPalette.quotaNormal
+    case .warning: return WickPalette.warning
+    case .critical: return WickPalette.critical
     }
   }
 
@@ -1133,7 +1137,7 @@ struct ExternalProviderDetailView: View {
 
       GeometryReader { geo in
         ZStack(alignment: .leading) {
-          Capsule().fill(Color.primary.opacity(0.09))
+          Capsule().fill(WickPalette.trackBackground)
           if clamped > 0 {
             Capsule()
               .fill(barColor)
@@ -1147,7 +1151,7 @@ struct ExternalProviderDetailView: View {
                 .fill(Color(nsColor: .controlBackgroundColor))
                 .frame(width: 5.0, height: 8)
               RoundedRectangle(cornerRadius: 0.75)
-                .fill(CodexBarPalette.paceGreen)
+                .fill(WickPalette.paceGreen)
                 .frame(width: 2.0, height: 8)
             }
             .offset(x: paceX)
@@ -1164,9 +1168,9 @@ struct ExternalProviderDetailView: View {
            let limit = b.periodLimit, limit > 0,
            let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
           let curSym = card?.resolvedCurrencySymbol ?? "$"
-          return "已用 \(MeterFormat.money(used, symbol: curSym)) / 限额 \(MeterFormat.money(limit, symbol: curSym))"
+          return "已用 \(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode)) / 限额 \(PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode))"
         }
-        return win.subtitle
+        return win.subtitle.map { PrivacyRedactor.redactText($0, enabled: vm.privacyMode) }
       }()
       if let sub = resolvedSub, !sub.isEmpty {
         Text(sub)
@@ -1192,12 +1196,12 @@ struct PluginsSettingsPaneView: View {
         VStack(spacing: 12) {
           Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "puzzlepiece.extension")
             .font(.system(size: 28, weight: .light))
-            .foregroundColor(isDropTargeted ? CodexBarPalette.accentBlue : .secondary)
+            .foregroundColor(isDropTargeted ? WickPalette.accent : .secondary)
 
           VStack(spacing: 3) {
             Text(isDropTargeted ? "松开即可校验并导入插件" : "拖拽 .mjs 插件文件到这里导入")
               .font(.system(size: 13.5, weight: .semibold))
-              .foregroundColor(isDropTargeted ? CodexBarPalette.accentBlue : .primary)
+              .foregroundColor(isDropTargeted ? WickPalette.accent : .primary)
             Text("插件自动校验语法后保存在本机用户目录，软件升级不会覆盖，也不会写入公开仓库")
               .font(.system(size: 11.5))
               .foregroundColor(.secondary)
@@ -1211,7 +1215,7 @@ struct PluginsSettingsPaneView: View {
               Label("选择 .mjs 文件导入…", systemImage: "folder.badge.plus")
             }
             .buttonStyle(.borderedProminent)
-            .tint(CodexBarPalette.accentBlue)
+            .tint(WickPalette.accentFill)
             .controlSize(.regular)
             .disabled(vm.pluginImportBusy)
 
@@ -1231,7 +1235,7 @@ struct PluginsSettingsPaneView: View {
             }
             .buttonStyle(.borderless)
             .font(.system(size: 11.5))
-            .foregroundColor(CodexBarPalette.accentBlue)
+            .foregroundColor(WickPalette.accent)
 
             Text("·")
               .foregroundColor(.secondary.opacity(0.5))
@@ -1262,14 +1266,14 @@ struct PluginsSettingsPaneView: View {
           RoundedRectangle(cornerRadius: 12, style: .continuous)
             .fill(
               isDropTargeted
-                ? CodexBarPalette.accentBlue.opacity(0.08)
-                : Color(nsColor: .controlBackgroundColor)
+                ? WickPalette.accent.opacity(0.08)
+                : WickPalette.surfaceCard
             )
         )
         .overlay(
           RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(
-              isDropTargeted ? CodexBarPalette.accentBlue : Color.primary.opacity(0.14),
+              isDropTargeted ? WickPalette.accent : Color.primary.opacity(0.14),
               style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: [5, 4])
             )
         )
@@ -1286,7 +1290,7 @@ struct PluginsSettingsPaneView: View {
               .font(.system(size: 12.5, weight: .semibold))
               .foregroundColor(.secondary)
             Spacer()
-            Text(vm.providersDir)
+            Text(PrivacyRedactor.redactPath(vm.providersDir, enabled: vm.privacyMode))
               .font(.system(size: 10.5, design: .monospaced))
               .foregroundColor(.secondary.opacity(0.8))
               .lineLimit(1)
@@ -1357,7 +1361,7 @@ struct PluginsSettingsPaneView: View {
                       if let win = firstWin {
                         let pct = Int(vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct).rounded())
                         let costStr = (card?.billingSummary?.periodCost ?? card?.days30.costUsd)
-                          .map { " · \(MeterFormat.money($0, symbol: sym))" } ?? ""
+                          .map { " · \(PrivacyRedactor.redactCost(MeterFormat.money($0, symbol: sym), enabled: vm.privacyMode))" } ?? ""
                         return "\(win.title) \(vm.quotaDisplayMode.verbLabel) \(pct)%\(costStr)"
                       }
                       return meta.fileName ?? meta.key
@@ -1383,7 +1387,7 @@ struct PluginsSettingsPaneView: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11.5))
-                    .foregroundColor(CodexBarPalette.accentBlue)
+                    .foregroundColor(WickPalette.accent)
                   }
 
                   Button {
@@ -1546,7 +1550,7 @@ struct PluginCodeImportSheetView: View {
           }
         }
         .buttonStyle(.borderedProminent)
-        .tint(CodexBarPalette.accentBlue)
+        .tint(WickPalette.accentFill)
         .disabled(
           vm.pluginImportBusy ||
           fileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
@@ -1564,30 +1568,32 @@ struct GeneralSettingsPaneView: View {
   @State private var budgetDailyText: String = ""
   @State private var budgetWeeklyText: String = ""
   @State private var budgetFieldsLoaded: Bool = false
+  @State private var userEditedBudgets: Bool = false
   @State private var quotaRefreshText: String = ""
   @State private var quotaRefreshLoaded: Bool = false
+  @State private var userEditedQuota: Bool = false
 
-  private func syncQuotaRefreshField(vm: MeterViewModel) {
-    if !quotaRefreshLoaded {
-      quotaRefreshText = vm.quotaRefreshSecs > 0 ? String(Int(vm.quotaRefreshSecs)) : ""
-      quotaRefreshLoaded = true
-    }
+  private func syncQuotaRefreshField(vm: MeterViewModel, force: Bool = false) {
+    guard !quotaRefreshLoaded || (force && !userEditedQuota) else { return }
+    quotaRefreshText = vm.quotaRefreshSecs > 0 ? String(Int(vm.quotaRefreshSecs)) : ""
+    quotaRefreshLoaded = true
   }
 
   private func saveQuotaRefresh() {
+    userEditedQuota = false
     let secs = Double(quotaRefreshText.trimmingCharacters(in: .whitespaces)) ?? 0
     vm.setQuotaRefreshSecs(secs)
   }
 
-  private func syncBudgetFields(vm: MeterViewModel) {
-    if !budgetFieldsLoaded {
-      budgetDailyText = vm.costBudgetDailyUsd > 0 ? String(vm.costBudgetDailyUsd) : ""
-      budgetWeeklyText = vm.costBudgetWeeklyUsd > 0 ? String(vm.costBudgetWeeklyUsd) : ""
-      budgetFieldsLoaded = true
-    }
+  private func syncBudgetFields(vm: MeterViewModel, force: Bool = false) {
+    guard !budgetFieldsLoaded || (force && !userEditedBudgets) else { return }
+    budgetDailyText = vm.costBudgetDailyUsd > 0 ? String(vm.costBudgetDailyUsd) : ""
+    budgetWeeklyText = vm.costBudgetWeeklyUsd > 0 ? String(vm.costBudgetWeeklyUsd) : ""
+    budgetFieldsLoaded = true
   }
 
   private func saveBudgets() {
+    userEditedBudgets = false
     let daily = Double(budgetDailyText.trimmingCharacters(in: .whitespaces)) ?? 0
     let weekly = Double(budgetWeeklyText.trimmingCharacters(in: .whitespaces)) ?? 0
     vm.setCostBudgets(dailyUsd: daily, weeklyUsd: weekly)
@@ -1678,7 +1684,10 @@ struct GeneralSettingsPaneView: View {
                 Text("日")
                   .font(.system(size: 11))
                   .foregroundColor(.secondary)
-                TextField("不限", text: $budgetDailyText)
+                TextField("不限", text: Binding(
+                  get: { budgetDailyText },
+                  set: { budgetDailyText = $0; userEditedBudgets = true }
+                ))
                   .textFieldStyle(.roundedBorder)
                   .frame(width: 62)
                   .font(.system(size: 11.5))
@@ -1686,7 +1695,10 @@ struct GeneralSettingsPaneView: View {
                 Text("周")
                   .font(.system(size: 11))
                   .foregroundColor(.secondary)
-                TextField("不限", text: $budgetWeeklyText)
+                TextField("不限", text: Binding(
+                  get: { budgetWeeklyText },
+                  set: { budgetWeeklyText = $0; userEditedBudgets = true }
+                ))
                   .textFieldStyle(.roundedBorder)
                   .frame(width: 62)
                   .font(.system(size: 11.5))
@@ -1700,12 +1712,16 @@ struct GeneralSettingsPaneView: View {
             if let budgets = vm.usageData?.costBudgets {
               HStack(spacing: 12) {
                 if let d = budgets.daily {
-                  Text(String(format: "今日 $%.2f / $%.2f (%.0f%%)", d.usedUsd, d.limitUsd, d.pct))
+                  let usedStr = PrivacyRedactor.redactCost(MeterFormat.usd(d.usedUsd), enabled: vm.privacyMode)
+                  let limStr = PrivacyRedactor.redactCost(MeterFormat.usd(d.limitUsd), enabled: vm.privacyMode)
+                  Text("今日 \(usedStr) / \(limStr) (\(Int(d.pct.rounded()))%)")
                     .font(.system(size: 10.5))
                     .foregroundColor(d.exceeded ? .red : .secondary)
                 }
                 if let w = budgets.weekly {
-                  Text(String(format: "本周 $%.2f / $%.2f (%.0f%%)", w.usedUsd, w.limitUsd, w.pct))
+                  let usedStr = PrivacyRedactor.redactCost(MeterFormat.usd(w.usedUsd), enabled: vm.privacyMode)
+                  let limStr = PrivacyRedactor.redactCost(MeterFormat.usd(w.limitUsd), enabled: vm.privacyMode)
+                  Text("本周 \(usedStr) / \(limStr) (\(Int(w.pct.rounded()))%)")
                     .font(.system(size: 10.5))
                     .foregroundColor(w.exceeded ? .red : .secondary)
                 }
@@ -1713,10 +1729,14 @@ struct GeneralSettingsPaneView: View {
               }
               if let magpie = budgets.magpie, magpie.trailing7dTurns > 0 {
                 HStack(spacing: 12) {
-                  Text(String(format: "Magpie 今日 $%.2f · %@", magpie.todayCostUsd, MeterFormat.tokens(Int(magpie.todayTokens))))
+                  let mTodayCost = PrivacyRedactor.redactCost(MeterFormat.usd(magpie.todayCostUsd), enabled: vm.privacyMode)
+                  let mTodayTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(Int(magpie.todayTokens)), enabled: vm.privacyMode)
+                  let m7dCost = PrivacyRedactor.redactCost(MeterFormat.usd(magpie.trailing7dCostUsd), enabled: vm.privacyMode)
+                  let m7dTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(Int(magpie.trailing7dTokens)), enabled: vm.privacyMode)
+                  Text("Magpie 今日 \(mTodayCost) · \(mTodayTok)")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
-                  Text(String(format: "近 7 日 $%.2f · %@", magpie.trailing7dCostUsd, MeterFormat.tokens(Int(magpie.trailing7dTokens))))
+                  Text("近 7 日 \(m7dCost) · \(m7dTok)")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
                   if let tps = magpie.trailing7dTps, tps > 0 {
@@ -1736,13 +1756,19 @@ struct GeneralSettingsPaneView: View {
           .padding(.horizontal, 14)
           .padding(.vertical, 8)
           .onAppear { syncBudgetFields(vm: vm) }
+          .onChange(of: vm.daemonConfigLoadedCount) { _ in
+            syncBudgetFields(vm: vm, force: true)
+          }
 
           Divider().padding(.leading, 14)
           HStack(spacing: 10) {
             Text("配额刷新间隔 (秒)")
               .font(.system(size: 12.5))
             Spacer()
-            TextField("45", text: $quotaRefreshText)
+            TextField("45", text: Binding(
+              get: { quotaRefreshText },
+              set: { quotaRefreshText = $0; userEditedQuota = true }
+            ))
               .textFieldStyle(.roundedBorder)
               .frame(width: 62)
               .font(.system(size: 11.5))
@@ -1755,6 +1781,9 @@ struct GeneralSettingsPaneView: View {
           .padding(.horizontal, 14)
           .padding(.vertical, 8)
           .onAppear { syncQuotaRefreshField(vm: vm) }
+          .onChange(of: vm.daemonConfigLoadedCount) { _ in
+            syncQuotaRefreshField(vm: vm, force: true)
+          }
         }
 
         GeneralAdvancedSettingsSection(vm: vm)
@@ -1791,7 +1820,7 @@ struct GeneralSettingsPaneView: View {
                 vm.pickAndImportPluginFiles()
               }
               .buttonStyle(.borderedProminent)
-              .tint(CodexBarPalette.accentBlue)
+              .tint(WickPalette.accentFill)
               .controlSize(.small)
               .disabled(vm.pluginImportBusy)
 
@@ -1875,9 +1904,10 @@ struct AboutSettingsPaneView: View {
   var body: some View {
     VStack(spacing: 12) {
       Spacer()
-      Image(systemName: "gauge.with.dots.needle.67percent")
-        .font(.system(size: 34, weight: .medium))
-        .foregroundColor(.secondary)
+      Image(nsImage: NSApplication.shared.applicationIconImage)
+        .resizable()
+        .aspectRatio(contentMode: .fit)
+        .frame(width: 56, height: 56)
       Text("Wick")
         .font(.system(size: 16, weight: .semibold))
       Text("v\(vm.version)")
@@ -1960,6 +1990,11 @@ private struct ProviderMultiAccountSection: View {
   @State private var labelText = ""
   @State private var emailText = ""
   @State private var pathOrCookieText = ""
+  @State private var pendingDeleteTitle = ""
+  @State private var pendingDeleteId: String? = nil
+  @State private var pendingDeleteTool: String? = nil
+  @State private var pendingDeleteAccountKey: String? = nil
+  @State private var showDeleteConfirm = false
 
   private var matchingCached: [CachedAccountQuotaRow] {
     vm.cachedAccounts.filter { $0.tool == tool }
@@ -1993,9 +2028,14 @@ private struct ProviderMultiAccountSection: View {
             .foregroundColor(.secondary)
         } else {
           ForEach(matchingCached) { row in
+            let title: String = {
+              if let lbl = row.label, !lbl.isEmpty {
+                return PrivacyRedactor.redactText(lbl, enabled: vm.privacyMode)
+              }
+              return PrivacyRedactor.redactEmail(row.accountEmail ?? row.accountKey, enabled: vm.privacyMode)
+            }()
             HStack(spacing: 8) {
               VStack(alignment: .leading, spacing: 1) {
-                let title = (row.label?.isEmpty == false ? row.label! : PrivacyRedactor.redactEmail(row.accountEmail ?? row.accountKey, enabled: vm.privacyMode))
                 Text(title)
                   .font(.system(size: 12, weight: .medium))
                 if let plan = row.planTitle {
@@ -2006,7 +2046,11 @@ private struct ProviderMultiAccountSection: View {
               }
               Spacer()
               Button("删除") {
-                vm.deleteAccount(tool: row.tool, accountKey: row.accountKey)
+                pendingDeleteTitle = title
+                pendingDeleteId = nil
+                pendingDeleteTool = row.tool
+                pendingDeleteAccountKey = row.accountKey
+                showDeleteConfirm = true
               }
               .buttonStyle(.borderless)
               .font(.system(size: 11))
@@ -2015,9 +2059,18 @@ private struct ProviderMultiAccountSection: View {
           }
 
           ForEach(matchingProfiles) { p in
+            let profileTitle: String = {
+              if let lbl = p.label, !lbl.isEmpty {
+                return PrivacyRedactor.redactText(lbl, enabled: vm.privacyMode)
+              }
+              if let email = p.email, !email.isEmpty {
+                return PrivacyRedactor.redactEmail(email, enabled: vm.privacyMode)
+              }
+              return PrivacyRedactor.redactText(p.id, enabled: vm.privacyMode)
+            }()
             HStack(spacing: 8) {
               VStack(alignment: .leading, spacing: 1) {
-                Text(p.label ?? p.email ?? p.id)
+                Text(profileTitle)
                   .font(.system(size: 12, weight: .medium))
                 let sub = p.geminiRoot ?? p.codexHome ?? (p.hasCookie == true ? "已存凭证 (Keychain/本地)" : "配置档")
                 Text(PrivacyRedactor.redactPath(sub, enabled: vm.privacyMode))
@@ -2026,7 +2079,11 @@ private struct ProviderMultiAccountSection: View {
               }
               Spacer()
               Button("移除") {
-                vm.deleteAccount(id: p.id)
+                pendingDeleteTitle = profileTitle
+                pendingDeleteId = p.id
+                pendingDeleteTool = nil
+                pendingDeleteAccountKey = nil
+                showDeleteConfirm = true
               }
               .buttonStyle(.borderless)
               .font(.system(size: 11))
@@ -2046,14 +2103,20 @@ private struct ProviderMultiAccountSection: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11.5))
             }
-            TextField(
-              tool == "antigravity"
-                ? "Gemini 配置目录路径（如 ~/.gemini-work）"
-                : (tool == "codex" ? "Codex Home 目录（如 ~/.codex-work）" : "独立 Cookie 值"),
-              text: $pathOrCookieText
-            )
-            .textFieldStyle(.roundedBorder)
-            .font(.system(size: 11.5))
+            if isPathBased {
+              TextField(
+                tool == "antigravity"
+                  ? "Gemini 配置目录路径（如 ~/.gemini-work）"
+                  : "Codex Home 目录（如 ~/.codex-work）",
+                text: $pathOrCookieText
+              )
+              .textFieldStyle(.roundedBorder)
+              .font(.system(size: 11.5))
+            } else {
+              SecureField("独立 Cookie 值", text: $pathOrCookieText)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+            }
             HStack {
               Spacer()
               Button("保存账号") {
@@ -2080,6 +2143,14 @@ private struct ProviderMultiAccountSection: View {
       .padding(14)
     }
     .onAppear { vm.fetchAccounts() }
+    .alert("确认删除账号配置？", isPresented: $showDeleteConfirm) {
+      Button("取消", role: .cancel) {}
+      Button("删除", role: .destructive) {
+        vm.deleteAccount(id: pendingDeleteId, tool: pendingDeleteTool, accountKey: pendingDeleteAccountKey)
+      }
+    } message: {
+      Text("将移除「\(pendingDeleteTitle)」的账号配置或缓存快照。")
+    }
   }
 }
 
@@ -2159,7 +2230,13 @@ private struct GeneralAdvancedSettingsSection: View {
   @State private var webhookTestResult: String? = nil
   @State private var webhookTesting: Bool = false
   @State private var feeTexts: [String: String] = [:]
+  @State private var toolBudgetTexts: [String: (daily: String, weekly: String, monthly: String)] = [:]
+  @State private var unpricedExpanded: Bool = false
+  @State private var unpricedCopied: Bool = false
   @State private var loaded: Bool = false
+  @State private var userEditedAlerts: Bool = false
+  @State private var userEditedFees: Bool = false
+  @State private var userEditedToolBudgets: Bool = false
 
   private let roiTools: [(String, String)] = [
     ("codex", "Codex"),
@@ -2169,16 +2246,35 @@ private struct GeneralAdvancedSettingsSection: View {
     ("devin", "Devin"),
   ]
 
-  private func syncFromVm() {
-    warnPctText = String(Int(vm.alertConfig.quotaWarningPct.rounded()))
-    critPctText = String(Int(vm.alertConfig.quotaCriticalPct.rounded()))
-    paceEnabled = vm.alertConfig.paceAlertEnabled
-    quietStartText = vm.alertConfig.quietHoursStart.map { "\($0)" } ?? ""
-    quietEndText = vm.alertConfig.quietHoursEnd.map { "\($0)" } ?? ""
-    monthlyBudgetText = vm.costBudgetMonthlyUsd > 0 ? String(vm.costBudgetMonthlyUsd) : ""
-    for (k, _) in roiTools {
-      if let f = vm.planFeesUsd[k], f > 0 {
-        feeTexts[k] = String(f)
+  private func syncFromVm(force: Bool = false) {
+    if !loaded || (force && !userEditedAlerts) {
+      warnPctText = String(Int(vm.alertConfig.quotaWarningPct.rounded()))
+      critPctText = String(Int(vm.alertConfig.quotaCriticalPct.rounded()))
+      paceEnabled = vm.alertConfig.paceAlertEnabled
+      quietStartText = vm.alertConfig.quietHoursStart.map { "\($0)" } ?? ""
+      quietEndText = vm.alertConfig.quietHoursEnd.map { "\($0)" } ?? ""
+      monthlyBudgetText = vm.costBudgetMonthlyUsd > 0 ? String(vm.costBudgetMonthlyUsd) : ""
+    }
+    if !loaded || (force && !userEditedFees) {
+      for (k, _) in roiTools {
+        if let f = vm.planFeesUsd[k], f > 0 {
+          feeTexts[k] = String(f)
+        } else if force {
+          feeTexts.removeValue(forKey: k)
+        }
+      }
+    }
+    if !loaded || (force && !userEditedToolBudgets) {
+      for (k, _) in roiTools {
+        if let tb = vm.toolBudgetsConfig[k] {
+          toolBudgetTexts[k] = (
+            daily: tb.dailyUsd.map { $0 > 0 ? String($0) : "" } ?? "",
+            weekly: tb.weeklyUsd.map { $0 > 0 ? String($0) : "" } ?? "",
+            monthly: tb.monthlyUsd.map { $0 > 0 ? String($0) : "" } ?? ""
+          )
+        } else if force {
+          toolBudgetTexts.removeValue(forKey: k)
+        }
       }
     }
   }
@@ -2242,6 +2338,7 @@ private struct GeneralAdvancedSettingsSection: View {
               .font(.system(size: 12.5, weight: .semibold))
             Spacer()
             Button("保存告警配置") {
+              userEditedAlerts = false
               var next = vm.alertConfig
               next.quotaWarningPct = Double(warnPctText) ?? next.quotaWarningPct
               next.quotaCriticalPct = Double(critPctText) ?? next.quotaCriticalPct
@@ -2258,30 +2355,30 @@ private struct GeneralAdvancedSettingsSection: View {
           HStack(spacing: 10) {
             Text("低额 / 告急 (%)")
               .font(.system(size: 11.5))
-            TextField("20", text: $warnPctText)
+            TextField("20", text: Binding(get: { warnPctText }, set: { warnPctText = $0; userEditedAlerts = true }))
               .textFieldStyle(.roundedBorder)
               .frame(width: 48)
-            TextField("5", text: $critPctText)
+            TextField("5", text: Binding(get: { critPctText }, set: { critPctText = $0; userEditedAlerts = true }))
               .textFieldStyle(.roundedBorder)
               .frame(width: 48)
-            Toggle("速率提前预警", isOn: $paceEnabled)
+            Toggle("速率提前预警", isOn: Binding(get: { paceEnabled }, set: { paceEnabled = $0; userEditedAlerts = true }))
               .font(.system(size: 11.5))
           }
 
           HStack(spacing: 10) {
             Text("静默时段 (小时)")
               .font(.system(size: 11.5))
-            TextField("23", text: $quietStartText)
+            TextField("23", text: Binding(get: { quietStartText }, set: { quietStartText = $0; userEditedAlerts = true }))
               .textFieldStyle(.roundedBorder)
               .frame(width: 48)
             Text("~")
-            TextField("8", text: $quietEndText)
+            TextField("8", text: Binding(get: { quietEndText }, set: { quietEndText = $0; userEditedAlerts = true }))
               .textFieldStyle(.roundedBorder)
               .frame(width: 48)
             Spacer()
             Text("月度预算 ($)")
               .font(.system(size: 11.5))
-            TextField("0", text: $monthlyBudgetText)
+            TextField("0", text: Binding(get: { monthlyBudgetText }, set: { monthlyBudgetText = $0; userEditedAlerts = true }))
               .textFieldStyle(.roundedBorder)
               .frame(width: 64)
           }
@@ -2302,6 +2399,16 @@ private struct GeneralAdvancedSettingsSection: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            if vm.hasWebhookUrl || vm.hasWebhookSecret {
+              Button("清除", role: .destructive) {
+                webhookUrlText = ""
+                webhookSecretText = ""
+                webhookTestResult = nil
+                vm.saveWebhook(url: "", secret: "")
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+            }
             Button(webhookTesting ? "发送中…" : "测试") {
               webhookTesting = true
               let u = webhookUrlText.isEmpty ? nil : webhookUrlText
@@ -2336,6 +2443,7 @@ private struct GeneralAdvancedSettingsSection: View {
               .font(.system(size: 12.5, weight: .semibold))
             Spacer()
             Button("保存月费") {
+              userEditedFees = false
               var out: [String: Double] = [:]
               for (k, _) in roiTools {
                 if let val = Double((feeTexts[k] ?? "").trimmingCharacters(in: .whitespaces)), val > 0 {
@@ -2355,10 +2463,95 @@ private struct GeneralAdvancedSettingsSection: View {
                   .foregroundColor(.secondary)
                 TextField("0", text: Binding(
                   get: { feeTexts[k] ?? "" },
-                  set: { feeTexts[k] = $0 }
+                  set: { feeTexts[k] = $0; userEditedFees = true }
                 ))
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11.5))
+              }
+            }
+          }
+        }
+        .padding(14)
+      }
+
+      // Per-Tool Cost Budgets
+      SettingsGroupCard {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("按工具成本预算（USD）")
+              .font(.system(size: 12.5, weight: .semibold))
+            Spacer()
+            Button("保存工具预算") {
+              userEditedToolBudgets = false
+              var out: [String: ToolBudgetConfig] = [:]
+              for (k, _) in roiTools {
+                let row = toolBudgetTexts[k] ?? ("", "", "")
+                let d = Double(row.daily.trimmingCharacters(in: .whitespaces))
+                let w = Double(row.weekly.trimmingCharacters(in: .whitespaces))
+                let m = Double(row.monthly.trimmingCharacters(in: .whitespaces))
+                let cfg = ToolBudgetConfig(
+                  dailyUsd: (d ?? 0) > 0 ? d : nil,
+                  weeklyUsd: (w ?? 0) > 0 ? w : nil,
+                  monthlyUsd: (m ?? 0) > 0 ? m : nil
+                )
+                if cfg.dailyUsd != nil || cfg.weeklyUsd != nil || cfg.monthlyUsd != nil {
+                  out[k] = cfg
+                }
+              }
+              vm.saveToolBudgets(out)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+          }
+          VStack(spacing: 6) {
+            ForEach(roiTools, id: \.0) { k, title in
+              let snap = vm.usageData?.costBudgets?.byTool?[k]
+              HStack(spacing: 8) {
+                Text(title)
+                  .font(.system(size: 11, weight: .medium))
+                  .frame(width: 72, alignment: .leading)
+                TextField("日 $", text: Binding(
+                  get: { toolBudgetTexts[k]?.daily ?? "" },
+                  set: { val in
+                    var cur = toolBudgetTexts[k] ?? ("", "", "")
+                    cur.daily = val
+                    toolBudgetTexts[k] = cur
+                    userEditedToolBudgets = true
+                  }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+                .frame(width: 64)
+                TextField("周 $", text: Binding(
+                  get: { toolBudgetTexts[k]?.weekly ?? "" },
+                  set: { val in
+                    var cur = toolBudgetTexts[k] ?? ("", "", "")
+                    cur.weekly = val
+                    toolBudgetTexts[k] = cur
+                    userEditedToolBudgets = true
+                  }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+                .frame(width: 64)
+                TextField("月 $", text: Binding(
+                  get: { toolBudgetTexts[k]?.monthly ?? "" },
+                  set: { val in
+                    var cur = toolBudgetTexts[k] ?? ("", "", "")
+                    cur.monthly = val
+                    toolBudgetTexts[k] = cur
+                    userEditedToolBudgets = true
+                  }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+                .frame(width: 64)
+                Spacer()
+                if let used = snap?.daily ?? snap?.weekly ?? snap?.monthly {
+                  Text("已用 \(PrivacyRedactor.redactCost(MeterFormat.usd(used.usedUsd), enabled: vm.privacyMode)) (\(Int(used.pct.rounded()))%)")
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundColor(used.exceeded ? .orange : .secondary)
+                }
               }
             }
           }
@@ -2381,8 +2574,8 @@ private struct GeneralAdvancedSettingsSection: View {
               .controlSize(.mini)
           }
           if let p = vm.pricingOverview {
-            let unpricedCount = p.unpricedModels?.count ?? 0
-            Text("内置 \(p.builtInModelCount ?? 0) + 外部 \(p.feed?.modelCount ?? 0) (\(p.feed?.source ?? "models.dev")) + 自定义 \(p.customModelCount ?? 0) 模型 · 未定价 \(unpricedCount) 个")
+            let unpriced = p.unpricedModels ?? []
+            Text("内置 \(p.builtInModelCount ?? 0) + 外部 \(p.feed?.modelCount ?? 0) (\(p.feed?.source ?? "models.dev")) + 自定义 \(p.customModelCount ?? 0) 模型 · 未定价 \(unpriced.count) 个")
               .font(.system(size: 11))
               .foregroundColor(.secondary)
             if let path = p.customPricingPath {
@@ -2391,6 +2584,53 @@ private struct GeneralAdvancedSettingsSection: View {
                 .foregroundColor(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            }
+            if !unpriced.isEmpty {
+              DisclosureGroup("未定价模型明细（\(unpriced.count)）", isExpanded: $unpricedExpanded) {
+                VStack(alignment: .leading, spacing: 5) {
+                  HStack {
+                    Spacer()
+                    Button(unpricedCopied ? "已复制模板" : "复制 JSON 模板") {
+                      var dict: [String: [String: Double]] = [:]
+                      for item in unpriced {
+                        dict[item.model] = [
+                          "inputPerMTok": 0,
+                          "cachedInputPerMTok": 0,
+                          "outputPerMTok": 0,
+                        ]
+                      }
+                      if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]),
+                         let json = String(data: data, encoding: .utf8) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(json, forType: .string)
+                        unpricedCopied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                          unpricedCopied = false
+                        }
+                      }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                  }
+                  ForEach(unpriced.prefix(20)) { row in
+                    HStack(spacing: 6) {
+                      Text(row.tool ?? "-")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 68, alignment: .leading)
+                      Text(row.model)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .lineLimit(1)
+                      Spacer()
+                      Text("\(row.turnCount ?? 0) 次")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundColor(.secondary)
+                    }
+                  }
+                }
+                .padding(.top, 4)
+              }
+              .font(.system(size: 11, weight: .medium))
             }
           }
         }
@@ -2403,6 +2643,9 @@ private struct GeneralAdvancedSettingsSection: View {
         loaded = true
       }
       vm.fetchPricingOverview()
+    }
+    .onChange(of: vm.daemonConfigLoadedCount) { _ in
+      syncFromVm(force: true)
     }
   }
 }

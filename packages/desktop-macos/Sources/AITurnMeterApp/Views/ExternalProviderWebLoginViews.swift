@@ -397,13 +397,156 @@ struct ExternalProviderLoginSheetView: View {
   @State private var statusText: String = "正在加载登录页…"
   @State private var manualCheckToken: Int = 0
   @State private var reloadToken: Int = 0
+  @State private var tokenText: String = ""
+  @State private var extraValues: [String: String] = [:]
+  @State private var showExtraJson: Bool = false
+  @State private var extraJsonText: String = ""
+  @State private var formError: String? = nil
 
   var body: some View {
     let meta = vm.externalProviderMeta(for: key)
+    if let auth = meta?.auth, auth.isToken {
+      tokenAuthBody(meta: meta, auth: auth)
+    } else {
+      webCookieAuthBody(meta: meta)
+    }
+  }
+
+  @ViewBuilder
+  private func tokenAuthBody(meta: ExternalProviderMeta?, auth: ExternalProviderAuth) -> some View {
+    let fields = auth.fields ?? []
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 8) {
+        Image(systemName: "key.fill")
+          .foregroundColor(WickPalette.accent)
+        Text("\(meta?.name ?? key) · \(auth.displayLabel)")
+          .font(.system(size: 14, weight: .semibold))
+        Spacer()
+      }
+
+      if let hint = auth.hint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+        Text(hint)
+          .font(.system(size: 11.5))
+          .foregroundColor(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      VStack(alignment: .leading, spacing: 5) {
+        Text("API Key / Token")
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundColor(.secondary)
+        SecureField(meta?.hasCredentials == true ? "已配置（输入新值以覆盖）" : "输入 API Key / Token", text: $tokenText)
+          .textFieldStyle(.roundedBorder)
+          .font(.system(size: 12, design: .monospaced))
+      }
+
+      ForEach(fields) { field in
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 4) {
+            Text(field.label)
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundColor(.secondary)
+            if field.required == true {
+              Text("*")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.orange)
+            }
+          }
+          let binding = Binding<String>(
+            get: { extraValues[field.key] ?? "" },
+            set: { extraValues[field.key] = $0 }
+          )
+          if field.secret == true {
+            SecureField(field.placeholder ?? "", text: binding)
+              .textFieldStyle(.roundedBorder)
+              .font(.system(size: 12, design: .monospaced))
+          } else {
+            TextField(field.placeholder ?? "", text: binding)
+              .textFieldStyle(.roundedBorder)
+              .font(.system(size: 12, design: .monospaced))
+          }
+        }
+      }
+
+      DisclosureGroup("附加参数 JSON（可选）", isExpanded: $showExtraJson) {
+        TextField("例如: {\"region\": \"cn\"}", text: $extraJsonText)
+          .textFieldStyle(.roundedBorder)
+          .font(.system(size: 11.5, design: .monospaced))
+          .padding(.top, 4)
+      }
+      .font(.system(size: 11.5))
+      .foregroundColor(.secondary)
+
+      if let formError {
+        Text(formError)
+          .font(.system(size: 11.5))
+          .foregroundColor(.red)
+      }
+
+      HStack(spacing: 8) {
+        if meta?.hasCredentials == true {
+          Button("清除凭证", role: .destructive) {
+            vm.pluginLoginKey = nil
+            vm.clearPluginCredentials(key)
+          }
+          .controlSize(.small)
+        }
+        Spacer()
+        Button("取消") { vm.pluginLoginKey = nil }
+          .keyboardShortcut(.cancelAction)
+        Button("保存") {
+          submitTokenAuth(fields: fields)
+        }
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(18)
+    .frame(width: 480)
+  }
+
+  private func submitTokenAuth(fields: [ExternalProviderAuthField]) {
+    formError = nil
+    let trimmedToken = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+    var extra: [String: Any] = [:]
+    for field in fields {
+      let val = (extraValues[field.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if field.required == true && val.isEmpty {
+        formError = "请填写「\(field.label)」"
+        return
+      }
+      if !val.isEmpty {
+        extra[field.key] = val
+      }
+    }
+    let rawJson = extraJsonText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !rawJson.isEmpty {
+      guard let data = rawJson.data(using: .utf8),
+            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        formError = "附加参数 JSON 格式无效"
+        return
+      }
+      for (k, v) in parsed {
+        extra[k] = v
+      }
+    }
+    if trimmedToken.isEmpty && extra.isEmpty {
+      formError = "请填写 API Key / Token 或附加参数"
+      return
+    }
+    var creds: [String: Any] = [:]
+    if !trimmedToken.isEmpty { creds["token"] = trimmedToken }
+    if !extra.isEmpty { creds["extra"] = extra }
+    vm.pluginLoginKey = nil
+    vm.savePluginCredentials(key: key, credentials: creds)
+  }
+
+  @ViewBuilder
+  private func webCookieAuthBody(meta: ExternalProviderMeta?) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 8) {
         Image(systemName: "person.badge.key")
-          .foregroundColor(CodexBarPalette.accentBlue)
+          .foregroundColor(WickPalette.accent)
         VStack(alignment: .leading, spacing: 2) {
           Text("登录授权 · \(meta?.name ?? key)")
             .font(.system(size: 13.5, weight: .semibold))
@@ -435,6 +578,7 @@ struct ExternalProviderLoginSheetView: View {
         Button("关闭") { vm.pluginLoginKey = nil }
           .buttonStyle(.bordered)
           .controlSize(.small)
+          .keyboardShortcut(.cancelAction)
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 10)
@@ -457,7 +601,7 @@ struct ExternalProviderLoginSheetView: View {
         VStack(spacing: 8) {
           Image(systemName: "exclamationmark.triangle")
             .foregroundColor(.orange)
-          Text("该插件未声明网页登录方式")
+          Text("该插件未声明应用内授权方式")
             .font(.system(size: 12.5))
             .foregroundColor(.secondary)
         }

@@ -185,6 +185,7 @@ final class CostHistoryFlyoutController: NSObject {
     guard !card.daily30.isEmpty || !(card.projects ?? []).isEmpty || !(card.breakdowns ?? []).isEmpty else { return }
 
     let view = CostHistoryDetailFlyoutView(
+      vm: vm,
       selection: selection,
       card: card,
       onHoverChanged: { [weak self] inside in
@@ -281,6 +282,7 @@ private enum FlyoutChartMetric: Hashable {
 }
 
 private struct CostHistoryDetailFlyoutView: View {
+  @ObservedObject var vm: MeterViewModel
   let selection: String
   let card: CodexBarCardSnapshot
   let onHoverChanged: (Bool) -> Void
@@ -311,9 +313,9 @@ private struct CostHistoryDetailFlyoutView: View {
     if val <= 0 { return "0" }
     switch activeMetric {
     case .tokens:
-      return MeterFormat.tokens(Int(val.rounded()))
+      return PrivacyRedactor.redactTokens(MeterFormat.tokens(Int(val.rounded())), enabled: vm.privacyMode)
     case .cost:
-      return MeterFormat.compactMoney(val, symbol: curSym)
+      return PrivacyRedactor.redactCost(MeterFormat.compactMoney(val, symbol: curSym), enabled: vm.privacyMode)
     }
   }
 
@@ -424,9 +426,11 @@ private struct CostHistoryDetailFlyoutView: View {
           ? pt.costUsd.flatMap { max(0.0, $0 - shownCost) >= 0.005 ? max(0.0, $0 - shownCost) : nil }
           : (extraModels.contains(where: { $0.costUsd != nil }) ? extraModels.compactMap(\.costUsd).reduce(0.0, +) : nil)
         let hasRemainder = !extraModels.isEmpty || (!dayModels.isEmpty && (remTokens > 0 || remCost != nil))
+        let dayMoney = PrivacyRedactor.redactCost(MeterFormat.money(pt.costUsd, symbol: curSym), enabled: vm.privacyMode)
+        let dayTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(pt.totalTokens), enabled: vm.privacyMode)
         let daySummaryText = (isBillingOnly && pt.totalTokens == 0)
-          ? "\(pt.label): \(MeterFormat.money(pt.costUsd, symbol: curSym))"
-          : "\(pt.label): \(MeterFormat.money(pt.costUsd, symbol: curSym)) · \(MeterFormat.tokens(pt.totalTokens)) tokens"
+          ? "\(pt.label): \(dayMoney)"
+          : "\(pt.label): \(dayMoney) · \(dayTok) tokens"
 
         VStack(alignment: .leading, spacing: 6) {
           Text(daySummaryText)
@@ -438,7 +442,7 @@ private struct CostHistoryDetailFlyoutView: View {
           ForEach(dayModels) { m in
             HStack(alignment: .center, spacing: 8) {
               Rectangle()
-                .fill(CodexBarPalette.tealBar)
+                .fill(WickPalette.chartBar)
                 .frame(width: 2, height: 26)
               VStack(alignment: .leading, spacing: 1) {
                 Text(m.model)
@@ -446,7 +450,9 @@ private struct CostHistoryDetailFlyoutView: View {
                   .foregroundColor(.secondary)
                   .lineLimit(1)
                   .truncationMode(.middle)
-                Text("\(MeterFormat.money(m.costUsd, symbol: curSym)) · \(MeterFormat.tokens(m.totalTokens))")
+                let mMoney = PrivacyRedactor.redactCost(MeterFormat.money(m.costUsd, symbol: curSym), enabled: vm.privacyMode)
+                let mTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(m.totalTokens), enabled: vm.privacyMode)
+                Text("\(mMoney) · \(mTok)")
                   .font(.system(size: 10.5))
                   .monospacedDigit()
                   .foregroundColor(Color(nsColor: .tertiaryLabelColor))
@@ -456,8 +462,9 @@ private struct CostHistoryDetailFlyoutView: View {
 
           if hasRemainder {
             let countLabel = extraModels.isEmpty ? "其余模型" : "其余 \(extraModels.count) 个模型"
-            let costStr = remCost.map { MeterFormat.money($0, symbol: curSym) } ?? "--"
-            Text("\(countLabel) · \(costStr) · \(MeterFormat.tokens(remTokens))")
+            let costStr = remCost.map { PrivacyRedactor.redactCost(MeterFormat.money($0, symbol: curSym), enabled: vm.privacyMode) } ?? "--"
+            let remTokStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(remTokens), enabled: vm.privacyMode)
+            Text("\(countLabel) · \(costStr) · \(remTokStr)")
               .font(.system(size: 10.5))
               .monospacedDigit()
               .foregroundColor(Color(nsColor: .tertiaryLabelColor))
@@ -471,12 +478,12 @@ private struct CostHistoryDetailFlyoutView: View {
         if card.isExternal == true {
           let periodLabel = card.billingSummary?.periodLabel ?? "本月"
           let totalCost = card.billingSummary?.periodCost ?? card.days30.costUsd
-          Text("\(periodLabel)总计: \(MeterFormat.money(totalCost, symbol: curSym))")
+          Text("\(periodLabel)总计: \(PrivacyRedactor.redactCost(MeterFormat.money(totalCost, symbol: curSym), enabled: vm.privacyMode))")
             .font(.system(size: 11.5))
             .monospacedDigit()
             .foregroundColor(.secondary)
         } else {
-          Text("估算总计 (近 30 天): \(MeterFormat.money(card.days30.costUsd, symbol: curSym))")
+          Text("估算总计 (近 30 天): \(PrivacyRedactor.redactCost(MeterFormat.money(card.days30.costUsd, symbol: curSym), enabled: vm.privacyMode))")
             .font(.system(size: 11.5))
             .monospacedDigit()
             .foregroundColor(.secondary)
@@ -510,13 +517,15 @@ private struct CostHistoryDetailFlyoutView: View {
                       .foregroundColor(Color(nsColor: .tertiaryLabelColor))
                   }
                   if let limit = item.limit, limit > 0 {
-                    Text("\(MeterFormat.money(item.cost, symbol: curSym)) / \(MeterFormat.money(limit, symbol: curSym))")
+                    let usedStr = PrivacyRedactor.redactCost(MeterFormat.money(item.cost, symbol: curSym), enabled: vm.privacyMode)
+                    let limStr = PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode)
+                    Text("\(usedStr) / \(limStr)")
                       .font(.system(size: 10.5))
                       .monospacedDigit()
                       .foregroundColor(.secondary)
                       .lineLimit(1)
                   } else if let cost = item.cost {
-                    Text(MeterFormat.money(cost, symbol: curSym))
+                    Text(PrivacyRedactor.redactCost(MeterFormat.money(cost, symbol: curSym), enabled: vm.privacyMode))
                       .font(.system(size: 10.5))
                       .monospacedDigit()
                       .foregroundColor(.secondary)
@@ -528,7 +537,7 @@ private struct CostHistoryDetailFlyoutView: View {
                     ZStack(alignment: .leading) {
                       Capsule().fill(Color.primary.opacity(0.10))
                       Capsule()
-                        .fill(pct >= 90 ? Color.red.opacity(0.8) : CodexBarPalette.tealBar)
+                        .fill(pct >= 90 ? WickPalette.critical.opacity(0.85) : WickPalette.quotaNormal)
                         .frame(width: max(3, geo.size.width * CGFloat(min(1.0, max(0.0, pct / 100.0)))))
                     }
                   }
@@ -550,13 +559,15 @@ private struct CostHistoryDetailFlyoutView: View {
           ForEach(projects) { proj in
             VStack(alignment: .leading, spacing: 1) {
               HStack(spacing: 6) {
-                Text(proj.name)
+                Text(PrivacyRedactor.redactText(proj.name, enabled: vm.privacyMode))
                   .font(.system(size: 11.5, weight: .medium))
                   .foregroundColor(.secondary)
                   .lineLimit(1)
                   .truncationMode(.middle)
                 Spacer(minLength: 4)
-                Text("\(MeterFormat.money(proj.costUsd, symbol: curSym)) · \(MeterFormat.tokens(proj.totalTokens))")
+                let pCost = PrivacyRedactor.redactCost(MeterFormat.money(proj.costUsd, symbol: curSym), enabled: vm.privacyMode)
+                let pTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(proj.totalTokens), enabled: vm.privacyMode)
+                Text("\(pCost) · \(pTok)")
                   .font(.system(size: 11))
                   .monospacedDigit()
                   .foregroundColor(.secondary)
@@ -564,7 +575,7 @@ private struct CostHistoryDetailFlyoutView: View {
                   .fixedSize(horizontal: true, vertical: false)
                   .layoutPriority(1)
               }
-              Text(proj.path)
+              Text(PrivacyRedactor.redactPath(proj.path, enabled: vm.privacyMode))
                 .font(.system(size: 10))
                 .foregroundColor(Color(nsColor: .tertiaryLabelColor))
                 .lineLimit(1)
@@ -612,7 +623,7 @@ private struct CostHistoryDetailFlyoutView: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-        .fill(val > 0 ? CodexBarPalette.tealBar : Color.primary.opacity(0.12))
+        .fill(val > 0 ? WickPalette.chartBar : Color.primary.opacity(0.12))
         .frame(maxWidth: .infinity)
         .frame(height: val > 0 ? max(5, ratio * 98) : 1.5)
         .overlay(alignment: .top) {

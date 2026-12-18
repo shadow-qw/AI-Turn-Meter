@@ -1,4 +1,6 @@
+import { existsSync } from 'node:fs';
 import { formatTokens, formatTps } from './format.mjs';
+import { defaultDbPath, toLocalDateKey } from './store/helpers.mjs';
 
 export const DEFAULT_STANDALONE_FORMAT = 'AI {today_cost}/today | {turns} turns | out {out} | {quota}';
 export const DEFAULT_CLAUDE_STDIN_FORMAT = '[{model}] ctx {ctx_pct} | ses {session_cost} | today {today_cost} | {quota}';
@@ -165,4 +167,99 @@ export function renderStatusline({
     turns: turnsCount,
     outputTokens: outTokens,
   };
+}
+
+export async function readStatuslineFastOffline(
+  dbPath = defaultDbPath(),
+  { nowMs = Date.now() } = {}
+) {
+  if (!dbPath || (dbPath !== ':memory:' && !existsSync(dbPath))) return null;
+  let db = null;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const unmat = db.prepare(`SELECT 1 FROM turns WHERE local_day = '' LIMIT 1`).get();
+    if (unmat) return null;
+    const localDay = toLocalDateKey(nowMs);
+    const agg = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(turn_count), 0) AS turn_count,
+           COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+           COALESCE(SUM(cost_usd_sum), 0.0) AS cost_usd_sum,
+           COALESCE(SUM(priced_turn_count), 0) AS priced_turn_count,
+           COALESCE(SUM(tps_output_sum), 0.0) AS tps_output_sum,
+           COALESCE(SUM(tps_duration_sec_sum), 0.0) AS tps_duration_sec_sum
+         FROM daily_rollup
+         WHERE local_day = ? AND model NOT LIKE 'grok-bot%'`
+      )
+      .get(localDay);
+
+    const turnCount = Number(agg?.turn_count) || 0;
+    const totalInputTokens = Number(agg?.total_input_tokens) || 0;
+    const outputTokens = Number(agg?.output_tokens) || 0;
+    const cacheReadTokens = Number(agg?.cache_read_tokens) || 0;
+    const pricedTurnCount = Number(agg?.priced_turn_count) || 0;
+    const tpsOut = Number(agg?.tps_output_sum) || 0;
+    const tpsDur = Number(agg?.tps_duration_sec_sum) || 0;
+
+    const latestRow = db
+      .prepare(
+        `SELECT tool, model, tps, total_input_tokens, output_tokens, cache_rate_pct,
+                cached_cost_usd, cached_cost_priced, completed_at_ms
+         FROM turns
+         WHERE host != 'cursor-cloud' AND (model IS NULL OR model NOT LIKE 'grok-bot%')
+         ORDER BY completed_at_ms DESC
+         LIMIT 1`
+      )
+      .get();
+
+    const latestTurn = latestRow
+      ? {
+          tool: latestRow.tool,
+          model: latestRow.model,
+          tps: latestRow.tps ?? null,
+          totalInputTokens: Number(latestRow.total_input_tokens) || 0,
+          outputTokens: Number(latestRow.output_tokens) || 0,
+          cacheRatePct: latestRow.cache_rate_pct ?? null,
+          estimatedCostUsd:
+            Number(latestRow.cached_cost_priced) === 1
+              ? Number((Number(latestRow.cached_cost_usd) || 0).toFixed(4))
+              : null,
+          completedAtMs: Number(latestRow.completed_at_ms) || 0,
+        }
+      : null;
+
+    return {
+      usage: {
+        totals: {
+          turnCount,
+          totalInputTokens,
+          outputTokens,
+          totalTokens: totalInputTokens + outputTokens,
+          estimatedCostUsd:
+            turnCount === 0
+              ? 0
+              : pricedTurnCount > 0
+                ? Number((Number(agg?.cost_usd_sum) || 0).toFixed(4))
+                : null,
+          cacheRatePct:
+            totalInputTokens > 0
+              ? Number(Math.min(100, Math.max(0, (cacheReadTokens / totalInputTokens) * 100)).toFixed(1))
+              : null,
+          avgTps:
+            tpsOut > 0 && tpsDur > 0 ? Number((tpsOut / tpsDur).toFixed(1)) : null,
+        },
+      },
+      latestTurn,
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
 }

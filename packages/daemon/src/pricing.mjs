@@ -418,9 +418,9 @@ function resolveModelPricingMetaUncached(model, customRates = null) {
 function resolveModelPricingMeta(model, customRates = null) {
   if (typeof model !== 'string' || !model) return null;
   const hasCustom = Boolean(customRates && typeof customRates === 'object');
+  const feedTag = getFeedMeta()?.versionTag || 'nofeed';
+  const cacheKey = `${model}|${feedTag}`;
   if (!hasCustom) {
-    const feedTag = getFeedMeta()?.versionTag || 'nofeed';
-    const cacheKey = `${model}|${feedTag}`;
     if (DEFAULT_RATE_META_CACHE.has(cacheKey)) {
       return DEFAULT_RATE_META_CACHE.get(cacheKey);
     }
@@ -436,14 +436,14 @@ function resolveModelPricingMeta(model, customRates = null) {
     customMap = new Map();
     CUSTOM_RATE_META_CACHE.set(customRates, customMap);
   }
-  if (customMap.has(model)) {
-    return customMap.get(model);
+  if (customMap.has(cacheKey)) {
+    return customMap.get(cacheKey);
   }
   const res = resolveModelPricingMetaUncached(model, customRates);
   if (customMap.size >= 4096) {
     customMap.clear();
   }
-  customMap.set(model, res);
+  customMap.set(cacheKey, res);
   return res;
 }
 

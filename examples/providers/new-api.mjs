@@ -10,7 +10,12 @@ export default {
   auth: {
     type: 'token',
     label: '配置 API Token',
-    hint: '填写 New-API 个人 Access Token（或在凭证 JSON extra.baseUrl 中指定站点地址，默认读取 NEW_API_BASE_URL）',
+    hint: '填写 New-API 个人 Access Token（或在下方填写站点地址，默认读取 NEW_API_BASE_URL）',
+    fields: [
+      { key: 'baseUrl', label: '站点地址 (Base URL)', placeholder: 'https://api.example.com', required: true },
+      { key: 'userId', label: 'User ID (New-Api-User)', placeholder: '可选，如 1', required: false },
+      { key: 'quotaPerUsd', label: '每美元额度单位', placeholder: '默认 500000', required: false },
+    ],
   },
   async fetch({ credentials, helpers }) {
     const baseUrl = String(credentials?.extra?.baseUrl || process.env.NEW_API_BASE_URL || '').trim().replace(/\/+$/, '');

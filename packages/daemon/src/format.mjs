@@ -2,6 +2,9 @@
  * Shared formatting and metric normalization helpers for AI Turn Meter.
  */
 import { normalizeServiceTier, sanitizeUsageBuckets } from './pricing.mjs';
+import { TOOL_LABELS } from './tools.mjs';
+
+export { TOOL_LABELS };
 
 export const TPS_METHOD_LABELS = {
   streaming_decode: '纯流式解码',
@@ -9,18 +12,6 @@ export const TPS_METHOD_LABELS = {
   e2e_minus_tools: '扣工具含首字等待',
   e2e_turn: '整轮端到端',
   unavailable: '不可用',
-};
-
-export const TOOL_LABELS = {
-  codex: 'Codex',
-  claude: 'Claude',
-  antigravity: 'Antigravity',
-  cursor: 'Cursor',
-  codebuddy: 'CodeBuddy',
-  devin: 'Devin',
-  opencode: 'OpenCode',
-  'gemini-cli': 'Gemini CLI',
-  cline: 'Cline / Roo',
 };
 
 /**

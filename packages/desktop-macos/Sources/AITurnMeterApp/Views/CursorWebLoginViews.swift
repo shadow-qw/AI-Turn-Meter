@@ -280,7 +280,7 @@ struct CursorWebLoginSheetView: View {
     VStack(spacing: 0) {
       HStack(spacing: 8) {
         Image(systemName: "person.badge.key")
-          .foregroundColor(CodexBarPalette.accentBlue)
+          .foregroundColor(WickPalette.accent)
         VStack(alignment: .leading, spacing: 2) {
           Text("连接 Cursor 网页会话")
             .font(.system(size: 13.5, weight: .semibold))

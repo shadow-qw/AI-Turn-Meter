@@ -2,16 +2,20 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   accessSync,
+  chmodSync,
   closeSync,
   constants,
   existsSync,
   fstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import {
   access as accessAsync,
@@ -630,6 +634,10 @@ export function validateEndpointBaseUrl(rawUrl) {
     if (
       !host ||
       host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('::ffff:169.254.') ||
+      host.startsWith('::ffff:a9fe:') ||
       host === 'metadata.google.internal' ||
       host === 'metadata'
     ) {
@@ -742,24 +750,31 @@ export async function downloadBinaryWithProxy(
   const proxyState = _proxyState !== undefined ? _proxyState : await getProxyState();
   const isRemote = !isLoopbackUrl(url);
   if (isRemote && proxyState.fallbackProxyUrl && existsSync('/usr/bin/curl')) {
-    const args = [
-      '-sS',
-      '-f',
-      '-L',
-      '--proto',
-      '=http,https',
-      '--proto-redir',
-      '=http,https',
-      '--max-time',
-      String(Math.max(5, Math.ceil(timeoutMs / 1000))),
-      '--noproxy',
-      buildCurlNoProxyList({ strict: false }),
-      '--proxy',
-      proxyState.fallbackProxyUrl,
-      '--',
-      url,
-    ];
+    const tmpDir = mkdtempSync(join(tmpdir(), 'atm-fp-curl-'));
+    const cfgPath = join(tmpDir, 'curl.cfg');
     try {
+      const escapedProxy = String(proxyState.fallbackProxyUrl)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/[\r\n]/g, '');
+      writeFileSync(cfgPath, `proxy = "${escapedProxy}"\n`, { mode: 0o600 });
+      const args = [
+        '-sS',
+        '-f',
+        '-L',
+        '--proto',
+        '=http,https',
+        '--proto-redir',
+        '=http,https',
+        '--max-time',
+        String(Math.max(5, Math.ceil(timeoutMs / 1000))),
+        '--noproxy',
+        buildCurlNoProxyList({ strict: false }),
+        '-K',
+        cfgPath,
+        '--',
+        url,
+      ];
       const { stdout } = await execFileAsync('/usr/bin/curl', args, {
         encoding: 'buffer',
         maxBuffer: 16 * 1024 * 1024,
@@ -768,6 +783,10 @@ export async function downloadBinaryWithProxy(
       return new Uint8Array(stdout);
     } catch (err) {
       throw new Error(err?.message || 'curl proxy download failed');
+    } finally {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
     }
   }
 
@@ -1212,8 +1231,11 @@ function buildCleanCliChildEnv(baseEnv = process.env) {
 async function callLocalCliForLmfpd({ cliPath, args, timeoutMs = 120_000, execFileFn = execFileAsync }) {
   const startedAt = Date.now();
   const env = buildCleanCliChildEnv();
-  const isolatedCwd = join(tmpdir(), 'ai-turn-meter-fp-cwd');
-  mkdirSync(isolatedCwd, { recursive: true });
+  const isolatedCwd = join(defaultStateDir(), 'ai-turn-meter-fp-cwd');
+  mkdirSync(isolatedCwd, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(isolatedCwd, 0o700);
+  } catch {}
   try {
     const res = await execFileFn(cliPath, args, {
       cwd: isolatedCwd,

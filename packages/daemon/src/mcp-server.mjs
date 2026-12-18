@@ -1,5 +1,6 @@
 import { DEFAULT_DAEMON_PORT } from './apps.mjs';
 import { readDaemonToken, AUTH_TOKEN_HEADER } from './auth.mjs';
+import { getPricingDataMeta, loadCustomPricing } from './pricing.mjs';
 import { renderStatusline } from './statusline.mjs';
 
 const MCP_TOOLS = [
@@ -56,11 +57,68 @@ const MCP_TOOLS = [
       properties: {},
     },
   },
+  {
+    name: 'get_recent_sessions',
+    description: 'List recent AI coding sessions grouped by session ID with title, workspace, model, tokens, and cost.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool: { type: 'string', description: 'Optional tool key filter.' },
+        limit: { type: 'number', description: 'Max sessions to return (default 10, max 100).' },
+      },
+    },
+  },
+  {
+    name: 'get_session_timeline',
+    description: 'Get chronological turn-by-turn breakdown for a session, including context growth and cache TTL drops.',
+    inputSchema: {
+      type: 'object',
+      required: ['tool', 'sessionId'],
+      properties: {
+        tool: { type: 'string', description: 'Tool key (e.g. codex, claude, cursor, antigravity).' },
+        sessionId: { type: 'string', description: 'Session identifier.' },
+        limit: { type: 'number', description: 'Max turns in timeline (default 200, max 500).' },
+      },
+    },
+  },
+  {
+    name: 'get_analytics',
+    description: 'Get active coding time estimates, 24h hourly breakdown, and cache TTL hit-rate diagnostics.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'number', description: 'Number of local calendar days (0 for all history, default 7).' },
+        tool: { type: 'string', description: 'Optional tool key filter.' },
+      },
+    },
+  },
+  {
+    name: 'get_quota_history',
+    description: 'Get historical quota burndown series and reset cycles for a tool and optional account or window.',
+    inputSchema: {
+      type: 'object',
+      required: ['tool'],
+      properties: {
+        tool: { type: 'string', description: 'Tool key (e.g. codex, claude, cursor, antigravity).' },
+        hours: { type: 'number', description: 'Lookback window in hours (default 168).' },
+        account: { type: 'string', description: 'Optional account email or key filter.' },
+        windowId: { type: 'string', description: 'Optional quota window ID filter.' },
+      },
+    },
+  },
+  {
+    name: 'get_pricing_overview',
+    description: 'Get loaded pricing source metadata, built-in/feed/custom model counts, and unpriced models.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
 ];
 
-export function createDefaultMcpClient({ port = DEFAULT_DAEMON_PORT } = {}) {
+export function createDefaultMcpClient({ port = DEFAULT_DAEMON_PORT, token = null } = {}) {
   const headers = () => {
-    const tok = readDaemonToken();
+    const tok = token || readDaemonToken();
     return tok ? { [AUTH_TOKEN_HEADER]: tok } : {};
   };
 
@@ -115,7 +173,25 @@ export function createDefaultMcpClient({ port = DEFAULT_DAEMON_PORT } = {}) {
       }
     },
     async getStatusline({ tool = null, format = null } = {}) {
-      const usage = await this.getUsageSummary({ days: 1, tool });
+      const slQs = new URLSearchParams({ days: '1' });
+      if (tool) slQs.set('tool', tool);
+      try {
+        const slData = await requestJson(`/v1/statusline?${slQs.toString()}`, 1200);
+        return renderStatusline({
+          usage: slData?.usage || null,
+          latestTurn: slData?.latestTurn || null,
+          tool,
+          format,
+        });
+      } catch {}
+      const fallbackQs = new URLSearchParams({ days: '1', quotas: '0' });
+      if (tool) fallbackQs.set('tool', tool);
+      let usage = null;
+      try {
+        usage = await requestJson(`/v1/usage?${fallbackQs.toString()}`, 2500);
+      } catch {
+        usage = await withStoreFallback((store) => store.getUsageSummary({ days: 1, tool }));
+      }
       return renderStatusline({ usage, tool, format });
     },
     async getProviderIncidents() {
@@ -123,6 +199,78 @@ export function createDefaultMcpClient({ port = DEFAULT_DAEMON_PORT } = {}) {
         return await requestJson('/v1/incidents', 4000);
       } catch {
         return { incidents: {} };
+      }
+    },
+    async getRecentSessions({ tool = null, limit = 10 } = {}) {
+      const safeLimit = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 10)));
+      const qs = new URLSearchParams({ limit: String(safeLimit) });
+      if (tool) qs.set('tool', tool);
+      try {
+        return await requestJson(`/v1/sessions?${qs.toString()}`);
+      } catch {
+        return withStoreFallback((store) => ({
+          sessions: store.getRecentSessions({ tool, limit: safeLimit }),
+        }));
+      }
+    },
+    async getSessionTimeline({ tool, sessionId, limit = 200 } = {}) {
+      if (!tool || !sessionId) throw new Error('tool and sessionId are required');
+      const safeLimit = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 200)));
+      const qs = new URLSearchParams({
+        tool: String(tool),
+        sessionId: String(sessionId),
+        limit: String(safeLimit),
+      });
+      try {
+        return await requestJson(`/v1/sessions/turns?${qs.toString()}`);
+      } catch {
+        return withStoreFallback((store) =>
+          store.getSessionTurns({ tool: String(tool), sessionId: String(sessionId), limit: safeLimit })
+        );
+      }
+    },
+    async getAnalytics({ days = 7, tool = null } = {}) {
+      const qs = new URLSearchParams({ days: String(days) });
+      if (tool) qs.set('tool', tool);
+      try {
+        return await requestJson(`/v1/analytics?${qs.toString()}`);
+      } catch {
+        return withStoreFallback((store) => store.getAnalytics({ days, tool }));
+      }
+    },
+    async getQuotaHistory({ tool, hours = 168, account = null, windowId = null } = {}) {
+      if (!tool) throw new Error('tool is required');
+      const qs = new URLSearchParams({
+        tool: String(tool),
+        hours: String(Math.max(1, Number(hours) || 168)),
+      });
+      if (account) qs.set('account', String(account));
+      if (windowId) qs.set('windowId', String(windowId));
+      try {
+        return await requestJson(`/v1/quota/history?${qs.toString()}`);
+      } catch {
+        return withStoreFallback((store) =>
+          store.getQuotaHistory({
+            tool: String(tool),
+            accountKey: account || null,
+            windowId: windowId || null,
+            hours,
+          })
+        );
+      }
+    },
+    async getPricingOverview() {
+      try {
+        return await requestJson('/v1/pricing');
+      } catch {
+        return withStoreFallback((store) => {
+          const customRates = store.customPricingPath ? loadCustomPricing(store.customPricingPath) : null;
+          return {
+            ...getPricingDataMeta(customRates),
+            customPricingPath: store.customPricingPath || null,
+            unpricedModels: store.getUnpricedModels({ limit: 30 }),
+          };
+        });
       }
     },
   };
@@ -171,6 +319,25 @@ export async function handleMcpMessage(msg, { client, version = '0.3.2' } = {}) 
       else if (name === 'get_recent_turns') data = await client.getRecentTurns(args);
       else if (name === 'get_statusline') data = await client.getStatusline(args);
       else if (name === 'get_provider_incidents') data = await client.getProviderIncidents(args);
+      else if (name === 'get_recent_sessions') data = await client.getRecentSessions(args);
+      else if (name === 'get_session_timeline') {
+        if (!args.tool || !args.sessionId) {
+          return ok({
+            isError: true,
+            content: [{ type: 'text', text: 'tool and sessionId are required' }],
+          });
+        }
+        data = await client.getSessionTimeline(args);
+      } else if (name === 'get_analytics') data = await client.getAnalytics(args);
+      else if (name === 'get_quota_history') {
+        if (!args.tool) {
+          return ok({
+            isError: true,
+            content: [{ type: 'text', text: 'tool is required' }],
+          });
+        }
+        data = await client.getQuotaHistory(args);
+      } else if (name === 'get_pricing_overview') data = await client.getPricingOverview(args);
       else return err(-32601, `Unknown tool: ${String(name || '')}`);
       return ok({
         content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],

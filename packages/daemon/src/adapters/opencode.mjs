@@ -16,7 +16,23 @@ function defaultOpenCodeRoots(homeDir = homedir()) {
   return roots;
 }
 
-export function parseOpenCodeMessageRecord(msgData, { sessionId, workspacePath = null, fallbackTimeMs = null } = {}) {
+function unixToMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+}
+
+function openReadOnlySqlite(dbPath) {
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 1000;');
+    return db;
+  } catch {
+    return new DatabaseSync(`file:${encodeURI(dbPath)}?mode=ro&immutable=1`, { readOnly: true });
+  }
+}
+
+export function parseOpenCodeMessageRecord(msgData, { sessionId, workspacePath = null, fallbackTimeMs = null, rowId = null } = {}) {
   if (!msgData || typeof msgData !== 'object') return null;
   if (msgData.role && msgData.role !== 'assistant') return null;
   const tokens = msgData.tokens;
@@ -26,23 +42,31 @@ export function parseOpenCodeMessageRecord(msgData, { sessionId, workspacePath =
   const cacheRead = Math.max(0, Math.round(Number(tokens.cache?.read) || 0));
   const cacheWrite = Math.max(0, Math.round(Number(tokens.cache?.write) || 0));
   const outputTokens = Math.max(0, Math.round(Number(tokens.output) || 0));
-  const thinkingTokens = Number.isFinite(Number(tokens.reasoning)) && Number(tokens.reasoning) >= 0
-    ? Math.round(Number(tokens.reasoning))
-    : null;
+  const rawReasoning = tokens.reasoning;
+  const thinkingTokens =
+    rawReasoning !== null &&
+    rawReasoning !== undefined &&
+    rawReasoning !== '' &&
+    Number.isFinite(Number(rawReasoning)) &&
+    Number(rawReasoning) >= 0
+      ? Math.round(Number(rawReasoning))
+      : null;
   const totalInputTokens = uncachedInput + cacheRead + cacheWrite;
   if (totalInputTokens === 0 && outputTokens === 0) return null;
 
-  const msgId = String(msgData.id || msgData.messageID || fallbackTimeMs || Math.random());
   const sid = String(sessionId || msgData.sessionID || 'default');
+  const msgId = String(
+    msgData.id || msgData.messageID || rowId || fallbackTimeMs || `${sid}:${totalInputTokens}:${outputTokens}`
+  );
   const model =
     (typeof msgData.model?.modelID === 'string' && msgData.model.modelID.trim()) ||
     (typeof msgData.modelID === 'string' && msgData.modelID.trim()) ||
     (typeof msgData.model === 'string' && msgData.model.trim()) ||
     'unknown';
-  const createdMs = Number(msgData.time?.created ?? msgData.timestamp);
-  const completedMs = Number(msgData.time?.completed ?? msgData.timestamp ?? fallbackTimeMs);
-  const safeCompleted = Number.isFinite(completedMs) && completedMs > 0 ? Math.round(completedMs) : Date.now();
-  const safeStarted = Number.isFinite(createdMs) && createdMs > 0 && createdMs <= safeCompleted ? Math.round(createdMs) : null;
+  const createdMs = unixToMs(msgData.time?.created ?? msgData.timestamp);
+  const completedMs = unixToMs(msgData.time?.completed ?? msgData.timestamp ?? fallbackTimeMs);
+  const safeCompleted = completedMs ?? Date.now();
+  const safeStarted = createdMs !== null && createdMs <= safeCompleted ? createdMs : null;
   const durationMs = safeStarted !== null && safeCompleted > safeStarted ? safeCompleted - safeStarted : null;
   const explicitCost = Number(msgData.cost);
 
@@ -99,7 +123,8 @@ export function parseOpenCodeDatabase(db, { maxRecentMessages = 2000 } = {}) {
     const t = parseOpenCodeMessageRecord(parsed, {
       sessionId: r.session_id || parsed.sessionID,
       workspacePath: sessionMap.get(r.session_id || parsed.sessionID) || null,
-      fallbackTimeMs: Number(r.time_created) || null,
+      fallbackTimeMs: unixToMs(r.time_created),
+      rowId: r.id ?? null,
     });
     if (t) turns.push(t);
   }
@@ -197,14 +222,15 @@ export class OpenCodeAdapter {
             const ws = statSync(`${dbPath}-wal`);
             walSig = `${ws.mtimeMs}:${ws.size}`;
           } catch {}
-          const sigKey = `${st.mtimeMs}:${st.size}:${walSig}:${maxRecentFiles}`;
-          if (this.fileMtimes.get(dbPath)?.sig === sigKey) {
+          const sigKey = `${st.mtimeMs}:${st.size}:${walSig}`;
+          const prevDb = this.fileMtimes.get(dbPath);
+          if (prevDb?.sig === sigKey && (Number.isFinite(maxRecentFiles) || prevDb.fullScanned)) {
             scanStats.filesSkipped += 1;
             continue;
           }
           let db = null;
           try {
-            db = new DatabaseSync(dbPath, { readOnly: true });
+            db = openReadOnlySqlite(dbPath);
             const maxRows = Number.isFinite(maxRecentFiles) ? maxRecentFiles * 40 : Infinity;
             const turns = parseOpenCodeDatabase(db, { maxRecentMessages: maxRows });
             scanStats.filesParsed += 1;
@@ -218,7 +244,12 @@ export class OpenCodeAdapter {
                 if (res.changed) changed.push(res.record);
               }
             }
-            this.fileMtimes.set(dbPath, { sig: sigKey, mtimeMs: st.mtimeMs, sizeBytes: st.size });
+            this.fileMtimes.set(dbPath, {
+              sig: sigKey,
+              fullScanned: Boolean(prevDb?.sig === sigKey && prevDb?.fullScanned) || !Number.isFinite(maxRecentFiles),
+              mtimeMs: st.mtimeMs,
+              sizeBytes: st.size,
+            });
           } catch (err) {
             scanStats.filesFailed += 1;
             this.lastScanError = err?.message || String(err);
@@ -241,7 +272,7 @@ export class OpenCodeAdapter {
             continue;
           }
           const persisted = this.store.getIngestedFile?.(item.fp);
-          if (persisted && persisted.mtime_ms === item.mtimeMs && persisted.size_bytes === item.sizeBytes) {
+          if (persisted && persisted.mtimeMs === item.mtimeMs && persisted.sizeBytes === item.sizeBytes) {
             this.fileMtimes.set(item.fp, { mtimeMs: item.mtimeMs, sizeBytes: item.sizeBytes });
             scanStats.filesSkipped += 1;
             continue;

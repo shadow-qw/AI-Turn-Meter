@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -47,29 +47,29 @@ import {
 } from './installer.mjs';
 import { normalizeProxyUrl } from './net.mjs';
 import { getPricingDataMeta, loadCustomPricing, writeCustomPricingTemplateIfMissing } from './pricing.mjs';
-import { assembleAllQuotas, fetchClaudeQuota, fetchCursorQuota, getAllQuotas, resolveClaudeProxyConfig } from './quota.mjs';
-import { formatDurationZh } from './quota-format.mjs';
+import { fetchClaudeQuota, fetchCursorQuota, getAllQuotas } from './quota.mjs';
 import { renderReceiptAscii, renderReceiptSvg } from './receipt.mjs';
 import { TurnStore } from './store.mjs';
 import { initPricingFeed, refreshPricingFeedNow, triggerFeedRefreshForUnpriced } from './pricing-feed.mjs';
-import { createKeychainStore, isDefaultKeychainEnabled, KEYCHAIN_REF } from './keychain.mjs';
+import { ACCOUNT_RE, createKeychainStore, isDefaultKeychainEnabled } from './keychain.mjs';
 import { createStatuspageMonitor } from './statuspage.mjs';
-import { createAlertDispatcher, DEFAULT_ALERT_CONFIG, normalizeAlertConfig, sendWebhook, validateWebhookUrl } from './alerts.mjs';
+import { createAlertDispatcher, normalizeAlertConfig, sendWebhook, validateWebhookUrl } from './alerts.mjs';
 import { TOOL_LABELS } from './format.mjs';
+import { TOOL_KEY_SET, TOOL_KEYS } from './tools.mjs';
+import {
+  createConfigPersister,
+  FINGERPRINT_PROTOCOLS,
+  loadMeterConfig,
+  publicConfig,
+} from './server/config.mjs';
+import {
+  computeCostBudgets as computeCostBudgetsMetric,
+  computeReceiptRoi as computeReceiptRoiMetric,
+  computeUsageRoi as computeUsageRoiMetric,
+  reconcileAndRecordQuotas as reconcileAndRecordQuotasMetric,
+} from './server/metrics.mjs';
 
-const TOOL_KEYS = [
-  'antigravity',
-  'codex',
-  'claude',
-  'cursor',
-  'codebuddy',
-  'devin',
-  'opencode',
-  'gemini-cli',
-  'cline',
-];
 const VALID_TEMPLATE_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.mjs$/;
-const FINGERPRINT_PROTOCOLS = new Set(['openai', 'responses', 'anthropic', 'gemini']);
 const CURSOR_EVENT_SET = new Set(CURSOR_EVENTS);
 const PROTECTED_ROUTES = new Set([
   'POST /v1/config',
@@ -95,245 +95,6 @@ const PROTECTED_ROUTES = new Set([
   'DELETE /v1/accounts',
   'POST /v1/ingest',
 ]);
-
-function hydrateOrMigrateSecret(rawVal, kcAccount, keychainStore, useKeychain) {
-  const canKc = Boolean(useKeychain && keychainStore?.isAvailable?.());
-  if (rawVal === KEYCHAIN_REF) {
-    if (canKc) {
-      const val = keychainStore.get(kcAccount);
-      return { value: typeof val === 'string' && val.trim() ? val.trim() : null, migrated: false, storage: 'keychain' };
-    }
-    return { value: null, migrated: false, storage: 'keychain' };
-  }
-  if (typeof rawVal === 'string' && rawVal.trim()) {
-    const clean = rawVal.trim();
-    if (canKc) {
-      const ok = keychainStore.set(kcAccount, clean);
-      return { value: clean, migrated: ok, storage: ok ? 'keychain' : 'file' };
-    }
-    return { value: clean, migrated: false, storage: 'file' };
-  }
-  return { value: null, migrated: false, storage: null };
-}
-
-function loadMeterConfig(configPath, { keychainStore = null } = {}) {
-  const defaults = {
-    enabled: true,
-    tools: {
-      antigravity: true,
-      codex: true,
-      claude: true,
-      cursor: true,
-      codebuddy: true,
-      devin: true,
-      opencode: true,
-      'gemini-cli': true,
-      cline: true,
-    },
-    inlineEnabled: true,
-    inlineTools: {
-      antigravity: true,
-      codex: true,
-      claude: true,
-      cursor: true,
-      codebuddy: true,
-      devin: true,
-      opencode: true,
-      'gemini-cli': true,
-      cline: true,
-    },
-    useKeychain: true,
-    cursorCookie: null,
-    claudeCookie: null,
-    claudeProxyUrl: null,
-    claudeQuotaEnabled: false,
-    alerts: { ...DEFAULT_ALERT_CONFIG },
-    webhookUrl: null,
-    webhookSecret: null,
-    costBudgetDailyUsd: null,
-    costBudgetWeeklyUsd: null,
-    costBudgetMonthlyUsd: null,
-    toolBudgets: {},
-    planFeesUsd: {},
-    accountProfiles: [],
-    fingerprintEndpoints: [],
-  };
-  if (!configPath || !existsSync(configPath)) {
-    return { config: defaults, migrated: false, hasPlaintextSecrets: false, hasKeychainSecrets: false };
-  }
-  try {
-    chmodSync(configPath, 0o600);
-  } catch {}
-  try {
-    const raw = JSON.parse(readFileSync(configPath, 'utf8'));
-    const useKeychain = typeof raw?.useKeychain === 'boolean' ? raw.useKeychain : true;
-    const tools = { ...defaults.tools };
-    const inlineTools = { ...defaults.inlineTools };
-    for (const k of TOOL_KEYS) {
-      if (typeof raw?.tools?.[k] === 'boolean') tools[k] = raw.tools[k];
-      if (typeof raw?.inlineTools?.[k] === 'boolean') inlineTools[k] = raw.inlineTools[k];
-    }
-    if (raw?.tools && typeof raw.tools === 'object') {
-      for (const [k, v] of Object.entries(raw.tools)) {
-        if (isExternalProviderKey(k) && typeof v === 'boolean') {
-          tools[k] = v;
-        }
-      }
-    }
-    let migrated = false;
-    let hasPlaintextSecrets = false;
-    let hasKeychainSecrets = false;
-    const trackSecret = (res) => {
-      if (res.migrated) migrated = true;
-      if (res.storage === 'file') hasPlaintextSecrets = true;
-      else if (res.storage === 'keychain') hasKeychainSecrets = true;
-    };
-    const curRes = hydrateOrMigrateSecret(raw?.cursorCookie, 'config:cursorCookie', keychainStore, useKeychain);
-    trackSecret(curRes);
-    const claudeRes = hydrateOrMigrateSecret(raw?.claudeCookie, 'config:claudeCookie', keychainStore, useKeychain);
-    trackSecret(claudeRes);
-    const webhookUrlRes = hydrateOrMigrateSecret(raw?.webhookUrl, 'config:webhookUrl', keychainStore, useKeychain);
-    trackSecret(webhookUrlRes);
-    const webhookSecRes = hydrateOrMigrateSecret(raw?.webhookSecret, 'config:webhookSecret', keychainStore, useKeychain);
-    trackSecret(webhookSecRes);
-    const cursorCookie = curRes.value;
-    const claudeCookie = claudeRes.value;
-    const claudeProxyUrl = normalizeProxyUrl(raw?.claudeProxyUrl);
-    const toolBudgets = {};
-    if (raw?.toolBudgets && typeof raw.toolBudgets === 'object' && !Array.isArray(raw.toolBudgets)) {
-      for (const [tk, tb] of Object.entries(raw.toolBudgets)) {
-        if (!tb || typeof tb !== 'object') continue;
-        const entry = {};
-        if (Number.isFinite(Number(tb.dailyUsd)) && Number(tb.dailyUsd) > 0) entry.dailyUsd = Number(tb.dailyUsd);
-        if (Number.isFinite(Number(tb.weeklyUsd)) && Number(tb.weeklyUsd) > 0) entry.weeklyUsd = Number(tb.weeklyUsd);
-        if (Number.isFinite(Number(tb.monthlyUsd)) && Number(tb.monthlyUsd) > 0) entry.monthlyUsd = Number(tb.monthlyUsd);
-        if (Object.keys(entry).length > 0) toolBudgets[tk] = entry;
-      }
-    }
-    const planFeesUsd = {};
-    if (raw?.planFeesUsd && typeof raw.planFeesUsd === 'object' && !Array.isArray(raw.planFeesUsd)) {
-      for (const [tk, fee] of Object.entries(raw.planFeesUsd)) {
-        if (Number.isFinite(Number(fee)) && Number(fee) > 0) {
-          planFeesUsd[tk] = Number(fee);
-        }
-      }
-    }
-    const accountProfiles = Array.isArray(raw?.accountProfiles)
-      ? raw.accountProfiles
-          .filter((p) => p && typeof p === 'object' && typeof p.tool === 'string' && p.tool.trim())
-          .map((p) => {
-            const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `acc-${randomUUID().slice(0, 8)}`;
-            const secRes = hydrateOrMigrateSecret(p.cookie, `profile:${id}:secret`, keychainStore, useKeychain);
-            trackSecret(secRes);
-            return {
-              id,
-              tool: p.tool.trim(),
-              label: typeof p.label === 'string' && p.label.trim() ? p.label.trim().slice(0, 48) : null,
-              email: typeof p.email === 'string' && p.email.trim() ? p.email.trim() : null,
-              geminiRoot: typeof p.geminiRoot === 'string' && p.geminiRoot.trim() ? p.geminiRoot.trim() : null,
-              codexHome: typeof p.codexHome === 'string' && p.codexHome.trim() ? p.codexHome.trim() : null,
-              cookie: secRes.value || null,
-              enabled: typeof p.enabled === 'boolean' ? p.enabled : true,
-            };
-          })
-      : [];
-    const fingerprintEndpoints = Array.isArray(raw?.fingerprintEndpoints)
-      ? raw.fingerprintEndpoints
-          .filter((ep) => ep && typeof ep === 'object' && typeof ep.baseUrl === 'string' && ep.baseUrl.trim())
-          .map((ep) => {
-            const epId = typeof ep.id === 'string' && ep.id.trim() ? ep.id.trim() : `ep-${randomUUID().slice(0, 8)}`;
-            const keyRes = hydrateOrMigrateSecret(ep.apiKey, `fingerprint:${epId}:apiKey`, keychainStore, useKeychain);
-            trackSecret(keyRes);
-            return {
-              id: epId,
-              name: typeof ep.name === 'string' && ep.name.trim() ? ep.name.trim() : ep.model || '自定义端点',
-              protocol:
-                typeof ep.protocol === 'string' && FINGERPRINT_PROTOCOLS.has(ep.protocol.trim().toLowerCase())
-                  ? ep.protocol.trim().toLowerCase()
-                  : 'openai',
-              baseUrl: ep.baseUrl.trim(),
-              model: typeof ep.model === 'string' ? ep.model.trim() : '',
-              apiKey: keyRes.value || '',
-              createdAtMs: Number(ep.createdAtMs) || Date.now(),
-            };
-          })
-      : [];
-    return {
-      migrated,
-      hasPlaintextSecrets,
-      hasKeychainSecrets,
-      config: {
-        enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : true,
-        tools,
-        inlineEnabled: typeof raw?.inlineEnabled === 'boolean' ? raw.inlineEnabled : true,
-        inlineTools,
-        useKeychain,
-        cursorCookie,
-        claudeCookie,
-        claudeProxyUrl,
-        claudeQuotaEnabled: typeof raw?.claudeQuotaEnabled === 'boolean' ? raw.claudeQuotaEnabled : false,
-        quotaRefreshSecs:
-          Number.isFinite(Number(raw?.quotaRefreshSecs)) && Number(raw.quotaRefreshSecs) >= 5
-            ? Math.min(3600, Math.round(Number(raw.quotaRefreshSecs)))
-            : null,
-        costBudgetDailyUsd:
-          Number.isFinite(Number(raw?.costBudgetDailyUsd)) && Number(raw.costBudgetDailyUsd) > 0
-            ? Number(raw.costBudgetDailyUsd)
-            : null,
-        costBudgetWeeklyUsd:
-          Number.isFinite(Number(raw?.costBudgetWeeklyUsd)) && Number(raw.costBudgetWeeklyUsd) > 0
-            ? Number(raw.costBudgetWeeklyUsd)
-            : null,
-        costBudgetMonthlyUsd:
-          Number.isFinite(Number(raw?.costBudgetMonthlyUsd)) && Number(raw.costBudgetMonthlyUsd) > 0
-            ? Number(raw.costBudgetMonthlyUsd)
-            : null,
-        alerts: normalizeAlertConfig(raw?.alerts),
-        webhookUrl: webhookUrlRes.value ? validateWebhookUrl(webhookUrlRes.value) : null,
-        webhookSecret: webhookSecRes.value || null,
-        toolBudgets,
-        planFeesUsd,
-        accountProfiles,
-        fingerprintEndpoints,
-      },
-    };
-  } catch {
-    return { config: defaults, migrated: false, hasPlaintextSecrets: false, hasKeychainSecrets: false };
-  }
-}
-
-function publicConfig(cfg, { secretStorage = 'file' } = {}) {
-  const claudeProxy = resolveClaudeProxyConfig({ claudeProxyUrl: cfg.claudeProxyUrl });
-  return {
-    enabled: cfg.enabled,
-    tools: cfg.tools,
-    inlineEnabled: cfg.inlineEnabled !== false,
-    inlineTools: cfg.inlineTools,
-    useKeychain: cfg.useKeychain !== false,
-    secretStorage,
-    hasCursorCookie: Boolean(cfg.cursorCookie && cfg.cursorCookie.trim()),
-    hasClaudeCookie: Boolean(cfg.claudeCookie && cfg.claudeCookie.trim()),
-    claudeProxyUrl: cfg.claudeProxyUrl || null,
-    effectiveClaudeProxyUrl: claudeProxy.proxyUrl || null,
-    claudeProxySource: claudeProxy.source,
-    claudeQuotaEnabled: cfg.claudeQuotaEnabled === true,
-    quotaRefreshSecs: Number.isFinite(cfg.quotaRefreshSecs) ? cfg.quotaRefreshSecs : null,
-    costBudgetDailyUsd: Number.isFinite(cfg.costBudgetDailyUsd) ? cfg.costBudgetDailyUsd : null,
-    costBudgetWeeklyUsd: Number.isFinite(cfg.costBudgetWeeklyUsd) ? cfg.costBudgetWeeklyUsd : null,
-    costBudgetMonthlyUsd: Number.isFinite(cfg.costBudgetMonthlyUsd) ? cfg.costBudgetMonthlyUsd : null,
-    alerts: normalizeAlertConfig(cfg.alerts),
-    hasWebhookUrl: Boolean(cfg.webhookUrl && cfg.webhookUrl.trim()),
-    hasWebhookSecret: Boolean(cfg.webhookSecret && cfg.webhookSecret.trim()),
-    toolBudgets: cfg.toolBudgets || {},
-    planFeesUsd: cfg.planFeesUsd || {},
-    accountProfiles: Array.isArray(cfg.accountProfiles)
-      ? cfg.accountProfiles.map(({ cookie, ...rest }) => ({
-          ...rest,
-          hasCookie: Boolean(cookie && cookie.trim()),
-        }))
-      : [],
-  };
-}
 
 function normalizeToolParam(raw) {
   if (typeof raw !== 'string') return null;
@@ -397,7 +158,16 @@ export function createMeterServer({
     providersDir: resolvedProvidersDir,
     keychain: keychainStore,
     useKeychain: config.useKeychain !== false,
+    daemonPort: () => {
+      try {
+        return server?.address?.()?.port || port;
+      } catch {
+        return port;
+      }
+    },
   });
+  let quotaPollTimer = null;
+  let isServerStarted = false;
   const statusMonitor = createStatuspageMonitor();
   const alertDispatcher = createAlertDispatcher({ toolLabels: TOOL_LABELS });
   // Keychain material handed over by「读取本机」. Kept in memory only (never persisted), so a
@@ -420,265 +190,32 @@ export function createMeterServer({
     return publicConfig(config, { secretStorage: currentSecretStorage() });
   }
 
+  let lastReconciledQuotas = null;
+
   function computeCostBudgets(nowMs = nowFn()) {
-    try {
-      const magpieUsage =
-        typeof store.getHostUsageBudget === 'function'
-          ? store.getHostUsageBudget({ host: 'claude-magpie', nowMs })
-          : null;
-      const hasMagpie = Boolean(magpieUsage && magpieUsage.trailing7dTurns > 0);
-      const toolBudgetKeys = Object.keys(config.toolBudgets || {});
-      const hasGlobalLimits =
-        (Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
-        (Number.isFinite(config.costBudgetWeeklyUsd) && config.costBudgetWeeklyUsd > 0) ||
-        (Number.isFinite(config.costBudgetMonthlyUsd) && config.costBudgetMonthlyUsd > 0);
-      const hasLimits = hasGlobalLimits || toolBudgetKeys.length > 0;
-      if (!hasLimits && !hasMagpie) return null;
-      const mk = (limit, used) =>
-        Number.isFinite(limit) && limit > 0
-          ? {
-              limitUsd: limit,
-              usedUsd: Number((used || 0).toFixed(4)),
-              pct: Number(Math.min(999, ((used || 0) / limit) * 100).toFixed(1)),
-              exceeded: (used || 0) >= limit,
-            }
-          : null;
-      const usage = hasLimits ? store.getCostBudgetUsage({ nowMs }) : null;
-      const byTool = {};
-      if (usage?.byTool && toolBudgetKeys.length > 0) {
-        for (const tk of toolBudgetKeys) {
-          const tb = config.toolBudgets[tk];
-          const tu = usage.byTool[tk] || { todayCostUsd: 0, trailing7dCostUsd: 0, monthCostUsd: 0 };
-          const d = mk(tb?.dailyUsd, tu.todayCostUsd);
-          const w = mk(tb?.weeklyUsd, tu.trailing7dCostUsd);
-          const m = mk(tb?.monthlyUsd, tu.monthCostUsd);
-          if (d || w || m) {
-            byTool[tk] = { ...(d ? { daily: d } : {}), ...(w ? { weekly: w } : {}), ...(m ? { monthly: m } : {}) };
-          }
-        }
-      }
-      return {
-        daily: hasGlobalLimits ? mk(config.costBudgetDailyUsd, usage?.todayCostUsd) : null,
-        weekly: hasGlobalLimits ? mk(config.costBudgetWeeklyUsd, usage?.trailing7dCostUsd) : null,
-        ...(hasGlobalLimits && Number.isFinite(config.costBudgetMonthlyUsd) && config.costBudgetMonthlyUsd > 0
-          ? { monthly: mk(config.costBudgetMonthlyUsd, usage?.monthCostUsd) }
-          : {}),
-        ...(Object.keys(byTool).length > 0 ? { byTool } : {}),
-        ...(hasMagpie
-          ? {
-              magpie: {
-                ...magpieUsage,
-                daily: mk(config.costBudgetDailyUsd, magpieUsage.todayCostUsd),
-                weekly: mk(config.costBudgetWeeklyUsd, magpieUsage.trailing7dCostUsd),
-              },
-            }
-          : {}),
-      };
-    } catch {
-      return null;
-    }
+    return computeCostBudgetsMetric({ store, config, nowMs });
   }
 
   function computeUsageRoi(usageSummary) {
-    const fees = config.planFeesUsd || {};
-    const feeEntries = Object.entries(fees).filter(
-      ([tk, val]) => Number.isFinite(val) && val > 0 && config.tools[tk] !== false
-    );
-    if (feeEntries.length === 0) return null;
-    let totalFee = 0;
-    let totalApi = 0;
-    const byTool = {};
-    for (const [tk, fee] of feeEntries) {
-      const apiCost = usageSummary?.cards?.[tk]?.month?.costUsd ?? 0;
-      totalFee += fee;
-      totalApi += apiCost;
-      byTool[tk] = {
-        planFeeUsd: Number(fee.toFixed(2)),
-        apiCostUsd: Number(apiCost.toFixed(4)),
-        multiplier: Number((apiCost / fee).toFixed(2)),
-        netSavingsUsd: Number((apiCost - fee).toFixed(4)),
-      };
-    }
-    return {
-      total: {
-        planFeeUsd: Number(totalFee.toFixed(2)),
-        apiCostUsd: Number(totalApi.toFixed(4)),
-        multiplier: totalFee > 0 ? Number((totalApi / totalFee).toFixed(2)) : null,
-        netSavingsUsd: Number((totalApi - totalFee).toFixed(4)),
-      },
-      byTool,
-    };
+    return computeUsageRoiMetric({ config, usageSummary });
   }
 
   function computeReceiptRoi(receipt) {
-    const fees = config.planFeesUsd || {};
-    const targetTools =
-      receipt.toolFilter && receipt.toolFilter !== 'all'
-        ? [receipt.toolFilter]
-        : Object.keys(fees).filter((tk) => config.tools[tk] !== false);
-    let monthlyFee = 0;
-    for (const tk of targetTools) {
-      const f = fees[tk];
-      if (Number.isFinite(f) && f > 0) monthlyFee += f;
-    }
-    if (!(monthlyFee > 0)) return null;
-    const spanDays = receipt.scope === 'week' ? 7 : receipt.scope === 'month' ? 30 : 1;
-    const prorated = receipt.scope !== 'month';
-    const planFeeUsd = Number(((monthlyFee * spanDays) / 30).toFixed(4));
-    const apiCostUsd = receipt?.totals?.estimatedCostUsd;
-    if (typeof apiCostUsd !== 'number' || !Number.isFinite(apiCostUsd) || !(planFeeUsd > 0)) return null;
-    return {
-      planFeeUsd,
-      apiCostUsd: Number(apiCostUsd.toFixed(4)),
-      multiplier: Number((apiCostUsd / planFeeUsd).toFixed(2)),
-      netSavingsUsd: Number((apiCostUsd - planFeeUsd).toFixed(4)),
-      prorated,
-    };
+    return computeReceiptRoiMetric({ config, receipt });
   }
 
-  function refreshCachedWindowsTime(windows, nowMs) {
-    if (!Array.isArray(windows)) return [];
-    return windows.map((w) => {
-      if (!w || typeof w !== 'object') return w;
-      if (typeof w.resetAtMs === 'number' && Number.isFinite(w.resetAtMs)) {
-        if (w.resetAtMs <= nowMs) {
-          return { ...w, resetText: '预计已重置 · 切回账号后刷新' };
-        }
-        return { ...w, resetText: `${formatDurationZh((w.resetAtMs - nowMs) / 1000)}后重置` };
-      }
-      return w;
+  function reconcileAndRecordQuotas(quotas, nowMs = nowFn(), { persist = true } = {}) {
+    return reconcileAndRecordQuotasMetric({
+      quotas,
+      nowMs,
+      persist,
+      config,
+      store,
+      alertDispatcher,
+      onQuotasUpdated: (q) => {
+        lastReconciledQuotas = q;
+      },
     });
-  }
-
-  function reconcileAndRecordQuotas(quotas, nowMs = nowFn()) {
-    if (!quotas || typeof quotas !== 'object') return quotas;
-    const snapEntries = [];
-    const nextRaw = { ...quotas };
-    let mutatedAccounts = false;
-    const profileLabelByKey = new Map();
-    for (const p of config.accountProfiles || []) {
-      if (p?.label && p?.email) profileLabelByKey.set(`${p.tool}:${p.email.toLowerCase()}`, p.label);
-      if (p?.label && p?.id) profileLabelByKey.set(`${p.tool}:${p.id}`, p.label);
-    }
-
-    for (const toolKey of ['codex', 'claude', 'antigravity', 'cursor', 'devin', 'codebuddy']) {
-      if (config.tools[toolKey] === false) continue;
-      const toolSnap = quotas[toolKey];
-      if (!toolSnap) continue;
-      const liveAccounts = Array.isArray(toolSnap.accounts) && toolSnap.accounts.length > 0
-        ? toolSnap.accounts
-        : toolSnap.accountEmail || (toolSnap.quotaWindows && toolSnap.quotaWindows.length > 0)
-          ? [
-              {
-                id: toolSnap.accountEmail ? toolSnap.accountEmail.toLowerCase() : 'default',
-                accountEmail: toolSnap.accountEmail || null,
-                planTitle: toolSnap.planTitle || null,
-                quotaWindows: toolSnap.quotaWindows || [],
-                resetCreditsText: toolSnap.resetCreditsText || null,
-                quotaHint: toolSnap.quotaHint || null,
-                isActive: true,
-                stale: Boolean(toolSnap.stale),
-                fetchedAtMs: nowMs,
-                source: 'live',
-              },
-            ]
-          : [];
-
-      const liveKeys = new Set();
-      for (const acc of liveAccounts) {
-        const accKey = (acc.accountEmail || acc.id || 'default').toLowerCase();
-        liveKeys.add(accKey);
-        const customLabel = acc.label || profileLabelByKey.get(`${toolKey}:${accKey}`) || undefined;
-        const payload = { ...acc, ...(customLabel ? { label: customLabel } : {}) };
-        if (acc.accountEmail || (acc.quotaWindows && acc.quotaWindows.length > 0)) {
-          try {
-            store.upsertAccountQuota(toolKey, accKey, payload, nowMs);
-          } catch {}
-        }
-        if (!acc.stale) {
-          for (const w of acc.quotaWindows || []) {
-            snapEntries.push({
-              tool: toolKey,
-              accountKey: accKey,
-              windowId: w.id,
-              windowTitle: w.title,
-              windowKind: w.windowKind || null,
-              remainingPct: w.remainingPct,
-              pacePct: w.pacePct ?? null,
-              windowSeconds: w.windowSeconds ?? null,
-              resetAtMs: w.resetAtMs ?? null,
-            });
-          }
-        }
-      }
-
-      try {
-        const cachedRows = store.listAccountQuotas(toolKey);
-        if (cachedRows.length > 0) {
-          const merged = liveAccounts.map((acc) => {
-            const k = (acc.accountEmail || acc.id || 'default').toLowerCase();
-            const row = cachedRows.find((r) => r.accountKey === k);
-            const label = acc.label || row?.label || profileLabelByKey.get(`${toolKey}:${k}`) || null;
-            return label ? { ...acc, label } : acc;
-          });
-          for (const row of cachedRows) {
-            if (liveKeys.has(row.accountKey) || !row.snapshot) continue;
-            merged.push({
-              ...row.snapshot,
-              id: row.accountKey,
-              label: row.label || row.snapshot.label || profileLabelByKey.get(`${toolKey}:${row.accountKey}`) || null,
-              accountEmail: row.accountEmail || row.snapshot.accountEmail || null,
-              planTitle: row.planTitle || row.snapshot.planTitle || null,
-              quotaWindows: refreshCachedWindowsTime(row.snapshot.quotaWindows, nowMs),
-              isActive: false,
-              stale: true,
-              fetchedAtMs: row.lastSeenAtMs,
-              source: 'cached',
-            });
-            mutatedAccounts = true;
-          }
-          if (merged.length > 1 || (liveAccounts.length === 0 && merged.length > 0)) {
-            const primary = merged[0];
-            nextRaw[toolKey] = {
-              ...toolSnap,
-              ...(liveAccounts.length === 0 && primary
-                ? {
-                    accountEmail: primary.accountEmail,
-                    planTitle: primary.planTitle,
-                    quotaWindows: primary.quotaWindows,
-                    resetCreditsText: primary.resetCreditsText,
-                    stale: true,
-                  }
-                : {}),
-              accounts: merged,
-            };
-            mutatedAccounts = true;
-          }
-        }
-      } catch {}
-    }
-
-    if (snapEntries.length > 0) {
-      try {
-        store.recordQuotaSnapshots(snapEntries, nowMs);
-      } catch {}
-    }
-
-    const resultQuotas = mutatedAccounts ? assembleAllQuotas(nextRaw, config.tools) : quotas;
-    try {
-      const budgets = computeCostBudgets(nowMs);
-      alertDispatcher.evaluate({
-        quotas: resultQuotas,
-        costBudgets: budgets,
-        alertConfig: config.alerts,
-        webhookUrl: config.webhookUrl,
-        webhookSecret: config.webhookSecret,
-        masterEnabled: config.enabled !== false,
-        enabledTools: config.tools,
-        nowMs,
-      });
-    } catch {}
-    return resultQuotas;
   }
   if (pricingFeed === true) {
     initPricingFeed({
@@ -751,7 +288,18 @@ export function createMeterServer({
     }
   }
 
-  function getClaudePluginSummary() {
+  let claudePluginCache = { atMs: 0, value: null, inlineOn: null };
+  function getClaudePluginSummary(forceRefresh = false) {
+    const now = Date.now();
+    const inlineOn = isInlineEnabled('claude');
+    if (
+      !forceRefresh &&
+      claudePluginCache.value !== null &&
+      claudePluginCache.inlineOn === inlineOn &&
+      now - claudePluginCache.atMs < 5000
+    ) {
+      return claudePluginCache.value;
+    }
     try {
       const targets = inspectClaudePlugin({
         homeDir: claudePluginHomeDir,
@@ -761,8 +309,8 @@ export function createMeterServer({
       const installed = existing.filter((t) => t.installed);
       const managed = existing.filter((t) => t.installed && t.managed);
       const foreign = existing.filter((t) => t.installed && !t.managed);
-      return {
-        enabled: isInlineEnabled('claude'),
+      const summary = {
+        enabled: inlineOn,
         sourceAvailable: targets.some((t) => t.sourceAvailable),
         targetCount: existing.length,
         installedCount: installed.length,
@@ -777,69 +325,22 @@ export function createMeterServer({
           packageVersion: t.packageVersion,
         })),
       };
+      claudePluginCache = { atMs: now, value: summary, inlineOn };
+      return summary;
     } catch {
       return null;
     }
   }
 
-  function persistConfig() {
-    if (!configPath) return;
-    const canKc = Boolean(config.useKeychain !== false && keychainStore.isAvailable());
-    let nextPlaintext = false;
-    let nextKeychain = false;
-    const persistSecretField = (val, kcAccount) => {
-      const clean = typeof val === 'string' && val.trim() ? val.trim() : null;
-      if (canKc) {
-        if (!clean) {
-          keychainStore.delete(kcAccount);
-          return null;
-        }
-        const stored = keychainStore.set(kcAccount, clean);
-        if (stored) {
-          nextKeychain = true;
-          return KEYCHAIN_REF;
-        }
-        nextPlaintext = true;
-        return clean;
-      }
-      if (keychainStore.isAvailable()) {
-        keychainStore.delete(kcAccount);
-      }
-      if (clean) nextPlaintext = true;
-      return clean;
-    };
-
-    const diskConfig = {
-      ...config,
-      cursorCookie: persistSecretField(config.cursorCookie, 'config:cursorCookie'),
-      claudeCookie: persistSecretField(config.claudeCookie, 'config:claudeCookie'),
-      webhookUrl: persistSecretField(config.webhookUrl, 'config:webhookUrl'),
-      webhookSecret: persistSecretField(config.webhookSecret, 'config:webhookSecret'),
-      accountProfiles: (config.accountProfiles || []).map((p) => ({
-        ...p,
-        cookie: persistSecretField(p.cookie, `profile:${p.id}:secret`),
-      })),
-      fingerprintEndpoints: (config.fingerprintEndpoints || []).map((ep) => ({
-        ...ep,
-        apiKey: persistSecretField(ep.apiKey, `fingerprint:${ep.id}:apiKey`) || '',
-      })),
-    };
-
-    mkdirSync(dirname(configPath), { recursive: true });
-    const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-    try {
-      writeFileSync(tmpPath, `${JSON.stringify(diskConfig, null, 2)}\n`, { mode: 0o600 });
-      chmodSync(tmpPath, 0o600);
-      renameSync(tmpPath, configPath);
-      configHasPlaintextSecrets = nextPlaintext;
-      configHasKeychainSecrets = nextKeychain;
-    } catch (err) {
-      try {
-        unlinkSync(tmpPath);
-      } catch {}
-      throw err;
-    }
-  }
+  const { persistConfig, persistConfigAsync } = createConfigPersister({
+    configPath,
+    config,
+    keychainStore,
+    onSecretStorageUpdated: ({ hasPlaintextSecrets, hasKeychainSecrets }) => {
+      configHasPlaintextSecrets = hasPlaintextSecrets;
+      configHasKeychainSecrets = hasKeychainSecrets;
+    },
+  });
 
   if (loadedCfg.migrated) {
     try {
@@ -1028,6 +529,7 @@ export function createMeterServer({
     adapter.scan = function instrumentedScan(...args) {
       const health = adapterScanHealth.get(tool);
       const scanStatsBefore = adapter.lastScanStats;
+      adapter.lastScanError = null;
       const startedAtMs = Date.now();
       health.scanCount += 1;
       health.running = true;
@@ -1051,7 +553,17 @@ export function createMeterServer({
             health.lastTurnsParsed = Number.isFinite(scanStats.turnsParsed) ? scanStats.turnsParsed : null;
             health.lastErrorFiles = Array.isArray(scanStats.errorFiles) ? scanStats.errorFiles.slice(0, 3) : [];
           }
-          health.lastError = null;
+          const internalErr =
+            typeof adapter.lastScanError === 'string' && adapter.lastScanError.trim()
+              ? adapter.lastScanError.trim()
+              : null;
+          const failedCount = Number(scanStats?.filesFailed || 0);
+          if (internalErr || failedCount > 0) {
+            health.errorCount += 1;
+            health.lastError = String(internalErr || `${failedCount} file(s) failed to parse`).slice(0, 240);
+          } else {
+            health.lastError = null;
+          }
         }
       };
       let result;
@@ -1243,7 +755,7 @@ export function createMeterServer({
           const apps = Object.fromEntries(await Promise.all(Object.entries(baseApps).map(async ([k, entry]) => {
             const inlinePages = cdpInjector && entry.cdpPort && isInlineEnabled(k)
               ? await cdpInjector.getMountReports(k) : undefined;
-            const claudePlugin = k === 'claude' ? getClaudePluginSummary() : undefined;
+            const claudePlugin = k === 'claude' ? getClaudePluginSummary(forceRefresh) : undefined;
             return [k, {
               ...entry,
               inlinePages,
@@ -1282,17 +794,24 @@ export function createMeterServer({
         res.end(JSON.stringify({ ok: false, error: 'invalid key' }));
         return;
       }
-      const cleared = externalProviders.clearCredentials(key);
-      (enableExternalProviders
-        ? externalProviders.fetchAll({ nowMs: Date.now(), enabledTools: config.tools, onlyKey: key })
-        : Promise.resolve({ providers: [] })
-      )
-        .catch(() => ({ providers: [] }))
-        .then((out) => {
+      externalProviders
+        .clearCredentialsAsync(key)
+        .then(async (cleared) => {
+          const out = enableExternalProviders
+            ? await externalProviders
+                .fetchAll({ nowMs: Date.now(), enabledTools: config.tools, onlyKey: key })
+                .catch(() => ({ providers: [] }))
+            : { providers: [] };
           broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
           if (!res.headersSent) {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ ok: true, cleared, providers: out.providers || [] }));
+          }
+        })
+        .catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || '清除凭证失败' }));
           }
         });
       return;
@@ -1311,7 +830,7 @@ export function createMeterServer({
         .then(async (rmRes) => {
           if (rmRes.key && Object.prototype.hasOwnProperty.call(config.tools, rmRes.key)) {
             delete config.tools[rmRes.key];
-            persistConfig();
+            await persistConfigAsync();
             broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
           }
           const providers = enableExternalProviders
@@ -1372,15 +891,14 @@ export function createMeterServer({
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/pricing') {
+      const pricingBody = JSON.stringify({
+        ...currentPricingMeta(),
+        customPricingPath: store.customPricingPath || null,
+        customPricingExists: Boolean(store.customPricingPath && existsSync(store.customPricingPath)),
+        unpricedModels: store.getUnpricedModels({ limit: 30 }),
+      });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          ...currentPricingMeta(),
-          customPricingPath: store.customPricingPath || null,
-          customPricingExists: Boolean(store.customPricingPath && existsSync(store.customPricingPath)),
-          unpricedModels: store.getUnpricedModels({ limit: 30 }),
-        })
-      );
+      res.end(pricingBody);
       return;
     }
 
@@ -1632,22 +1150,71 @@ export function createMeterServer({
       const id = url.searchParams.get('id') || '';
       const tool = normalizeToolParam(url.searchParams.get('tool'));
       const accountKey = url.searchParams.get('accountKey') || '';
-      let deleted = false;
-      if (id) {
-        const prevLen = (config.accountProfiles || []).length;
-        config.accountProfiles = (config.accountProfiles || []).filter((p) => p.id !== id);
-        if (config.accountProfiles.length < prevLen) {
-          deleted = true;
-          if (keychainStore.isAvailable()) keychainStore.delete(`profile:${id}:secret`);
-          persistConfig();
+      (async () => {
+        let deleted = false;
+        if (id) {
+          const prevLen = (config.accountProfiles || []).length;
+          config.accountProfiles = (config.accountProfiles || []).filter((p) => p.id !== id);
+          if (config.accountProfiles.length < prevLen) {
+            deleted = true;
+            if (typeof keychainStore.isAvailableAsync === 'function' ? await keychainStore.isAvailableAsync() : keychainStore.isAvailable()) {
+              if (typeof keychainStore.deleteAsync === 'function') await keychainStore.deleteAsync(`profile:${id}:secret`);
+              else keychainStore.delete(`profile:${id}:secret`);
+            }
+            await persistConfigAsync();
+          }
         }
-      }
-      if (tool && accountKey) {
-        if (store.deleteAccountQuota(tool, accountKey)) deleted = true;
-      }
-      broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, deleted, profiles: currentPublicConfig().accountProfiles, cached: store.listAccountQuotas() }));
+        if (tool && accountKey) {
+          if (store.deleteAccountQuota(tool, accountKey)) deleted = true;
+        }
+        broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+        if (!res.headersSent) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, deleted, profiles: currentPublicConfig().accountProfiles, cached: store.listAccountQuotas() }));
+        }
+      })().catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err?.message || 'failed to delete account' }));
+        }
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/statusline') {
+      const nowMs = nowFn();
+      const rawDays = url.searchParams.get('days');
+      const parsedDays = Number(rawDays);
+      const days =
+        rawDays === 'all' || rawDays === '0'
+          ? 0
+          : rawDays && Number.isFinite(parsedDays) && parsedDays > 0
+            ? Math.min(36500, Math.max(1, Math.round(parsedDays)))
+            : 1;
+      const tool = normalizeToolParam(url.searchParams.get('tool'));
+      const quotasByTool = lastReconciledQuotas;
+      const usageSummary = store.getUsageSummary({
+        days,
+        tool,
+        nowMs,
+        quotasByTool,
+        enabledTools: config.tools,
+        sessionTitles: getSessionTitles(false),
+      });
+      const stateSnap = store.getState(1, config.tools);
+      const latestTurn = stateSnap?.recent?.[0] || null;
+      const costBudgets = computeCostBudgets(nowMs);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          usage: {
+            ...usageSummary,
+            ...(costBudgets ? { costBudgets } : {}),
+          },
+          latestTurn,
+          generatedAtMs: nowMs,
+        })
+      );
       return;
     }
 
@@ -1662,7 +1229,8 @@ export function createMeterServer({
             : 7;
       const tool = normalizeToolParam(url.searchParams.get('tool'));
       const forceRefresh = url.searchParams.get('refresh') === '1';
-      if (forceRefresh) {
+      const includeQuotas = !['0', 'false'].includes((url.searchParams.get('quotas') || '').trim().toLowerCase());
+      if (forceRefresh && includeQuotas) {
         triggerCursorHistorySync({ force: false });
       }
       const sendUsage = async () => {
@@ -1680,22 +1248,24 @@ export function createMeterServer({
             timeout,
           ]).finally(() => clearTimeout(timer));
         };
-        const [quotasByTool, externalData] = await Promise.all([
-          enableQuotaProbe
-            ? withQuotaBudget(getAllQuotas(nowMs, quotaOptions({ forceRefresh })))
-            : Promise.resolve(null),
-          enableExternalProviders
-            ? withQuotaBudget(
-                externalProviders.fetchAll({
-                  nowMs,
-                  forceRefresh,
-                  enabledTools: config.tools,
-                })
-              )
-            : Promise.resolve(null),
-        ]);
+        const [quotasByTool, externalData] = includeQuotas
+          ? await Promise.all([
+              enableQuotaProbe
+                ? withQuotaBudget(getAllQuotas(nowMs, quotaOptions({ forceRefresh })))
+                : Promise.resolve(null),
+              enableExternalProviders
+                ? withQuotaBudget(
+                    externalProviders.fetchAll({
+                      nowMs,
+                      forceRefresh,
+                      enabledTools: config.tools,
+                    })
+                  )
+                : Promise.resolve(null),
+            ])
+          : [null, null];
         const rawQuotas = quotasByTool?.value ?? quotasByTool;
-        const reconciledQuotas = rawQuotas ? reconcileAndRecordQuotas(rawQuotas, nowMs) : null;
+        const reconciledQuotas = rawQuotas ? reconcileAndRecordQuotas(rawQuotas, nowMs, { persist: forceRefresh }) : null;
         const usageSummary = store.getUsageSummary({
           days,
           tool,
@@ -1864,27 +1434,33 @@ export function createMeterServer({
         res.end(JSON.stringify({ ok: false, error: 'missing id' }));
         return;
       }
-      try {
+      (async () => {
         const prevLen = (config.fingerprintEndpoints || []).length;
         config.fingerprintEndpoints = (config.fingerprintEndpoints || []).filter((ep) => ep.id !== id);
-        if (config.fingerprintEndpoints.length < prevLen && keychainStore.isAvailable()) {
-          keychainStore.delete(`fingerprint:${id}:apiKey`);
+        if (
+          config.fingerprintEndpoints.length < prevLen &&
+          (typeof keychainStore.isAvailableAsync === 'function' ? await keychainStore.isAvailableAsync() : keychainStore.isAvailable())
+        ) {
+          if (typeof keychainStore.deleteAsync === 'function') await keychainStore.deleteAsync(`fingerprint:${id}:apiKey`);
+          else keychainStore.delete(`fingerprint:${id}:apiKey`);
         }
-        persistConfig();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            deleted: config.fingerprintEndpoints.length < prevLen,
-            endpoints: config.fingerprintEndpoints.map(sanitizeEndpoint),
-          })
-        );
-      } catch (err) {
+        await persistConfigAsync();
+        if (!res.headersSent) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              deleted: config.fingerprintEndpoints.length < prevLen,
+              endpoints: config.fingerprintEndpoints.map(sanitizeEndpoint),
+            })
+          );
+        }
+      })().catch((err) => {
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: err?.message || 'failed to delete endpoint' }));
         }
-      }
+      });
       return;
     }
 
@@ -2003,6 +1579,11 @@ export function createMeterServer({
               typeof payload?.id === 'string' && payload.id.trim()
                 ? payload.id.trim()
                 : `ep-${randomUUID().slice(0, 8)}`;
+            if (!ACCOUNT_RE.test(id) || id.length > 96) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '端点 ID 格式无效' }));
+              return;
+            }
             const existing = (config.fingerprintEndpoints || []).find((e) => e.id === id);
             const rawProto = typeof payload?.protocol === 'string' ? payload.protocol.trim().toLowerCase() : 'openai';
             const allowedProto = FINGERPRINT_PROTOCOLS.has(rawProto) ? rawProto : 'openai';
@@ -2025,15 +1606,25 @@ export function createMeterServer({
               ...(config.fingerprintEndpoints || []).filter((e) => e.id !== id),
               nextEp,
             ];
-            persistConfig();
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(
-              JSON.stringify({
-                ok: true,
-                endpoint: sanitizeEndpoint(nextEp),
-                endpoints: config.fingerprintEndpoints.map(sanitizeEndpoint),
+            persistConfigAsync()
+              .then(() => {
+                if (!res.headersSent) {
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(
+                    JSON.stringify({
+                      ok: true,
+                      endpoint: sanitizeEndpoint(nextEp),
+                      endpoints: config.fingerprintEndpoints.map(sanitizeEndpoint),
+                    })
+                  );
+                }
               })
-            );
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(500, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || 'failed to save endpoint' }));
+                }
+              });
             return;
           }
 
@@ -2120,10 +1711,10 @@ export function createMeterServer({
               cursorCookie: null,
               safeStoragePasswords,
             })
-              .then((q) => {
+              .then(async (q) => {
                 if (q?.resolvedCookieHeader) {
                   config.cursorCookie = q.resolvedCookieHeader;
-                  persistConfig();
+                  await persistConfigAsync();
                   const pubCfg = currentPublicConfig();
                   broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
                   triggerCursorHistorySync({ force: true });
@@ -2194,7 +1785,7 @@ export function createMeterServer({
                 }
                 if (q?.resolvedCookieHeader) {
                   config.claudeCookie = q.resolvedCookieHeader;
-                  persistConfig();
+                  await persistConfigAsync();
                   const pubCfg = currentPublicConfig();
                   broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
                 }
@@ -2254,19 +1845,14 @@ export function createMeterServer({
               res.end(JSON.stringify({ ok: false, error: 'invalid key' }));
               return;
             }
-            try {
-              externalProviders.setCredentials(key, payload?.credentials || {});
-            } catch (err) {
-              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-              res.end(JSON.stringify({ ok: false, error: err?.message || '保存凭证失败' }));
-              return;
-            }
-            (enableExternalProviders
-              ? externalProviders.fetchAll({ nowMs: Date.now(), enabledTools: config.tools, onlyKey: key })
-              : Promise.resolve({ providers: [], cards: {} })
-            )
-              .catch(() => ({ providers: [], cards: {} }))
-              .then((out) => {
+            externalProviders
+              .setCredentialsAsync(key, payload?.credentials || {})
+              .then(async () => {
+                const out = enableExternalProviders
+                  ? await externalProviders
+                      .fetchAll({ nowMs: Date.now(), enabledTools: config.tools, onlyKey: key })
+                      .catch(() => ({ providers: [], cards: {} }))
+                  : { providers: [], cards: {} };
                 broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
                 const prov = (out.providers || []).find((p) => p.key === key) || null;
                 if (!res.headersSent) {
@@ -2280,6 +1866,12 @@ export function createMeterServer({
                     })
                   );
                 }
+              })
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || '保存凭证失败' }));
+                }
               });
             return;
           }
@@ -2290,7 +1882,7 @@ export function createMeterServer({
               .importPluginSource({ fileName, content })
               .then(async (imp) => {
                 config.tools[imp.meta.key] = true;
-                persistConfig();
+                await persistConfigAsync();
                 broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
                 const out = enableExternalProviders
                   ? await externalProviders.fetchAll({
@@ -2435,11 +2027,19 @@ export function createMeterServer({
             if (accountKey && !payload?.id && !payload?.geminiRoot && !payload?.codexHome && !payload?.cookie) {
               store.setAccountLabel(tool, accountKey, label);
             }
-            if (payload?.id || payload?.geminiRoot || payload?.codexHome || payload?.cookie || payload?.email || label) {
+            const needsConfigPersist = Boolean(
+              payload?.id || payload?.geminiRoot || payload?.codexHome || payload?.cookie || payload?.email || label
+            );
+            if (needsConfigPersist) {
               const id =
                 typeof payload?.id === 'string' && payload.id.trim()
                   ? payload.id.trim()
                   : `acc-${randomUUID().slice(0, 8)}`;
+              if (!ACCOUNT_RE.test(id) || id.length > 96) {
+                res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: '账号 ID 格式无效' }));
+                return;
+              }
               const existing = (config.accountProfiles || []).find((p) => p.id === id);
               const nextProfile = {
                 id,
@@ -2469,22 +2069,32 @@ export function createMeterServer({
                 ...(config.accountProfiles || []).filter((p) => p.id !== id),
                 nextProfile,
               ];
-              persistConfig();
             }
-            if (enableQuotaProbe) {
-              getAllQuotas(nowFn(), quotaOptions({ forceRefresh: true }))
-                .then((q) => reconcileAndRecordQuotas(q, nowFn()))
-                .catch(() => {});
-            }
-            broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(
-              JSON.stringify({
-                ok: true,
-                profiles: currentPublicConfig().accountProfiles,
-                cached: store.listAccountQuotas(),
+            (needsConfigPersist ? persistConfigAsync() : Promise.resolve())
+              .then(() => {
+                if (enableQuotaProbe) {
+                  getAllQuotas(nowFn(), quotaOptions({ forceRefresh: true }))
+                    .then((q) => reconcileAndRecordQuotas(q, nowFn()))
+                    .catch(() => {});
+                }
+                broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
+                if (!res.headersSent) {
+                  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(
+                    JSON.stringify({
+                      ok: true,
+                      profiles: currentPublicConfig().accountProfiles,
+                      cached: store.listAccountQuotas(),
+                    })
+                  );
+                }
               })
-            );
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || '保存账号配置失败' }));
+                }
+              });
             return;
           }
           if (url.pathname === '/v1/claude/statusline') {
@@ -2523,7 +2133,7 @@ export function createMeterServer({
               .importPluginSource({ fileName, content: source })
               .then(async (imp) => {
                 config.tools[imp.meta.key] = true;
-                persistConfig();
+                await persistConfigAsync();
                 broadcast('state', { ...store.getState(20, config.tools), config: currentPublicConfig() });
                 const out = enableExternalProviders
                   ? await externalProviders.fetchAll({
@@ -2593,9 +2203,24 @@ export function createMeterServer({
                 return;
               }
             }
+            let nextWebhookUrl = undefined;
+            if (payload?.webhookUrl !== undefined) {
+              if (payload.webhookUrl === null || payload.webhookUrl === '') {
+                nextWebhookUrl = null;
+              } else {
+                const validUrl = validateWebhookUrl(payload.webhookUrl);
+                if (!validUrl) {
+                  res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ ok: false, error: 'Webhook URL 格式无效（仅支持 http/https 且不可为元数据地址）' }));
+                  return;
+                }
+                nextWebhookUrl = validUrl;
+              }
+            }
             const prevInline = Object.fromEntries(TOOL_KEYS.map((k) => [k, isInlineEnabled(k)]));
             const prevTools = { ...config.tools };
             const prevEnabled = config.enabled;
+            const prevQuotaRefreshSecs = config.quotaRefreshSecs ?? null;
             let refreshQuota = false;
             if (typeof payload?.enabled === 'boolean') config.enabled = payload.enabled;
             if (payload?.tools && typeof payload.tools === 'object') {
@@ -2666,18 +2291,8 @@ export function createMeterServer({
             if (payload?.alerts && typeof payload.alerts === 'object') {
               config.alerts = normalizeAlertConfig({ ...config.alerts, ...payload.alerts });
             }
-            if (payload?.webhookUrl !== undefined) {
-              if (payload.webhookUrl === null || payload.webhookUrl === '') {
-                config.webhookUrl = null;
-              } else {
-                const validUrl = validateWebhookUrl(payload.webhookUrl);
-                if (!validUrl) {
-                  res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-                  res.end(JSON.stringify({ ok: false, error: 'Webhook URL 格式无效（仅支持 http/https）' }));
-                  return;
-                }
-                config.webhookUrl = validUrl;
-              }
+            if (nextWebhookUrl !== undefined) {
+              config.webhookUrl = nextWebhookUrl;
             }
             if (payload?.webhookSecret !== undefined) {
               config.webhookSecret =
@@ -2704,75 +2319,90 @@ export function createMeterServer({
               }
               config.planFeesUsd = nextFees;
             }
-            persistConfig();
-            const wasClaudeInline = prevInline.claude;
-            const nowClaudeInline = isInlineEnabled('claude');
-            let claudePluginSync = null;
-            if (wasClaudeInline !== nowClaudeInline) {
-              claudePluginSync = syncClaudePluginForConfig(nowClaudeInline);
-            } else if (nowClaudeInline && payload?.inlineTools?.claude === true) {
-              claudePluginSync = syncClaudePluginForConfig(true);
-            }
-            const pubCfg = currentPublicConfig();
-            broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
-            if (cdpInjector) {
-              for (const k of TOOL_KEYS) {
-                const was = prevInline[k];
-                const now = isInlineEnabled(k);
-                if (was && !now) cdpInjector.clearTool(k).catch(() => {});
-                else if (!was && now) cdpInjector.pushAll({ force: true, tools: [k] }).catch(() => {});
-              }
-            }
-            if (config.enabled) {
-              const becameEnabled = (k) => (!prevEnabled && config.tools[k] !== false) || (prevTools[k] === false && config.tools[k] !== false);
-              if (enableWatchers) {
-                if (becameEnabled('codex')) {
-                  codexAdapter.scan({ maxRecentFiles: 12 }).catch(() => {});
+            persistConfigAsync()
+              .then(() => {
+                if ((config.quotaRefreshSecs ?? null) !== prevQuotaRefreshSecs) {
+                  rescheduleQuotaPollTimer();
                 }
-                if (becameEnabled('claude')) {
-                  claudeCodeAdapter.scanGuarded({ maxRecentFiles: 12 });
+                const wasClaudeInline = prevInline.claude;
+                const nowClaudeInline = isInlineEnabled('claude');
+                let claudePluginSync = null;
+                if (wasClaudeInline !== nowClaudeInline) {
+                  claudePluginCache.atMs = 0;
+                  claudePluginSync = syncClaudePluginForConfig(nowClaudeInline);
+                } else if (nowClaudeInline && payload?.inlineTools?.claude === true) {
+                  claudePluginCache.atMs = 0;
+                  claudePluginSync = syncClaudePluginForConfig(true);
                 }
-                if (becameEnabled('antigravity')) {
-                  antigravityAdapter.scan({ maxRecentFiles: 8 }).catch(() => {});
+                const pubCfg = currentPublicConfig();
+                broadcast('state', { ...store.getState(20, config.tools), config: pubCfg });
+                if (cdpInjector) {
+                  for (const k of TOOL_KEYS) {
+                    const was = prevInline[k];
+                    const now = isInlineEnabled(k);
+                    if (was && !now) cdpInjector.clearTool(k).catch(() => {});
+                    else if (!was && now) cdpInjector.pushAll({ force: true, tools: [k] }).catch(() => {});
+                  }
                 }
-                if (becameEnabled('codebuddy')) {
-                  codeBuddyAdapter.scanGuarded({ maxRecent: 10 });
+                if (config.enabled) {
+                  const becameEnabled = (k) => (!prevEnabled && config.tools[k] !== false) || (prevTools[k] === false && config.tools[k] !== false);
+                  if (enableWatchers) {
+                    if (becameEnabled('codex')) {
+                      codexAdapter.scan({ maxRecentFiles: 12 }).catch(() => {});
+                    }
+                    if (becameEnabled('claude')) {
+                      claudeCodeAdapter.scanGuarded({ maxRecentFiles: 12 });
+                    }
+                    if (becameEnabled('antigravity')) {
+                      antigravityAdapter.scan({ maxRecentFiles: 8 }).catch(() => {});
+                    }
+                    if (becameEnabled('codebuddy')) {
+                      codeBuddyAdapter.scanGuarded({ maxRecent: 10 });
+                    }
+                    if (becameEnabled('devin')) {
+                      devinAdapter.scan({ maxRecentSessions: 20 }).catch(() => {});
+                    }
+                    if (becameEnabled('opencode')) {
+                      opencodeAdapter.scanGuarded({ maxRecentFiles: 40 });
+                    }
+                    if (becameEnabled('gemini-cli')) {
+                      geminiCliAdapter.scanGuarded({ maxRecentFiles: 20 });
+                    }
+                    if (becameEnabled('cline')) {
+                      clineAdapter.scanGuarded({ maxRecentFiles: 20 });
+                    }
+                  }
+                  if (becameEnabled('cursor')) {
+                    const drained = drainCursorSpoolIfEnabled();
+                    if (drained.length > 0) onTurnsChanged(drained);
+                  }
                 }
-                if (becameEnabled('devin')) {
-                  devinAdapter.scan({ maxRecentSessions: 20 }).catch(() => {});
+                if (refreshQuota && enableQuotaProbe) {
+                  getAllQuotas(nowFn(), quotaOptions({ forceRefresh: true })).catch(() => {});
+                  triggerCursorHistorySync({ force: true });
+                } else if (
+                  isToolEnabled('cursor') &&
+                  (payload?.tools?.cursor === true || (!prevEnabled && config.enabled))
+                ) {
+                  triggerCursorHistorySync({ force: false });
                 }
-                if (becameEnabled('opencode')) {
-                  opencodeAdapter.scanGuarded({ maxRecentFiles: 40 });
+                if (!res.headersSent) {
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(
+                    JSON.stringify({
+                      ok: true,
+                      config: pubCfg,
+                      ...(claudePluginSync ? { claudePlugin: getClaudePluginSummary() } : {}),
+                    })
+                  );
                 }
-                if (becameEnabled('gemini-cli')) {
-                  geminiCliAdapter.scanGuarded({ maxRecentFiles: 20 });
-                }
-                if (becameEnabled('cline')) {
-                  clineAdapter.scanGuarded({ maxRecentFiles: 20 });
-                }
-              }
-              if (becameEnabled('cursor')) {
-                const drained = drainCursorSpoolIfEnabled();
-                if (drained.length > 0) onTurnsChanged(drained);
-              }
-            }
-            if (refreshQuota && enableQuotaProbe) {
-              getAllQuotas(nowFn(), quotaOptions({ forceRefresh: true })).catch(() => {});
-              triggerCursorHistorySync({ force: true });
-            } else if (
-              isToolEnabled('cursor') &&
-              (payload?.tools?.cursor === true || (!prevEnabled && config.enabled))
-            ) {
-              triggerCursorHistorySync({ force: false });
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(
-              JSON.stringify({
-                ok: true,
-                config: pubCfg,
-                ...(claudePluginSync ? { claudePlugin: getClaudePluginSummary() } : {}),
               })
-            );
+              .catch((err) => {
+                if (!res.headersSent) {
+                  res.writeHead(500, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ ok: false, error: err?.message || '保存配置失败' }));
+                }
+              });
             return;
           }
 
@@ -2783,8 +2413,30 @@ export function createMeterServer({
               res.end(JSON.stringify({ ok: false, error: 'batch exceeds 500 turns limit' }));
               return;
             }
+            const isValidExplicitCost = (v) =>
+              v === undefined || v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10_000);
+            for (const t of rawTurns) {
+              if (t && typeof t === 'object' && t.tool !== undefined && !TOOL_KEY_SET.has(t.tool)) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: `unsupported tool: ${String(t.tool)}` }));
+                return;
+              }
+              if (t && typeof t === 'object' && !isValidExplicitCost(t.explicitCostUsd)) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: 'invalid explicitCostUsd' }));
+                return;
+              }
+            }
             const validTurns = rawTurns.filter(
-              (t) => t && typeof t === 'object' && t.turnUid && t.tool && t.sessionId && t.turnId && isToolEnabled(t.tool)
+              (t) =>
+                t &&
+                typeof t === 'object' &&
+                t.turnUid &&
+                t.tool &&
+                TOOL_KEY_SET.has(t.tool) &&
+                t.sessionId &&
+                t.turnId &&
+                isToolEnabled(t.tool)
             );
             const batchRes =
               validTurns.length > 0
@@ -2828,6 +2480,23 @@ export function createMeterServer({
             res.end(JSON.stringify({ ok: false, error: 'invalid turn payload' }));
             return;
           }
+          if (!TOOL_KEY_SET.has(turn.tool)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: `unsupported tool: ${String(turn.tool)}` }));
+            return;
+          }
+          if (
+            turn.explicitCostUsd !== undefined &&
+            turn.explicitCostUsd !== null &&
+            (typeof turn.explicitCostUsd !== 'number' ||
+              !Number.isFinite(turn.explicitCostUsd) ||
+              turn.explicitCostUsd < 0 ||
+              turn.explicitCostUsd > 10_000)
+          ) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'invalid explicitCostUsd' }));
+            return;
+          }
           if (!isToolEnabled(turn.tool)) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, ignored: true, reason: 'disabled' }));
@@ -2861,7 +2530,21 @@ export function createMeterServer({
   let cursorHistoryTimer = null;
   let cursorInitialSyncTimer = null;
   let statusProbeTimer = null;
-  let quotaPollTimer = null;
+
+  function rescheduleQuotaPollTimer() {
+    if (quotaPollTimer) {
+      clearInterval(quotaPollTimer);
+      quotaPollTimer = null;
+    }
+    if (!enableQuotaProbe || !isServerStarted) return;
+    const pollMs = Math.max(60, Number(config.quotaRefreshSecs) || 300) * 1000;
+    quotaPollTimer = setInterval(() => {
+      getAllQuotas(Date.now(), quotaOptions())
+        .then((q) => reconcileAndRecordQuotas(q, nowFn()))
+        .catch(() => {});
+    }, pollMs);
+    quotaPollTimer.unref?.();
+  }
 
   async function start() {
     await new Promise((resolve, reject) => {
@@ -2877,6 +2560,7 @@ export function createMeterServer({
       server.once('listening', onListening);
       server.listen(port, '127.0.0.1');
     });
+    isServerStarted = true;
 
     const spooled = drainCursorSpoolIfEnabled();
     if (spooled.length > 0) onTurnsChanged(spooled);
@@ -2908,13 +2592,7 @@ export function createMeterServer({
       getAllQuotas(Date.now(), quotaOptions())
         .then((q) => reconcileAndRecordQuotas(q, nowFn()))
         .catch(() => {});
-      const pollMs = Math.max(60, Number(config.quotaRefreshSecs) || 300) * 1000;
-      quotaPollTimer = setInterval(() => {
-        getAllQuotas(Date.now(), quotaOptions())
-          .then((q) => reconcileAndRecordQuotas(q, nowFn()))
-          .catch(() => {});
-      }, pollMs);
-      quotaPollTimer.unref?.();
+      rescheduleQuotaPollTimer();
       cursorInitialSyncTimer = setTimeout(() => {
         cursorInitialSyncTimer = null;
         triggerCursorHistorySync({ force: true });
@@ -2941,6 +2619,10 @@ export function createMeterServer({
   }
 
   async function stop() {
+    isServerStarted = false;
+    try {
+      eldMonitor.disable();
+    } catch {}
     codexAdapter.stop();
     claudeCodeAdapter.stop();
     devinAdapter.stop();
@@ -2971,6 +2653,7 @@ export function createMeterServer({
     await Promise.race([
       Promise.allSettled([
         codexAdapter.waitIdle?.(),
+        devinAdapter.waitIdle?.(),
         antigravityAdapter.waitIdle?.(),
         opencodeAdapter.waitIdle?.(),
         geminiCliAdapter.waitIdle?.(),

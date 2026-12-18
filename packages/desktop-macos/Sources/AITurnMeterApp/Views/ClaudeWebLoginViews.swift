@@ -380,7 +380,7 @@ struct ClaudeWebLoginSheetView: View {
     VStack(spacing: 0) {
       HStack(spacing: 8) {
         Image(systemName: isBlocked ? "shield.lefthalf.filled.slash" : "person.badge.key")
-          .foregroundColor(isBlocked ? .orange : CodexBarPalette.accentBlue)
+          .foregroundColor(isBlocked ? WickPalette.warning : WickPalette.accent)
         VStack(alignment: .leading, spacing: 2) {
           HStack(spacing: 6) {
             Text("连接 Claude 网页会话")

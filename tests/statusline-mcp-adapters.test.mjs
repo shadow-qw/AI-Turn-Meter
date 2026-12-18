@@ -110,7 +110,7 @@ test('installClaudeStatusline preserves existing non-managed statusLine unless f
   }
 });
 
-test('mcp-server handles initialize, tools/list, and all 5 read-only tools over stdio', async () => {
+test('mcp-server handles initialize, tools/list, and all 10 read-only tools over stdio', async () => {
   const mockClient = {
     async getUsageSummary({ days, tool }) {
       return { days, tool, totals: { turnCount: 5, estimatedCostUsd: 1.5 } };
@@ -127,6 +127,21 @@ test('mcp-server handles initialize, tools/list, and all 5 read-only tools over 
     async getProviderIncidents() {
       return { incidents: { codex: { status: 'operational', incidents: [] } } };
     },
+    async getRecentSessions({ tool, limit }) {
+      return { sessions: [{ sessionId: 'ses-1', tool: tool || 'codex', limit }] };
+    },
+    async getSessionTimeline({ tool, sessionId, limit }) {
+      return { tool, sessionId, limit, turns: [{ index: 1 }], summary: { turnCount: 1 } };
+    },
+    async getAnalytics({ days, tool }) {
+      return { days, tool, activeMinutes: 42.5 };
+    },
+    async getQuotaHistory({ tool, hours }) {
+      return { tool, hours, series: [], cycles: [] };
+    },
+    async getPricingOverview() {
+      return { builtInModelCount: 10, unpricedModels: [] };
+    },
   };
 
   const initRes = await handleMcpMessage(
@@ -142,10 +157,21 @@ test('mcp-server handles initialize, tools/list, and all 5 read-only tools over 
   assert.equal(notif, null);
 
   const listRes = await handleMcpMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { client: mockClient });
-  assert.equal(listRes.result.tools.length, 5);
+  assert.equal(listRes.result.tools.length, 10);
   assert.deepEqual(
     listRes.result.tools.map((t) => t.name),
-    ['get_usage_summary', 'get_quotas', 'get_recent_turns', 'get_statusline', 'get_provider_incidents']
+    [
+      'get_usage_summary',
+      'get_quotas',
+      'get_recent_turns',
+      'get_statusline',
+      'get_provider_incidents',
+      'get_recent_sessions',
+      'get_session_timeline',
+      'get_analytics',
+      'get_quota_history',
+      'get_pricing_overview',
+    ]
   );
 
   const input = new PassThrough();
@@ -160,7 +186,14 @@ test('mcp-server handles initialize, tools/list, and all 5 read-only tools over 
     { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'get_recent_turns', arguments: { limit: 10, q: 'gpt' } } },
     { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'get_statusline', arguments: { tool: 'claude' } } },
     { jsonrpc: '2.0', id: 14, method: 'tools/call', params: { name: 'get_provider_incidents', arguments: {} } },
-    { jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'nonexistent_tool', arguments: {} } },
+    { jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'get_recent_sessions', arguments: { tool: 'codex', limit: 5 } } },
+    { jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'get_session_timeline', arguments: { tool: 'codex', sessionId: 'ses-1' } } },
+    { jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'get_analytics', arguments: { days: 7 } } },
+    { jsonrpc: '2.0', id: 18, method: 'tools/call', params: { name: 'get_quota_history', arguments: { tool: 'codex', hours: 24 } } },
+    { jsonrpc: '2.0', id: 19, method: 'tools/call', params: { name: 'get_pricing_overview', arguments: {} } },
+    { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'get_session_timeline', arguments: { tool: 'codex' } } },
+    { jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'get_quota_history', arguments: {} } },
+    { jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'nonexistent_tool', arguments: {} } },
   ];
   for (const c of calls) {
     input.write(`${JSON.stringify(c)}\n`);
@@ -173,13 +206,20 @@ test('mcp-server handles initialize, tools/list, and all 5 read-only tools over 
     .trim()
     .split('\n')
     .map((l) => JSON.parse(l));
-  assert.equal(lines.length, 6);
+  assert.equal(lines.length, 13);
   assert.equal(JSON.parse(lines[0].result.content[0].text).totals.turnCount, 5);
   assert.equal(JSON.parse(lines[1].result.content[0].text).cards.codex.quotaWindows[0].remainingPct, 80);
   assert.equal(JSON.parse(lines[2].result.content[0].text).turns[0].turnUid, 't1');
   assert.equal(JSON.parse(lines[3].result.content[0].text).text, 'AI $1.50/today | claude');
   assert.equal(JSON.parse(lines[4].result.content[0].text).incidents.codex.status, 'operational');
-  assert.equal(lines[5].error.code, -32601);
+  assert.equal(JSON.parse(lines[5].result.content[0].text).sessions[0].sessionId, 'ses-1');
+  assert.equal(JSON.parse(lines[6].result.content[0].text).summary.turnCount, 1);
+  assert.equal(JSON.parse(lines[7].result.content[0].text).activeMinutes, 42.5);
+  assert.equal(JSON.parse(lines[8].result.content[0].text).hours, 24);
+  assert.equal(JSON.parse(lines[9].result.content[0].text).builtInModelCount, 10);
+  assert.equal(lines[10].result.isError, true);
+  assert.equal(lines[11].result.isError, true);
+  assert.equal(lines[12].error.code, -32601);
 });
 
 test('OpenCodeAdapter parses opencode.db SQLite and legacy JSON storage files', async () => {

@@ -11,6 +11,14 @@ export default {
     type: 'token',
     label: '配置 API Key',
     hint: '填写 Z.ai / 智谱 API Key（或设置 ZAI_API_KEY / ZHIPU_API_KEY）',
+    fields: [
+      {
+        key: 'endpoint',
+        label: '接口地址（可选）',
+        placeholder: 'https://api.z.ai/api/monitor/usage/quota/limit',
+        required: false,
+      },
+    ],
   },
   async fetch({ credentials, helpers }) {
     const apiKey = String(credentials?.token || process.env.ZAI_API_KEY || process.env.ZHIPU_API_KEY || '').trim();

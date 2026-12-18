@@ -3,12 +3,13 @@ import Foundation
 import UserNotifications
 
 private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+  var suppressBanner: Bool = false
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
-    completionHandler([.banner, .sound])
+    completionHandler(suppressBanner ? [] : [.banner, .sound])
   }
 }
 
@@ -51,6 +52,12 @@ final class QuotaAlertManager {
   var alertConfig: QuotaAlertConfig {
     get { evaluator.config }
     set { evaluator.config = newValue }
+  }
+
+  var privacyMode: Bool = false {
+    didSet {
+      notificationDelegate.suppressBanner = privacyMode
+    }
   }
 
   private var evaluator: QuotaAlertEvaluator
@@ -153,7 +160,7 @@ final class QuotaAlertManager {
     for event in events {
       let content = UNMutableNotificationContent()
       content.title = event.title
-      content.body = event.body
+      content.body = privacyMode ? "详情已由隐私模式隐藏" : event.body
       content.sound = .default
       let identifier = Self.notificationIdentifier(for: event.dedupeKey)
       let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
@@ -178,7 +185,7 @@ final class QuotaAlertManager {
     requestPermissionIfNeeded()
     let content = UNMutableNotificationContent()
     content.title = title
-    content.body = body
+    content.body = privacyMode ? "详情已由隐私模式隐藏" : body
     content.sound = .default
     let request = UNNotificationRequest(identifier: Self.notificationIdentifier(for: dedupeKey), content: content, trigger: nil)
     UNUserNotificationCenter.current().add(request) { [weak self] error in

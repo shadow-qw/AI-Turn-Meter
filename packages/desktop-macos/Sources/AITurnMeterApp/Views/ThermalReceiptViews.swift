@@ -141,6 +141,7 @@ private struct ThermalReceiptCardView: View {
   let hideProjects: Bool
   let metricMode: String
   var privacyMode: Bool = false
+  var fixedExportWidth: CGFloat? = nil
 
   private var isDark: Bool { theme == "dark" }
   private var paperColor: Color {
@@ -150,10 +151,10 @@ private struct ThermalReceiptCardView: View {
     isDark ? Color(red: 0.95, green: 0.96, blue: 0.97) : Color(red: 0.09, green: 0.09, blue: 0.09)
   }
   private var mutedColor: Color {
-    isDark ? Color(red: 0.58, green: 0.61, blue: 0.66) : Color(red: 0.43, green: 0.42, blue: 0.40)
+    isDark ? Color(red: 0.68, green: 0.71, blue: 0.76) : Color(red: 0.43, green: 0.42, blue: 0.40)
   }
   private var subtleColor: Color {
-    isDark ? Color(red: 0.43, green: 0.46, blue: 0.51) : Color(red: 0.60, green: 0.58, blue: 0.55)
+    isDark ? Color(red: 0.56, green: 0.59, blue: 0.65) : Color(red: 0.60, green: 0.58, blue: 0.55)
   }
   private var dashColor: Color {
     isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.14)
@@ -185,20 +186,30 @@ private struct ThermalReceiptCardView: View {
   private var usesTokenMetric: Bool { metricMode == "tokens" }
 
   private func fmtLineMetric(costUsd: Double?, totalTokens: Int, priced: Bool) -> String {
-    if usesTokenMetric { return MeterFormat.tokens(totalTokens) }
-    return priced ? fmtSingleMoney(costUsd) : "未定价"
+    if usesTokenMetric {
+      return PrivacyRedactor.redactTokens(MeterFormat.tokens(totalTokens), enabled: privacyMode)
+    }
+    return priced ? PrivacyRedactor.redactCost(fmtSingleMoney(costUsd), enabled: privacyMode) : "未定价"
   }
 
   private var heroPrimaryMoney: String {
-    usesTokenMetric ? MeterFormat.tokens(receipt.totals.totalTokens) : fmtSingleMoney(receipt.totals.estimatedCostUsd)
+    if usesTokenMetric {
+      return PrivacyRedactor.redactTokens(MeterFormat.tokens(receipt.totals.totalTokens), enabled: privacyMode)
+    }
+    return PrivacyRedactor.redactCost(fmtSingleMoney(receipt.totals.estimatedCostUsd), enabled: privacyMode)
   }
 
   private var heroSecondaryCny: String? {
     if usesTokenMetric {
-      return "输入 \(MeterFormat.tokens(receipt.totals.totalInputTokens)) · 输出 \(MeterFormat.tokens(receipt.totals.outputTokens))"
+      let inTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(receipt.totals.totalInputTokens), enabled: privacyMode)
+      let outTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(receipt.totals.outputTokens), enabled: privacyMode)
+      return "输入 \(inTok) · 输出 \(outTok)"
     }
     guard currencyMode == "both", let usd = receipt.totals.estimatedCostUsd, usd.isFinite else { return nil }
     let rate = usdToCny > 0 ? usdToCny : 7.0
+    if privacyMode {
+      return "≈ ¥•• · 汇率 1:\(String(format: "%.4g", rate))"
+    }
     let cny = usd * rate
     let digits = (abs(cny) > 0 && abs(cny) < 0.01) ? 4 : 2
     return "≈ ¥\(fmtNumber(cny, digits: digits)) · 汇率 1:\(String(format: "%.4g", rate))"
@@ -375,7 +386,7 @@ private struct ThermalReceiptCardView: View {
                 Image(systemName: "folder.fill")
                   .font(.system(size: 9))
                   .foregroundColor(inkColor.opacity(0.75))
-                Text(hideProjects && receipt.groupBy == "project" ? "PROJECT #\(idx + 1)" : item.label.uppercased())
+                Text((hideProjects || privacyMode) && receipt.groupBy == "project" ? "PROJECT #\(idx + 1)" : item.label.uppercased())
                   .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                   .foregroundColor(inkColor)
                   .lineLimit(1)
@@ -396,9 +407,9 @@ private struct ThermalReceiptCardView: View {
 
       // Section 5: Bottom Token Summary
       VStack(alignment: .leading, spacing: 6) {
-        kvRow("TOKEN 总量", MeterFormat.tokens(receipt.totals.totalTokens))
-        kvRow("输入", MeterFormat.tokens(receipt.totals.totalInputTokens))
-        kvRow("输出", MeterFormat.tokens(receipt.totals.outputTokens))
+        kvRow("TOKEN 总量", PrivacyRedactor.redactTokens(MeterFormat.tokens(receipt.totals.totalTokens), enabled: privacyMode))
+        kvRow("输入", PrivacyRedactor.redactTokens(MeterFormat.tokens(receipt.totals.totalInputTokens), enabled: privacyMode))
+        kvRow("输出", PrivacyRedactor.redactTokens(MeterFormat.tokens(receipt.totals.outputTokens), enabled: privacyMode))
         kvRow(
           "缓存命中率",
           receipt.totals.cacheRatePct.map { "\(Int($0.rounded()))%" } ?? "--"
@@ -434,7 +445,11 @@ private struct ThermalReceiptCardView: View {
       .padding(.bottom, 22)
     }
     .padding(.horizontal, 26)
-    .frame(width: 358)
+    .frame(
+      minWidth: fixedExportWidth ?? 260,
+      idealWidth: fixedExportWidth ?? 358,
+      maxWidth: fixedExportWidth ?? 368
+    )
     .background(paperColor)
     .clipShape(ReceiptBottomZigzagShape(toothWidth: 8, toothHeight: 5))
     .shadow(color: Color.black.opacity(isDark ? 0.50 : 0.28), radius: 14, x: 0, y: 8)
@@ -465,7 +480,9 @@ struct DailyReceiptSectionView: View {
       currencyMode: vm.receiptCurrencyMode,
       usdToCny: vm.receiptUsdToCny,
       hideProjects: vm.receiptHideProjects,
-      metricMode: vm.receiptMetricMode
+      metricMode: vm.receiptMetricMode,
+      privacyMode: vm.privacyMode,
+      fixedExportWidth: 358
     )
     .padding(.horizontal, 52)
     .padding(.vertical, 42)
@@ -534,7 +551,7 @@ struct DailyReceiptSectionView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       // Compact Controls Row 1: Date + Scope + View Mode
-      HStack(spacing: 8) {
+      WrapFlowLayout(spacing: 8, lineSpacing: 6) {
         HStack(spacing: 4) {
           Button {
             vm.shiftReceiptDate(byDays: -1)
@@ -583,8 +600,6 @@ struct DailyReceiptSectionView: View {
         .controlSize(.mini)
         .frame(width: 132)
 
-        Spacer()
-
         Picker("", selection: Binding(
           get: { vm.receiptGroupBy == "project" ? "project" : "model" },
           set: { vm.receiptGroupBy = $0; vm.fetchReceipt() }
@@ -599,7 +614,7 @@ struct DailyReceiptSectionView: View {
       }
 
       // Compact Controls Row 2: Metric + Currency + FX Rate + Theme + Privacy
-      HStack(spacing: 10) {
+      WrapFlowLayout(spacing: 8, lineSpacing: 6) {
         Picker("", selection: Binding(
           get: { vm.receiptMetricMode },
           set: { vm.setReceiptMetricMode($0) }
@@ -669,8 +684,6 @@ struct DailyReceiptSectionView: View {
           .toggleStyle(.checkbox)
           .font(.system(size: 11))
         }
-
-        Spacer()
       }
 
       // Main Receipt Preview with Misty Forest Frame
@@ -714,21 +727,22 @@ struct DailyReceiptSectionView: View {
             metricMode: vm.receiptMetricMode,
             privacyMode: vm.privacyMode
           )
-          .padding(.horizontal, 28)
-          .padding(.vertical, 26)
+          .padding(.horizontal, 16)
+          .padding(.vertical, 24)
           .frame(maxWidth: .infinity)
           .background {
             ReceiptMistyBackdropView(isDark: vm.receiptTheme == "dark")
           }
           .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-          HStack(spacing: 8) {
+          WrapFlowLayout(spacing: 8, lineSpacing: 6) {
             Button {
               copyReceiptPng(receipt)
             } label: {
               Label("复制图片", systemImage: "doc.on.doc")
             }
             .buttonStyle(.borderedProminent)
+            .tint(WickPalette.accentFill)
             .controlSize(.small)
 
             Button {
@@ -754,8 +768,6 @@ struct DailyReceiptSectionView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-
-            Spacer()
           }
 
           if !receipt.availableDates.isEmpty {
@@ -782,16 +794,18 @@ struct DailyReceiptSectionView: View {
                   HStack {
                     Text(day.date)
                       .font(.system(size: 11.5, weight: selected ? .semibold : .medium, design: .monospaced))
-                      .foregroundColor(selected ? CodexBarPalette.accentBlue : .primary)
+                      .foregroundColor(selected ? WickPalette.accent : .primary)
                     Text("\(day.turnCount) 轮")
                       .font(.system(size: 11))
                       .foregroundColor(.secondary)
                     Spacer()
-                    Text("入 \(MeterFormat.tokens(day.totalInputTokens)) · 出 \(MeterFormat.tokens(day.outputTokens))")
+                    let inTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(day.totalInputTokens), enabled: vm.privacyMode)
+                    let outTok = PrivacyRedactor.redactTokens(MeterFormat.tokens(day.outputTokens), enabled: vm.privacyMode)
+                    Text("入 \(inTok) · 出 \(outTok)")
                       .font(.system(size: 10.5))
                       .monospacedDigit()
                       .foregroundColor(.secondary)
-                    Text(vm.formatReceiptMoney(day.estimatedCostUsd))
+                    Text(PrivacyRedactor.redactCost(vm.formatReceiptMoney(day.estimatedCostUsd), enabled: vm.privacyMode))
                       .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                       .foregroundColor(.primary)
                       .frame(minWidth: 110, alignment: .trailing)
@@ -800,7 +814,7 @@ struct DailyReceiptSectionView: View {
                   .padding(.vertical, 5)
                   .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                      .fill(selected ? CodexBarPalette.accentBlue.opacity(0.10) : (idx % 2 == 1 ? Color.primary.opacity(0.02) : Color.clear))
+                      .fill(selected ? WickPalette.accent.opacity(0.12) : (idx % 2 == 1 ? Color.primary.opacity(0.025) : Color.clear))
                   )
                 }
                 .buttonStyle(.plain)

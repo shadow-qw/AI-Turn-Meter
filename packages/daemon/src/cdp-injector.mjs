@@ -1383,6 +1383,8 @@ export class CdpInlineInjector {
     getTurnsForSession = null,
     shouldPushTool = null,
     pollIntervalMs = 3000,
+    emptyPollBackoffMaxMs = 15_000,
+    healthyPollIntervalMs = 9_000,
     watchTargets = true,
     revalidateMs = 30_000,
     reconnectBaseMs = 500,
@@ -1399,6 +1401,8 @@ export class CdpInlineInjector {
     this.getTurnsForSession = getTurnsForSession;
     this.shouldPushTool = shouldPushTool;
     this.pollIntervalMs = pollIntervalMs;
+    this.emptyPollBackoffMaxMs = emptyPollBackoffMaxMs;
+    this.healthyPollIntervalMs = healthyPollIntervalMs;
     this.watchTargets = watchTargets;
     this.revalidateMs = revalidateMs;
     this.reconnectBaseMs = reconnectBaseMs;
@@ -1421,6 +1425,9 @@ export class CdpInlineInjector {
     this.pendingPushTimers = new Map();
     /** tool -> cumulative injection/discovery health counters. */
     this.statsByTool = new Map();
+    /** Adaptive backoff state when no CDP targets exist or all targets have open healthy watchers. */
+    this.emptyStreakByTool = new Map();
+    this.nextPollAtByTool = new Map();
     this.runtimeSource = buildInjectedRuntimeSource();
   }
 
@@ -1590,6 +1597,10 @@ export class CdpInlineInjector {
 
   /** Push the current turns to every target of `spec`. Calls for one tool run one after another. */
   pushTool(spec, opts = {}) {
+    if (opts?.force) {
+      this.emptyStreakByTool.delete(spec.tool);
+      this.nextPollAtByTool.delete(spec.tool);
+    }
     return this.queueToolAction(spec.tool, async () => {
       const stats = this.getToolStats(spec.tool);
       stats.pushAttempts += 1;
@@ -1633,8 +1644,17 @@ export class CdpInlineInjector {
   async pushToolOnce(spec, { force = false } = {}) {
     const stats = this.getToolStats(spec.tool);
     stats.lastTargetCount = 0;
+    const recordEmptyBackoff = () => {
+      const streak = (this.emptyStreakByTool.get(spec.tool) || 0) + 1;
+      this.emptyStreakByTool.set(spec.tool, streak);
+      if (this.pollIntervalMs >= 1000) {
+        const delay = Math.min(this.emptyPollBackoffMaxMs, this.pollIntervalMs * 2 ** Math.min(streak - 1, 3));
+        this.nextPollAtByTool.set(spec.tool, this.nowFn() + delay);
+      }
+    };
     if (typeof this.shouldPushTool === 'function' && !this.shouldPushTool(spec.tool)) {
       this.closeWatchersForTool(spec.tool);
+      recordEmptyBackoff();
       return false;
     }
 
@@ -1655,7 +1675,11 @@ export class CdpInlineInjector {
       if (w.tool === spec.tool && !live.has(k)) this.closeWatcher(k);
     }
     stats.lastTargetCount = live.size;
-    if (live.size === 0) return false;
+    if (live.size === 0) {
+      recordEmptyBackoff();
+      return false;
+    }
+    this.emptyStreakByTool.delete(spec.tool);
 
     for (const [k, target] of live) this.ensureWatcher(spec.tool, k, target);
 
@@ -1728,6 +1752,25 @@ export class CdpInlineInjector {
         stats.targetFailures += 1;
       }
     }
+    if (this.pollIntervalMs >= 1000) {
+      let allHealthy = true;
+      for (const targetKey of live.keys()) {
+        const w = this.watchers.get(targetKey);
+        const pushed = this.lastPushedByTarget.get(targetKey);
+        if (!w || !w.open || !pushed) {
+          allHealthy = false;
+          break;
+        }
+      }
+      if (allHealthy) {
+        this.nextPollAtByTool.set(
+          spec.tool,
+          this.nowFn() + Math.max(this.pollIntervalMs, this.healthyPollIntervalMs)
+        );
+      } else {
+        this.nextPollAtByTool.delete(spec.tool);
+      }
+    }
     return anyOk;
   }
 
@@ -1753,10 +1796,16 @@ export class CdpInlineInjector {
     this.lastPushedByTarget.delete(key);
     this.targetEpochs.set(key, (this.targetEpochs.get(key) || 0) + 1);
     const w = this.watchers.get(key);
-    if (w) this.schedulePush(w.tool);
+    if (w) {
+      this.emptyStreakByTool.delete(w.tool);
+      this.nextPollAtByTool.delete(w.tool);
+      this.schedulePush(w.tool);
+    }
   }
 
   schedulePush(tool, delayMs = this.navigationPushDelayMs) {
+    this.emptyStreakByTool.delete(tool);
+    this.nextPollAtByTool.delete(tool);
     if (!this.running || this.pendingPushTimers.has(tool)) return;
     const spec = this.specs.find((s) => s.tool === tool);
     if (!spec) return;
@@ -1979,10 +2028,14 @@ export class CdpInlineInjector {
     await Promise.all(list.map((s) => this.pushTool(s, { force })));
   }
 
-  /** Periodic discovery: skips tools whose previous push is still running so slow apps cannot pile up work. */
+  /** Periodic discovery: skips tools whose previous push is still running or backed off cleanly. */
   tick() {
     for (const spec of this.specs) {
       if (this.pushChains.has(spec.tool)) continue;
+      if (this.pollIntervalMs >= 1000) {
+        const nextAt = this.nextPollAtByTool.get(spec.tool) || 0;
+        if (this.nowFn() < nextAt) continue;
+      }
       this.pushTool(spec).catch(() => {});
     }
   }
@@ -1999,6 +2052,8 @@ export class CdpInlineInjector {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.emptyStreakByTool.clear();
+    this.nextPollAtByTool.clear();
     for (const timer of this.pendingPushTimers.values()) clearTimeout(timer);
     this.pendingPushTimers.clear();
     for (const k of Array.from(this.watchers.keys())) this.closeWatcher(k);

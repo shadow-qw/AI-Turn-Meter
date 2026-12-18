@@ -193,7 +193,7 @@ export class GeminiCliAdapter {
             continue;
           }
           const persisted = this.store.getIngestedFile?.(item.fp);
-          if (persisted && persisted.mtime_ms === item.mtimeMs && persisted.size_bytes === item.sizeBytes) {
+          if (persisted && persisted.mtimeMs === item.mtimeMs && persisted.sizeBytes === item.sizeBytes) {
             this.fileMtimes.set(item.fp, { mtimeMs: item.mtimeMs, sizeBytes: item.sizeBytes });
             scanStats.filesSkipped += 1;
             continue;

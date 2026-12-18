@@ -536,13 +536,23 @@ export function defaultDevinCliRoot() {
   return join(homedir(), '.local', 'share', 'devin', 'cli');
 }
 
+function openReadOnlySqlite(dbPath) {
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 1000;');
+    return db;
+  } catch {
+    return new DatabaseSync(`file:${encodeURI(dbPath)}?mode=ro&immutable=1`, { readOnly: true });
+  }
+}
+
 export function loadDevinSessionTitles(devinRoot = defaultDevinCliRoot()) {
   const out = new Map();
   const dbPath = join(devinRoot, 'sessions.db');
   if (!existsSync(dbPath)) return out;
   let db = null;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = openReadOnlySqlite(dbPath);
     for (const row of db
       .prepare('SELECT id, title, working_directory, last_activity_at FROM sessions')
       .all()) {
@@ -577,6 +587,7 @@ export class DevinAdapter {
     this.backfillTimer = null;
     this.pending = null;
     this.lastScanKey = '';
+    this.lastFullScanKey = '';
     this._scanning = false;
     this._scanPromise = null;
     this._stopped = false;
@@ -610,8 +621,8 @@ export class DevinAdapter {
           const ws = statSync(walPath);
           walSig = `${ws.mtimeMs}:${ws.size}`;
         } catch {}
-        const scanKey = `${st.mtimeMs}:${st.size}:${walSig}:${maxRecentSessions}`;
-        if (scanKey === this.lastScanKey) {
+        const scanKey = `${st.mtimeMs}:${st.size}:${walSig}`;
+        if (scanKey === this.lastScanKey && (Number.isFinite(maxRecentSessions) || scanKey === this.lastFullScanKey)) {
           scanStats.filesSkipped = 1;
           this.lastScanStats = { ...scanStats, changedCount: 0 };
           return [];
@@ -620,7 +631,7 @@ export class DevinAdapter {
         let db = null;
         let turns = [];
         try {
-          db = new DatabaseSync(this.dbPath, { readOnly: true });
+          db = openReadOnlySqlite(this.dbPath);
           turns = parseDevinSessionsDatabase(db, { maxRecentSessions, cache: this._parseCache });
         } catch (err) {
           this.lastScanError = err?.message || String(err);
@@ -655,6 +666,9 @@ export class DevinAdapter {
         scanStats.filesParsed = 1;
         scanStats.turnsParsed = turns.length;
         this.lastScanKey = scanKey;
+        if (!Number.isFinite(maxRecentSessions)) {
+          this.lastFullScanKey = scanKey;
+        }
         this.lastScanStats = { ...scanStats, changedCount: changed.length };
         if (changed.length > 0 && this.onTurns) this.onTurns(changed);
         return changed;

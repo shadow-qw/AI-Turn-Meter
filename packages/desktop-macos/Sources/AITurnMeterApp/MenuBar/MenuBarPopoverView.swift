@@ -34,8 +34,8 @@ private struct ProviderSwitcherBar: View {
     guard active else { return Color.gray.opacity(0.45) }
     if let firstWin = vm.usageData?.cards?[key]?.quotaWindows?.first {
       switch firstWin.healthLevel {
-      case .critical: return Color(red: 0.88, green: 0.24, blue: 0.24)
-      case .warning: return Color(red: 0.94, green: 0.56, blue: 0.14)
+      case .critical: return WickPalette.critical
+      case .warning: return WickPalette.warning
       case .normal: break
       }
     }
@@ -91,7 +91,7 @@ private struct ProviderSwitcherBar: View {
       .padding(.horizontal, compactWidth ? 4 : 2)
       .background(
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(isSelected ? CodexBarPalette.accentBlue : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
+          .fill(isSelected ? WickPalette.accentFill : (isHovered ? WickPalette.surfaceSubtle : Color.clear))
       )
       .contentShape(Rectangle())
     }
@@ -198,7 +198,7 @@ private struct MiniUsageBarsView: View {
                 val > 0
                   ? (cardHovered
                       ? Color.white.opacity(isHovered ? 1.0 : 0.88)
-                      : CodexBarPalette.tealBar.opacity(isHovered ? 1.0 : 0.88))
+                      : WickPalette.chartBar.opacity(isHovered ? 1.0 : 0.88))
                   : (cardHovered
                       ? Color.white.opacity(isHovered ? 0.45 : 0.20)
                       : Color.primary.opacity(isHovered ? 0.30 : 0.12))
@@ -365,23 +365,23 @@ private struct CodexBarStyleCardView: View {
   private func quotaFillColor(for level: QuotaHealthLevel) -> Color {
     switch level {
     case .normal:
-      return isCardHovered ? Color.white.opacity(0.95) : CodexBarPalette.tealBar
+      return isCardHovered ? Color.white.opacity(0.95) : WickPalette.quotaNormal
     case .warning:
       return isCardHovered
         ? Color(red: 1.0, green: 0.86, blue: 0.32)
-        : Color(red: 0.94, green: 0.56, blue: 0.14)
+        : WickPalette.warning
     case .critical:
       return isCardHovered
         ? Color(red: 1.0, green: 0.50, blue: 0.48)
-        : Color(red: 0.88, green: 0.24, blue: 0.24)
+        : WickPalette.critical
     }
   }
 
   private func quotaPctLabelColor(for level: QuotaHealthLevel) -> Color {
     if isCardHovered { return .white }
     switch level {
-    case .critical: return Color(red: 0.85, green: 0.20, blue: 0.20)
-    case .warning: return Color(red: 0.84, green: 0.46, blue: 0.08)
+    case .critical: return WickPalette.critical
+    case .warning: return WickPalette.warning
     case .normal: return .primary
     }
   }
@@ -526,7 +526,7 @@ private struct CodexBarStyleCardView: View {
             Text(status)
               .font(.system(size: 10))
               .foregroundColor(secondaryText)
-              .help(entry.inlinePageDetail ?? status)
+              .help(vm.privacyMode ? "隐私模式已开启" : (entry.inlinePageDetail ?? status))
           }
         }
       }
@@ -561,7 +561,7 @@ private struct CodexBarStyleCardView: View {
               ForEach(accounts) { acc in
                 HStack(spacing: 6) {
                   let rawName = (acc.label?.isEmpty == false ? acc.label : nil) ?? acc.accountEmail ?? acc.id
-                  Text(acc.label?.isEmpty == false ? rawName : PrivacyRedactor.redactEmail(rawName, enabled: vm.privacyMode))
+                  Text(acc.label?.isEmpty == false ? PrivacyRedactor.redactText(rawName, enabled: vm.privacyMode) : PrivacyRedactor.redactEmail(rawName, enabled: vm.privacyMode))
                     .font(.system(size: 10, weight: acc.isActive == true ? .semibold : .regular))
                     .foregroundColor(primaryText)
                     .lineLimit(1)
@@ -621,14 +621,14 @@ private struct CodexBarStyleCardView: View {
           .lineLimit(2)
           Spacer(minLength: 4)
           if isExternal, card.needsAuth == true, !vm.resumingProviders.contains(selection),
-             let auth = vm.externalProviderMeta(for: selection)?.auth, auth.isWebCookie {
+             let auth = vm.externalProviderMeta(for: selection)?.auth, auth.supportsUiAuth {
             if isCardHovered {
               Button {
                 onLoginRequested(selection)
               } label: {
                 Text(auth.displayLabel)
                   .font(.system(size: 10, weight: .semibold))
-                  .foregroundColor(CodexBarPalette.cardBottom)
+                  .foregroundColor(WickPalette.cardBottom)
                   .padding(.horizontal, 8)
                   .padding(.vertical, 3)
                   .background(
@@ -643,7 +643,7 @@ private struct CodexBarStyleCardView: View {
               }
               .buttonStyle(.borderedProminent)
               .controlSize(.mini)
-              .tint(CodexBarPalette.accentBlue)
+              .tint(WickPalette.accentFill)
             }
           } else if selection == "cursor", !vm.hasCursorCookie, windows.isEmpty {
             if isCardHovered {
@@ -652,7 +652,7 @@ private struct CodexBarStyleCardView: View {
               } label: {
                 Text("网页登录…")
                   .font(.system(size: 10, weight: .semibold))
-                  .foregroundColor(CodexBarPalette.cardBottom)
+                  .foregroundColor(WickPalette.cardBottom)
                   .padding(.horizontal, 8)
                   .padding(.vertical, 3)
                   .background(
@@ -667,7 +667,7 @@ private struct CodexBarStyleCardView: View {
               }
               .buttonStyle(.borderedProminent)
               .controlSize(.mini)
-              .tint(CodexBarPalette.accentBlue)
+              .tint(WickPalette.accentFill)
             }
           } else if selection == "claude", vm.claudeQuotaEnabled, !vm.hasClaudeCookie, windows.isEmpty {
             if isCardHovered {
@@ -676,7 +676,7 @@ private struct CodexBarStyleCardView: View {
               } label: {
                 Text("网页登录…")
                   .font(.system(size: 10, weight: .semibold))
-                  .foregroundColor(CodexBarPalette.cardBottom)
+                  .foregroundColor(WickPalette.cardBottom)
                   .padding(.horizontal, 8)
                   .padding(.vertical, 3)
                   .background(
@@ -691,7 +691,7 @@ private struct CodexBarStyleCardView: View {
               }
               .buttonStyle(.borderedProminent)
               .controlSize(.mini)
-              .tint(CodexBarPalette.accentBlue)
+              .tint(WickPalette.accentFill)
             }
           } else {
             Text(statusLabel)
@@ -917,7 +917,7 @@ private struct CodexBarStyleCardView: View {
       Group {
         if isCardHovered {
           LinearGradient(
-            colors: [CodexBarPalette.cardTop, CodexBarPalette.cardBottom],
+            colors: [WickPalette.cardTop, WickPalette.cardBottom],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
           )
@@ -958,7 +958,7 @@ private struct CodexBarStyleCardView: View {
     let clamped = min(1.0, max(0.0, pct / 100.0))
     let pctRounded = Int(pct.rounded())
     let health = win.healthLevel
-    let trackColor = isCardHovered ? Color.white.opacity(0.24) : Color.primary.opacity(0.10)
+    let trackColor = isCardHovered ? Color.white.opacity(0.24) : WickPalette.trackBackground
     let fillColor = quotaFillColor(for: health)
     let tickColor = isCardHovered ? Color.white.opacity(0.26) : Color.primary.opacity(0.14)
 
@@ -1009,10 +1009,10 @@ private struct CodexBarStyleCardView: View {
             let paceX = min(max(0, geo.size.width - 4.0), max(0, geo.size.width * CGFloat(paceFrac) - 2.0))
             ZStack {
               RoundedRectangle(cornerRadius: 1)
-                .fill(isCardHovered ? CodexBarPalette.cardTop : Color(nsColor: .windowBackgroundColor).opacity(0.92))
+                .fill(isCardHovered ? WickPalette.cardTop : Color(nsColor: .windowBackgroundColor).opacity(0.92))
                 .frame(width: 4.5, height: 7.0)
               RoundedRectangle(cornerRadius: 0.75)
-                .fill(isCardHovered ? Color.white : CodexBarPalette.paceGreen)
+                .fill(isCardHovered ? Color.white : WickPalette.paceGreen)
                 .frame(width: 2.0, height: 7.0)
             }
             .offset(x: paceX)
@@ -1046,7 +1046,7 @@ private struct CodexBarStyleCardView: View {
     let clamped = min(1.0, max(0.0, pct / 100.0))
     let pctRounded = Int(pct.rounded())
     let health = win.healthLevel
-    let trackColor = isCardHovered ? Color.white.opacity(0.24) : Color.primary.opacity(0.10)
+    let trackColor = isCardHovered ? Color.white.opacity(0.24) : WickPalette.trackBackground
     let fillColor = quotaFillColor(for: health)
     let tickColor = isCardHovered ? Color.white.opacity(0.26) : Color.primary.opacity(0.14)
 
@@ -1099,10 +1099,10 @@ private struct CodexBarStyleCardView: View {
             let paceX = min(max(0, geo.size.width - 5.0), max(0, geo.size.width * CGFloat(paceFrac) - 2.5))
             ZStack {
               RoundedRectangle(cornerRadius: 1)
-                .fill(isCardHovered ? CodexBarPalette.cardTop : Color(nsColor: .windowBackgroundColor).opacity(0.92))
+                .fill(isCardHovered ? WickPalette.cardTop : Color(nsColor: .windowBackgroundColor).opacity(0.92))
                 .frame(width: 5.0, height: 7.5)
               RoundedRectangle(cornerRadius: 0.75)
-                .fill(isCardHovered ? Color.white : CodexBarPalette.paceGreen)
+                .fill(isCardHovered ? Color.white : WickPalette.paceGreen)
                 .frame(width: 2.0, height: 7.5)
             }
             .offset(x: paceX)
@@ -1118,7 +1118,7 @@ private struct CodexBarStyleCardView: View {
            let b = card.billingSummary,
            let limit = b.periodLimit, limit > 0,
            let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
-          return "已用 \(MeterFormat.money(used, symbol: curSym)) / 限额 \(MeterFormat.money(limit, symbol: curSym))"
+          return "已用 \(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode)) / 限额 \(PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode))"
         }
         if isAll,
            vm.quotaDisplayMode == .used,
@@ -1130,10 +1130,10 @@ private struct CodexBarStyleCardView: View {
              let limit = b.periodLimit, limit > 0,
              let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
             let extSym = extCard.resolvedCurrencySymbol
-            return "已用 \(MeterFormat.money(used, symbol: extSym)) / 限额 \(MeterFormat.money(limit, symbol: extSym))"
+            return "已用 \(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: extSym), enabled: vm.privacyMode)) / 限额 \(PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: extSym), enabled: vm.privacyMode))"
           }
         }
-        return win.subtitle
+        return win.subtitle.map { PrivacyRedactor.redactText($0, enabled: vm.privacyMode) }
       }()
       if let sub = resolvedSub, !sub.isEmpty {
         Text(sub)
@@ -1170,14 +1170,14 @@ private struct CodexBarStyleCardView: View {
       }
       Spacer(minLength: 4)
       if card?.needsAuth == true, !isResuming,
-         let auth = meta.auth, auth.isWebCookie {
+         let auth = meta.auth, auth.supportsUiAuth {
         if isCardHovered {
           Button {
             onLoginRequested(key)
           } label: {
             Text(auth.displayLabel)
               .font(.system(size: 10, weight: .semibold))
-              .foregroundColor(CodexBarPalette.cardBottom)
+              .foregroundColor(WickPalette.cardBottom)
               .padding(.horizontal, 8)
               .padding(.vertical, 3)
               .background(
@@ -1192,7 +1192,7 @@ private struct CodexBarStyleCardView: View {
           }
           .buttonStyle(.borderedProminent)
           .controlSize(.mini)
-          .tint(CodexBarPalette.accentBlue)
+          .tint(WickPalette.accentFill)
         }
       } else {
         Text(card?.statusText ?? "同步异常")
@@ -1204,7 +1204,7 @@ private struct CodexBarStyleCardView: View {
   }
 
   private func recentSessionsSection(sessions: [CardSessionSummary], activeCount: Int) -> some View {
-    let activeDotColor = isCardHovered ? Color(red: 0.45, green: 0.98, blue: 0.65) : CodexBarPalette.paceGreen
+    let activeDotColor = isCardHovered ? Color(red: 0.45, green: 0.98, blue: 0.65) : WickPalette.paceGreen
 
     return VStack(alignment: .leading, spacing: 4.5) {
       HStack(spacing: 6) {
@@ -1225,13 +1225,13 @@ private struct CodexBarStyleCardView: View {
             Text("\(activeCount) 个运行中")
               .font(.system(size: 9.5, weight: .semibold))
               .monospacedDigit()
-              .foregroundColor(isCardHovered ? .white : CodexBarPalette.paceGreen)
+              .foregroundColor(isCardHovered ? .white : WickPalette.paceGreen)
           }
           .padding(.horizontal, 5.5)
           .padding(.vertical, 1.5)
           .background(
             Capsule()
-              .fill(isCardHovered ? Color.white.opacity(0.18) : CodexBarPalette.paceGreen.opacity(0.13))
+              .fill(isCardHovered ? Color.white.opacity(0.18) : WickPalette.paceGreen.opacity(0.13))
           )
         }
       }
@@ -1388,7 +1388,7 @@ private struct PopoverActionRow: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(hovering ? CodexBarPalette.accentBlue : Color.clear)
+          .fill(hovering ? WickPalette.accentFill : Color.clear)
       )
       .contentShape(Rectangle())
     }
@@ -1531,7 +1531,7 @@ struct MenuBarPopoverView: View {
             vm.setMasterEnabled(true)
           }
           .buttonStyle(.borderedProminent)
-          .tint(CodexBarPalette.accentBlue)
+          .tint(WickPalette.accentFill)
           .controlSize(.mini)
         }
         .padding(.horizontal, 14)

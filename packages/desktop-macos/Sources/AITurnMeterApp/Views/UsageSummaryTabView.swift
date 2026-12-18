@@ -4,6 +4,7 @@ import SwiftUI
 struct UsageSummaryTabView: View {
   @ObservedObject var vm: MeterViewModel
   @State private var hoveredDay: UsageDailyPoint? = nil
+  @State private var selectedDrilldownDate: String? = nil
   @State private var hoveredPeriod: Int? = nil
   @State private var hoveredToolChip: String? = nil
   @State private var chartMetric: String = "cost"
@@ -121,7 +122,18 @@ struct UsageSummaryTabView: View {
         .disabled(!vm.daemonOnline && !vm.canExportUsageCsv)
       }
 
-      UsageHeatmapView(points: vm.heatmapDaily)
+      UsageHeatmapView(
+        points: vm.heatmapDaily,
+        privacyMode: vm.privacyMode,
+        selectedDate: selectedDrilldownDate,
+        onSelectDate: { dateKey in
+          selectedDrilldownDate = (selectedDrilldownDate == dateKey) ? nil : dateKey
+        }
+      )
+
+      if let selDate = selectedDrilldownDate {
+        drilldownBar(for: selDate)
+      }
 
       if let data = vm.usageData {
         ScrollView {
@@ -220,12 +232,13 @@ struct UsageSummaryTabView: View {
                         let val = dayMetricValue(pt)
                         let frac = val > 0 ? CGFloat(val / maxVal) : 0
                         let isHov = hoveredDay?.id == pt.id
+                        let isSel = selectedDrilldownDate == pt.date
                         let isPeak = val > 0 && pt.date == peakDate
 
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                           .fill(
                             val > 0
-                              ? (isHov ? CodexBarPalette.accentBlue : CodexBarPalette.tealBar)
+                              ? ((isHov || isSel) ? WickPalette.accentFill : WickPalette.chartBar)
                               : Color.primary.opacity(isHov ? 0.24 : 0.08)
                           )
                           .frame(maxWidth: .infinity)
@@ -256,6 +269,11 @@ struct UsageSummaryTabView: View {
                               if hoveredDay?.id != target.id { hoveredDay = target }
                             case .ended:
                               hoveredDay = nil
+                            }
+                          }
+                          .onTapGesture {
+                            if let target = hoveredDay {
+                              selectedDrilldownDate = (selectedDrilldownDate == target.date) ? nil : target.date
                             }
                           }
                       }
@@ -309,11 +327,12 @@ struct UsageSummaryTabView: View {
                   } else {
                     ForEach(Array(data.byTool.enumerated()), id: \.element.id) { idx, row in
                       if idx > 0 { Divider() }
+                      let tok = PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode)
                       breakdownRow(
                         title: row.toolLabel,
-                        subtitle: "\(row.turnCount) 轮 · \(MeterFormat.tokens(row.totalTokens)) · 缓存 \(MeterFormat.pct(row.cacheRatePct))",
+                        subtitle: "\(row.turnCount) 轮 · \(tok) · 缓存 \(MeterFormat.pct(row.cacheRatePct))",
                         share: row.sharePct / 100.0,
-                        costText: MeterFormat.usd(row.estimatedCostUsd)
+                        costText: PrivacyRedactor.redactCost(MeterFormat.usd(row.estimatedCostUsd), enabled: vm.privacyMode)
                       )
                     }
                   }
@@ -328,11 +347,12 @@ struct UsageSummaryTabView: View {
                   } else if !legacyProjects.isEmpty {
                     ForEach(Array(legacyProjects.enumerated()), id: \.element.id) { idx, row in
                       if idx > 0 { Divider() }
+                      let tok = PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode)
                       breakdownRow(
-                        title: row.name,
-                        subtitle: "\(row.path) · \(row.turnCount) 轮 · \(MeterFormat.tokens(row.totalTokens))",
+                        title: PrivacyRedactor.redactText(row.name, enabled: vm.privacyMode),
+                        subtitle: "\(PrivacyRedactor.redactPath(row.path, enabled: vm.privacyMode)) · \(row.turnCount) 轮 · \(tok)",
                         share: row.sharePct / 100.0,
-                        costText: MeterFormat.usd(row.estimatedCostUsd)
+                        costText: PrivacyRedactor.redactCost(MeterFormat.usd(row.estimatedCostUsd), enabled: vm.privacyMode)
                       )
                     }
                   } else {
@@ -350,13 +370,16 @@ struct UsageSummaryTabView: View {
                         guard let think = row.thinkingTokens, think > 0 else { return "" }
                         let denom = max(row.outputTokens, think)
                         let pct = denom > 0 ? (Double(think) / Double(denom)) * 100.0 : 0
-                        return " · 思考 \(MeterFormat.tokens(think)) (\(MeterFormat.pct(pct)))"
+                        let thinkStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(think), enabled: vm.privacyMode)
+                        return " · 思考 \(thinkStr) (\(MeterFormat.pct(pct)))"
                       }()
+                      let tok = PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode)
+                      let rawCost = row.priced ? MeterFormat.usd(row.estimatedCostUsd) : "未定价"
                       breakdownRow(
                         title: row.model,
-                        subtitle: "\(row.toolLabel) · \(row.turnCount) 轮 · \(MeterFormat.tokens(row.totalTokens))\(thinkingPart)",
+                        subtitle: "\(row.toolLabel) · \(row.turnCount) 轮 · \(tok)\(thinkingPart)",
                         share: row.sharePct / 100.0,
-                        costText: row.priced ? MeterFormat.usd(row.estimatedCostUsd) : "未定价"
+                        costText: row.priced ? PrivacyRedactor.redactCost(rawCost, enabled: vm.privacyMode) : rawCost
                       )
                     }
                   }
@@ -441,12 +464,14 @@ struct UsageSummaryTabView: View {
                           }
                           Spacer()
                           if let limit = periodLimit, limit > 0 {
-                            Text("\(periodLabel) \(MeterFormat.money(periodCost, symbol: sym)) / \(MeterFormat.money(limit, symbol: sym))")
+                            let usedStr = PrivacyRedactor.redactCost(MeterFormat.money(periodCost, symbol: sym), enabled: vm.privacyMode)
+                            let limStr = PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: sym), enabled: vm.privacyMode)
+                            Text("\(periodLabel) \(usedStr) / \(limStr)")
                               .font(.system(size: 12, weight: .semibold))
                               .monospacedDigit()
                               .foregroundColor(.primary)
                           } else if let cost = periodCost {
-                            Text("\(periodLabel) \(MeterFormat.money(cost, symbol: sym))")
+                            Text("\(periodLabel) \(PrivacyRedactor.redactCost(MeterFormat.money(cost, symbol: sym), enabled: vm.privacyMode))")
                               .font(.system(size: 12, weight: .semibold))
                               .monospacedDigit()
                               .foregroundColor(.primary)
@@ -460,15 +485,15 @@ struct UsageSummaryTabView: View {
                           let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
                           let barColor: Color = {
                             switch win.healthLevel {
-                            case .critical: return .red
-                            case .warning: return .orange
-                            case .normal: return CodexBarPalette.tealBar
+                            case .critical: return WickPalette.critical
+                            case .warning: return WickPalette.warning
+                            case .normal: return WickPalette.quotaNormal
                             }
                           }()
                           HStack(spacing: 8) {
                             GeometryReader { geo in
                               ZStack(alignment: .leading) {
-                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule().fill(WickPalette.trackBackground)
                                 Capsule()
                                   .fill(barColor)
                                   .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, pct / 100.0)))))
@@ -476,7 +501,8 @@ struct UsageSummaryTabView: View {
                             }
                             .frame(height: 4.5)
 
-                            Text("\(win.title) \(vm.quotaDisplayMode.verbLabel) \(Int(pct.rounded()))% · 今日 \(MeterFormat.money(todayCost, symbol: sym))")
+                            let todayStr = PrivacyRedactor.redactCost(MeterFormat.money(todayCost, symbol: sym), enabled: vm.privacyMode)
+                            Text("\(win.title) \(vm.quotaDisplayMode.verbLabel) \(Int(pct.rounded()))% · 今日 \(todayStr)")
                               .font(.system(size: 10.5))
                               .monospacedDigit()
                               .foregroundColor(.secondary)
@@ -509,6 +535,69 @@ struct UsageSummaryTabView: View {
           .foregroundColor(.secondary)
         Spacer()
       }
+    }
+    .onAppear {
+      vm.fetchHeatmapIfNeeded()
+      if vm.usageAnalytics == nil {
+        vm.fetchAnalytics()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func drilldownBar(for selDate: String) -> some View {
+    let pt = vm.heatmapDaily.first(where: { $0.date == selDate })
+      ?? vm.usageData?.daily.first(where: { $0.date == selDate })
+    let statsText: String = {
+      guard let pt else { return "暂无统计记录" }
+      let costStr = PrivacyRedactor.redactCost(MeterFormat.usd(pt.estimatedCostUsd), enabled: vm.privacyMode)
+      let tokStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(pt.totalTokens), enabled: vm.privacyMode)
+      return "\(costStr) · \(tokStr) · \(pt.turnCount) 轮"
+    }()
+
+    SettingsGroupCard {
+      HStack(spacing: 10) {
+        HStack(spacing: 6) {
+          Circle()
+            .fill(WickPalette.accent)
+            .frame(width: 6, height: 6)
+          Text(selDate)
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+          Text(statsText)
+            .font(.system(size: 11.5))
+            .monospacedDigit()
+            .foregroundColor(.secondary)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 8)
+        Button("查看当日账单") {
+          vm.receiptDate = selDate
+          vm.receiptScope = "day"
+          vm.usageGroupMode = "daily"
+          vm.fetchReceipt()
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+
+        Button("查看当日轮次") {
+          vm.openTurnsForDate(selDate, tool: vm.usageToolFilter)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(WickPalette.accentFill)
+        .controlSize(.mini)
+
+        Button {
+          selectedDrilldownDate = nil
+        } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundColor(.secondary)
+        }
+        .buttonStyle(.plain)
+        .help("关闭下钻面板")
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
     }
   }
 
@@ -570,9 +659,9 @@ struct UsageSummaryTabView: View {
 
       GeometryReader { geo in
         ZStack(alignment: .leading) {
-          Capsule().fill(Color.primary.opacity(0.07))
+          Capsule().fill(WickPalette.trackBackground)
           Capsule()
-            .fill(CodexBarPalette.tealBar)
+            .fill(WickPalette.quotaNormal)
             .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, share)))))
         }
       }
@@ -592,7 +681,7 @@ struct UsageSummaryTabView: View {
     let denom = max(outputTokens, thinkingTokens)
     let ratio = denom > 0 ? min(1.0, max(0.0, Double(thinkingTokens) / Double(denom))) : 0.0
     let pct = ratio * 100.0
-    let thinkingColor = Color(red: 0.56, green: 0.36, blue: 0.96)
+    let thinkingColor = WickPalette.thinkingPurple
 
     return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
@@ -607,7 +696,9 @@ struct UsageSummaryTabView: View {
           .monospacedDigit()
           .foregroundColor(.primary)
         Spacer()
-        Text("思考 \(MeterFormat.tokens(thinkingTokens)) / 输出 \(MeterFormat.tokens(outputTokens))")
+        let thinkVal = PrivacyRedactor.redactTokens(MeterFormat.tokens(thinkingTokens), enabled: vm.privacyMode)
+        let outVal = PrivacyRedactor.redactTokens(MeterFormat.tokens(outputTokens), enabled: vm.privacyMode)
+        Text("思考 \(thinkVal) / 输出 \(outVal)")
           .font(.system(size: 11))
           .monospacedDigit()
           .foregroundColor(.secondary)
@@ -616,7 +707,7 @@ struct UsageSummaryTabView: View {
       GeometryReader { geo in
         ZStack(alignment: .leading) {
           Capsule()
-            .fill(CodexBarPalette.tealBar.opacity(0.28))
+            .fill(WickPalette.quotaNormal.opacity(0.28))
           if ratio > 0 {
             Capsule()
               .fill(thinkingColor)
@@ -632,19 +723,22 @@ struct UsageSummaryTabView: View {
     let share = min(1.0, max(0.0, row.sharePct / 100.0))
     let tools = row.tools ?? []
     let subtitleParts: [String] = {
-      var parts: [String] = ["\(row.turnCount) 轮", MeterFormat.tokens(row.totalTokens)]
+      var parts: [String] = [
+        "\(row.turnCount) 轮",
+        PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode),
+      ]
       if let think = row.thinkingTokens, think > 0 {
-        parts.append("思考 \(MeterFormat.tokens(think))")
+        parts.append("思考 \(PrivacyRedactor.redactTokens(MeterFormat.tokens(think), enabled: vm.privacyMode))")
       }
       if !row.workspacePath.isEmpty && row.workspacePath != row.workspaceName && row.workspacePath != "未关联工作区" {
-        parts.append(row.workspacePath)
+        parts.append(PrivacyRedactor.redactPath(row.workspacePath, enabled: vm.privacyMode))
       }
       return parts
     }()
 
     return VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 6) {
-        Text(row.workspaceName)
+        Text(PrivacyRedactor.redactText(row.workspaceName, enabled: vm.privacyMode))
           .font(.system(size: 12, weight: .medium))
           .lineLimit(1)
           .truncationMode(.middle)
@@ -670,17 +764,17 @@ struct UsageSummaryTabView: View {
           .monospacedDigit()
           .foregroundColor(.secondary)
 
-        Text(MeterFormat.usd(row.estimatedCostUsd))
+        Text(PrivacyRedactor.redactCost(MeterFormat.usd(row.estimatedCostUsd), enabled: vm.privacyMode))
           .font(.system(size: 12.5, weight: .semibold))
           .monospacedDigit()
       }
 
       GeometryReader { geo in
         ZStack(alignment: .leading) {
-          Capsule().fill(Color.primary.opacity(0.07))
+          Capsule().fill(WickPalette.trackBackground)
           if share > 0 {
             Capsule()
-              .fill(CodexBarPalette.tealBar)
+              .fill(WickPalette.quotaNormal)
               .frame(width: max(4, geo.size.width * CGFloat(share)))
           }
         }
@@ -711,6 +805,10 @@ struct UsageSummaryTabView: View {
 // date, cost, tokens and turn count so the strip stays readable without a legend.
 private struct UsageHeatmapView: View {
   let points: [UsageDailyPoint]
+  var privacyMode: Bool = false
+  var selectedDate: String? = nil
+  var onSelectDate: (String) -> Void = { _ in }
+  @State private var hoveredCell: DayCell? = nil
 
   private struct DayCell: Identifiable {
     let id: String
@@ -773,27 +871,78 @@ private struct UsageHeatmapView: View {
   }
 
   private func color(for cell: DayCell?, maxVal: Double) -> Color {
-    guard let cell = cell else { return Color.primary.opacity(0.03) }
+    guard let cell = cell else { return Color.clear }
     let v = metric(cell)
-    if v <= 0 { return Color.primary.opacity(0.07) }
+    if v <= 0 { return WickPalette.heatmapEmpty }
     let scaled = min(1.0, v / max(0.000001, maxVal))
     let level = sqrt(scaled)
-    return CodexBarPalette.accentBlue.opacity(0.22 + 0.78 * level)
+    return WickPalette.heatmapColor(level: level)
   }
 
   var body: some View {
     let grid = cells
-    let maxVal = grid.flatMap { $0.compactMap { $0 } }.map { metric($0) }.max() ?? 0
+    let flatCells = grid.flatMap { $0.compactMap { $0 } }
+    let maxVal = flatCells.map { metric($0) }.max() ?? 0
+    let activeReadoutCell: DayCell? = hoveredCell
+      ?? selectedDate.flatMap { key in flatCells.first(where: { $0.key == key }) }
     if maxVal > 0 {
-      VStack(alignment: .leading, spacing: 4) {
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 6) {
+          if let activeCell = activeReadoutCell {
+            Text(tip(for: activeCell))
+              .font(.system(size: 10, weight: .medium))
+              .monospacedDigit()
+              .foregroundColor(.primary)
+              .lineLimit(1)
+          } else {
+            Text("近 \(Self.weeks) 周活跃热力图（点击日期下钻）")
+              .font(.system(size: 9.5))
+              .foregroundColor(.secondary)
+          }
+          Spacer()
+          Text("少")
+            .font(.system(size: 9))
+            .foregroundColor(.secondary)
+          ForEach([0.0, 0.22, 0.5, 0.78, 1.0], id: \.self) { lv in
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+              .fill(lv <= 0 ? WickPalette.heatmapEmpty : WickPalette.heatmapColor(level: lv))
+              .frame(width: 8, height: 8)
+          }
+          Text("多")
+            .font(.system(size: 9))
+            .foregroundColor(.secondary)
+        }
+
         HStack(spacing: Self.cellGap) {
           ForEach(0..<Self.weeks, id: \.self) { w in
             VStack(spacing: Self.cellGap) {
               ForEach(0..<7, id: \.self) { d in
                 let cell = w < grid.count ? grid[w][d] : nil
+                let isSelected = cell != nil && cell?.key == selectedDate
+                let isHovered = cell != nil && cell?.key == hoveredCell?.key
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                   .fill(color(for: cell, maxVal: maxVal))
                   .frame(width: Self.cellSize, height: Self.cellSize)
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                      .strokeBorder(
+                        isSelected
+                          ? WickPalette.accent
+                          : (isHovered ? Color.primary.opacity(0.5) : Color.clear),
+                        lineWidth: isSelected ? 1.5 : 1.0
+                      )
+                  )
+                  .onHover { inside in
+                    if let cell {
+                      if inside { hoveredCell = cell }
+                      else if hoveredCell?.key == cell.key { hoveredCell = nil }
+                    }
+                  }
+                  .onTapGesture {
+                    if let cell {
+                      onSelectDate(cell.key)
+                    }
+                  }
                   .help(cell.map { tip(for: $0) } ?? "")
               }
             }
@@ -802,24 +951,6 @@ private struct UsageHeatmapView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("近\(Self.weeks)周使用热力图")
-
-        HStack(spacing: 4) {
-          Text("近 \(Self.weeks) 周")
-            .font(.system(size: 9.5))
-            .foregroundColor(.secondary)
-          Spacer()
-          Text("少")
-            .font(.system(size: 9))
-            .foregroundColor(.secondary)
-          ForEach([0.07, 0.22, 0.5, 0.78, 1.0], id: \.self) { lv in
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-              .fill(lv <= 0.07 ? Color.primary.opacity(0.07) : CodexBarPalette.accentBlue.opacity(0.22 + 0.78 * lv))
-              .frame(width: 8, height: 8)
-          }
-          Text("多")
-            .font(.system(size: 9))
-            .foregroundColor(.secondary)
-        }
       }
     }
   }
@@ -827,8 +958,8 @@ private struct UsageHeatmapView: View {
   private func tip(for cell: DayCell) -> String {
     var parts = [cell.key]
     if cell.turns > 0 { parts.append("\(cell.turns) 轮") }
-    if cell.tokens > 0 { parts.append(MeterFormat.tokens(cell.tokens)) }
-    if let c = cell.costUsd, c > 0 { parts.append(MeterFormat.usd(c)) }
+    if cell.tokens > 0 { parts.append(PrivacyRedactor.redactTokens(MeterFormat.tokens(cell.tokens), enabled: privacyMode)) }
+    if let c = cell.costUsd, c > 0 { parts.append(PrivacyRedactor.redactCost(MeterFormat.usd(c), enabled: privacyMode)) }
     if parts.count == 1 { parts.append("无使用") }
     return parts.joined(separator: " · ")
   }

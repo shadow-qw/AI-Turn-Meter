@@ -1549,4 +1549,138 @@ struct AITurnMeterCoreTests {
     #expect(analytics.activeHours == 1.59)
     #expect(analytics.cacheDiagnostics.ttlDropCount == 1)
   }
+
+  @Test("ExternalProviderAuth decodes token fields and QuotaAlertConfig quietHours + PrivacyRedactor work")
+  func externalTokenAuthQuietHoursAndPrivacy() throws {
+    let authJson = #"""
+    {
+      "type": "token",
+      "label": "配置 API Token",
+      "hint": "填写 Access Token",
+      "fields": [
+        { "key": "baseUrl", "label": "站点地址", "placeholder": "https://api.example.com", "required": true, "secret": false },
+        { "key": "userId", "label": "User ID", "required": false }
+      ]
+    }
+    """#
+    let auth = try JSONDecoder().decode(ExternalProviderAuth.self, from: Data(authJson.utf8))
+    #expect(auth.isToken == true)
+    #expect(auth.isWebCookie == false)
+    #expect(auth.supportsUiAuth == true)
+    #expect(auth.fields?.count == 2)
+    #expect(auth.fields?[0].key == "baseUrl")
+    #expect(auth.fields?[0].required == true)
+
+    let cal = Calendar(identifier: .gregorian)
+    let h23 = cal.date(from: DateComponents(year: 2026, month: 4, day: 1, hour: 23, minute: 15))!
+    let h03 = cal.date(from: DateComponents(year: 2026, month: 4, day: 2, hour: 3, minute: 0))!
+    let h12 = cal.date(from: DateComponents(year: 2026, month: 4, day: 2, hour: 12, minute: 0))!
+    let wrapCfg = QuotaAlertConfig(quietHoursStart: 23, quietHoursEnd: 8)
+    #expect(wrapCfg.isWithinQuietHours(h23, calendar: cal) == true)
+    #expect(wrapCfg.isWithinQuietHours(h03, calendar: cal) == true)
+    #expect(wrapCfg.isWithinQuietHours(h12, calendar: cal) == false)
+
+    let dayCfg = QuotaAlertConfig(quietHoursStart: 9, quietHoursEnd: 17)
+    #expect(dayCfg.isWithinQuietHours(h12, calendar: cal) == true)
+    #expect(dayCfg.isWithinQuietHours(h23, calendar: cal) == false)
+
+    #expect(QuotaAlertConfig.defaultConfig.isWithinQuietHours(h12, calendar: cal) == false)
+    #expect(PrivacyRedactor.redactText("secret-project", enabled: true) == "•••")
+    #expect(PrivacyRedactor.redactCost("¥12.34", enabled: true) == "¥••")
+  }
+
+  @Test("MeterFormat.localDayBoundsMs validates calendar dates and computes exact bounds")
+  func localDayBoundsValidation() {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+    let valid = MeterFormat.localDayBoundsMs(isoDay: "2026-12-18", calendar: cal)
+    #expect(valid != nil)
+    if let bounds = valid {
+      #expect(abs((bounds.endMs - bounds.startMs + 1.0) - 86_400_000.0) < 0.5)
+    }
+    #expect(MeterFormat.localDayBoundsMs(isoDay: "2026-02-30", calendar: cal) == nil)
+    #expect(MeterFormat.localDayBoundsMs(isoDay: "2026-13-01", calendar: cal) == nil)
+    #expect(MeterFormat.localDayBoundsMs(isoDay: "bad-date", calendar: cal) == nil)
+  }
+
+  @Test("QuotaBurndownAnalyzer detects reset cycles, computes burn rate and ETA, and handles edge cases")
+  func quotaBurndownAnalyzerCalculations() {
+    let hourMs = 3_600_000.0
+    let base = 1_700_000_000_000.0
+    let pts: [QuotaHistoryPoint] = [
+      QuotaHistoryPoint(capturedAtMs: base, remainingPct: 80.0, resetAtMs: base + 5 * hourMs),
+      QuotaHistoryPoint(capturedAtMs: base + 1 * hourMs, remainingPct: 60.0, resetAtMs: base + 5 * hourMs),
+      // Reset jump (+35% and new resetAtMs)
+      QuotaHistoryPoint(capturedAtMs: base + 2 * hourMs, remainingPct: 95.0, resetAtMs: base + 10 * hourMs),
+      QuotaHistoryPoint(capturedAtMs: base + 4 * hourMs, remainingPct: 75.0, resetAtMs: base + 10 * hourMs),
+    ]
+    let stats = QuotaBurndownAnalyzer.analyze(points: pts)
+    #expect(stats.resetIndices == [2])
+    #expect(stats.burnRatePerHour != nil)
+    #expect(stats.estimatedExhaustionHours != nil)
+    if let rate = stats.burnRatePerHour, let eta = stats.estimatedExhaustionHours {
+      #expect(abs(rate - 10.0) < 0.01)
+      #expect(abs(eta - 7.5) < 0.01)
+    }
+
+    // Flat series -> nil burn rate
+    let flat = [
+      QuotaHistoryPoint(capturedAtMs: base, remainingPct: 90.0),
+      QuotaHistoryPoint(capturedAtMs: base + 2 * hourMs, remainingPct: 90.0),
+    ]
+    let flatStats = QuotaBurndownAnalyzer.analyze(points: flat)
+    #expect(flatStats.burnRatePerHour == nil)
+    #expect(flatStats.estimatedExhaustionHours == nil)
+
+    // Single point -> nil burn rate
+    let singleStats = QuotaBurndownAnalyzer.analyze(points: [QuotaHistoryPoint(capturedAtMs: base, remainingPct: 50.0)])
+    #expect(singleStats.burnRatePerHour == nil)
+    #expect(singleStats.resetIndices.isEmpty)
+  }
+
+  @Test("SessionsListResponse and MeterConfigPayload toolBudgets decode cleanly")
+  func sessionsListAndToolBudgetsDecoding() throws {
+    let sessionsJson = """
+    {
+      "sessions": [
+        {
+          "sessionId": "ses-42",
+          "tool": "claude",
+          "title": "Fix parser bug",
+          "workspacePath": "/tmp/demo-repo",
+          "model": "claude-sonnet-4-6",
+          "modelCount": 2,
+          "totalTokens": 18400,
+          "avgTps": 72.4,
+          "estimatedCostUsd": 0.42,
+          "turnCount": 5,
+          "lastActiveAtMs": 1700000000000,
+          "isActive": true
+        }
+      ]
+    }
+    """
+    let decodedSessions = try JSONDecoder().decode(SessionsListResponse.self, from: Data(sessionsJson.utf8))
+    #expect(decodedSessions.sessions.count == 1)
+    #expect(decodedSessions.sessions.first?.sessionId == "ses-42")
+    #expect(decodedSessions.sessions.first?.isActive == true)
+    #expect(decodedSessions.sessions.first?.turnCount == 5)
+
+    let configJson = """
+    {
+      "enabled": true,
+      "tools": { "codex": true, "claude": true },
+      "toolBudgets": {
+        "claude": { "dailyUsd": 5.0, "weeklyUsd": 25.0, "monthlyUsd": 80.0 },
+        "codex": { "monthlyUsd": 120.0 }
+      }
+    }
+    """
+    let decodedConfig = try JSONDecoder().decode(MeterConfigPayload.self, from: Data(configJson.utf8))
+    #expect(decodedConfig.toolBudgets?["claude"]?.dailyUsd == 5.0)
+    #expect(decodedConfig.toolBudgets?["claude"]?.weeklyUsd == 25.0)
+    #expect(decodedConfig.toolBudgets?["claude"]?.monthlyUsd == 80.0)
+    #expect(decodedConfig.toolBudgets?["codex"]?.monthlyUsd == 120.0)
+    #expect(decodedConfig.toolBudgets?["codex"]?.dailyUsd == nil)
+  }
 }

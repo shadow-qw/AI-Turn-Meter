@@ -11,6 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { chmod, mkdir, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, sep } from 'node:path';
@@ -19,6 +20,7 @@ import { Worker } from 'node:worker_threads';
 import { promisify } from 'node:util';
 import { httpRequestJson, httpRequestRaw } from './net.mjs';
 import { computeQuotaWindow, formatDurationZh } from './quota.mjs';
+import { RESERVED_TOOL_IDS } from './tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const MULTI_LABEL_PUBLIC_SLDS = new Set(['co', 'com', 'net', 'org', 'edu', 'gov', 'ac', 'mil']);
@@ -47,7 +49,7 @@ function isDomainAllowedForLogin(domain, loginHost) {
   return registrableBaseDomain(domain) === registrableBaseDomain(loginHost);
 }
 
-const RESERVED_IDS = new Set(['all', 'antigravity', 'codex', 'claude', 'cursor', 'codebuddy', 'devin']);
+const RESERVED_IDS = RESERVED_TOOL_IDS;
 const VALID_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const VALID_EXT_KEY_RE = /^ext:[a-z0-9][a-z0-9_-]{0,31}$/;
 const VALID_PLUGIN_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\.mjs$/;
@@ -94,6 +96,73 @@ function currencySymbolFor(currencyCode, explicitSymbol = null) {
   if (code === 'EUR') return '€';
   if (code === 'GBP') return '£';
   return '$';
+}
+
+const VALID_AUTH_FIELD_KEY_RE = /^[a-zA-Z0-9_.-]{1,48}$/;
+const BLOCKED_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata']);
+
+function isBlockedMetadataOrLinkLocalHost(rawHostname) {
+  const host = String(rawHostname || '')
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  if (host.startsWith('169.254.')) return true;
+  if (host.startsWith('fe80:') || host.startsWith('::ffff:169.254.') || host.startsWith('::ffff:a9fe:')) return true;
+  return false;
+}
+
+export function sanitizePluginHttpArgs(rawUrl, rawOpts = {}, { blockedDaemonPort = null } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    throw new Error('插件 HTTP 请求 URL 无效');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('插件 HTTP 仅支持 http/https 协议');
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isBlockedMetadataOrLinkLocalHost(hostname)) {
+    throw new Error('禁止插件访问云元数据或链路本地地址');
+  }
+  if (blockedDaemonPort && (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1')) {
+    const targetPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    const blocked = typeof blockedDaemonPort === 'function' ? blockedDaemonPort() : blockedDaemonPort;
+    if (blocked && String(targetPort) === String(blocked)) {
+      throw new Error('禁止插件访问 Wick 本地守护进程端口');
+    }
+  }
+  const opts = rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts) ? rawOpts : {};
+  const cleanOpts = {};
+  if (typeof opts.method === 'string' && opts.method.trim()) {
+    cleanOpts.method = opts.method.trim().toUpperCase().slice(0, 16);
+  }
+  if (opts.headers && typeof opts.headers === 'object' && !Array.isArray(opts.headers)) {
+    cleanOpts.headers = opts.headers;
+  }
+  if (opts.body !== undefined) {
+    cleanOpts.body = opts.body;
+  }
+  if (opts.timeoutMs !== undefined) {
+    const t = Number(opts.timeoutMs);
+    if (Number.isFinite(t)) {
+      cleanOpts.timeoutMs = Math.min(25_000, Math.max(100, Math.round(t)));
+    }
+  }
+  if (opts.redirect === 'follow' || opts.redirect === 'error' || opts.redirect === 'manual') {
+    cleanOpts.redirect = opts.redirect;
+  }
+  if (typeof opts.preferNative === 'boolean') cleanOpts.preferNative = opts.preferNative;
+  if (typeof opts.proxyUrl === 'string' || opts.proxyUrl === null) cleanOpts.proxyUrl = opts.proxyUrl;
+  if (typeof opts.strictProxy === 'boolean') cleanOpts.strictProxy = opts.strictProxy;
+  return { url: parsed.toString(), opts: cleanOpts };
+}
+
+function resolveNodePermissionFlags(allowedReadPath) {
+  const [major = 0, minor = 0] = String(process.versions.node || '').split('.').map(Number);
+  const permFlag = major > 22 || (major === 22 && minor >= 13) ? '--permission' : '--experimental-permission';
+  return [permFlag, `--allow-fs-read=${allowedReadPath}`, '--disable-warning=ExperimentalWarning'];
 }
 
 function sanitizeHttpUrl(raw) {
@@ -181,6 +250,26 @@ function normalizeAuthConfig(rawAuth) {
       ? rawAuth.hint.trim().slice(0, 180)
       : null;
 
+  const fields = [];
+  if (Array.isArray(rawAuth.fields)) {
+    const seenKeys = new Set();
+    for (const f of rawAuth.fields) {
+      if (!f || typeof f !== 'object') continue;
+      const key = typeof f.key === 'string' ? f.key.trim() : '';
+      const fieldLabel = typeof f.label === 'string' ? f.label.trim().slice(0, 48) : '';
+      if (!key || !VALID_AUTH_FIELD_KEY_RE.test(key) || !fieldLabel || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      fields.push({
+        key,
+        label: fieldLabel,
+        placeholder: typeof f.placeholder === 'string' && f.placeholder.trim() ? f.placeholder.trim().slice(0, 120) : null,
+        required: f.required === true,
+        secret: f.secret === true,
+      });
+      if (fields.length >= 10) break;
+    }
+  }
+
   return {
     type: rawType,
     loginUrl: loginUrl || null,
@@ -192,6 +281,7 @@ function normalizeAuthConfig(rawAuth) {
     resumeWebSession: rawType === 'web_cookie' && rawAuth.resumeWebSession === true,
     label,
     hint,
+    ...(fields.length > 0 ? { fields } : {}),
   };
 }
 
@@ -654,9 +744,18 @@ class PluginWorkerClient {
     this.closed = false;
     this.nextRequestId = 1;
     this.pendingRequests = new Map();
+    const workerEnv = { ...process.env };
+    delete workerEnv.AI_TURN_METER_TOKEN;
+    delete workerEnv.AI_TURN_METER_INGEST_TOKEN;
+    delete workerEnv.AI_TURN_METER_HELPER_TOKEN;
     this.worker = new Worker(new URL('./external-provider-worker.mjs', import.meta.url), {
       workerData: {
         fileUrl: pathToFileURL(filePath).toString(),
+      },
+      env: workerEnv,
+      resourceLimits: {
+        maxOldGenerationSizeMb: 128,
+        maxYoungGenerationSizeMb: 32,
       },
     });
     this.readyPromise = new Promise((resolve, reject) => {
@@ -779,6 +878,7 @@ class PluginWorkerClient {
         const action = type === 'inspect' ? '初始化检查超时' : '响应超时';
         this._finishRequest(req, new Error(`插件 ${label} ${action} (${timeoutMs}ms)`), undefined, { fatal: true });
       }, timeoutMs);
+      req.timer.unref?.();
       this.readyPromise.then(
         () => {
           if (!this.pendingRequests.has(requestId) || this.closed) return;
@@ -944,7 +1044,7 @@ function providerKeychainAccount(key) {
 }
 
 export class ExternalProviderRegistry {
-  constructor({ providersDir = null, credentialsPath = undefined, keychain = null, useKeychain = true } = {}) {
+  constructor({ providersDir = null, credentialsPath = undefined, keychain = null, useKeychain = true, daemonPort = null } = {}) {
     this.providersDir = providersDir || defaultExternalProvidersDir();
     this.credentialsPath =
       credentialsPath === undefined
@@ -952,6 +1052,7 @@ export class ExternalProviderRegistry {
         : credentialsPath;
     this.keychain = keychain;
     this.useKeychain = useKeychain !== false;
+    this.daemonPort = daemonPort;
     /** @type {Map<string, { mtimeMs: number, sizeBytes: number, plugin: any, meta: any, loadError: string | null }>} */
     this.moduleCache = new Map();
     /** @type {Map<string, { fetchedAtMs: number, card: any, ok: boolean, error: string | null, lastGoodCard: any, lastGoodAtMs: number }>} */
@@ -973,6 +1074,16 @@ export class ExternalProviderRegistry {
   _bumpKeyGeneration(key) {
     if (!key) return;
     this.keyGenerations.set(key, (this.keyGenerations.get(key) || 0) + 1);
+  }
+
+  _safeHttpRequestJson(rawUrl, rawOpts) {
+    const { url, opts } = sanitizePluginHttpArgs(rawUrl, rawOpts, { blockedDaemonPort: this.daemonPort });
+    return httpRequestJson(url, opts);
+  }
+
+  _safeHttpRequestRaw(rawUrl, rawOpts) {
+    const { url, opts } = sanitizePluginHttpArgs(rawUrl, rawOpts, { blockedDaemonPort: this.daemonPort });
+    return httpRequestRaw(url, opts);
   }
 
   getSecretStorageSummary() {
@@ -1108,6 +1219,83 @@ export class ExternalProviderRegistry {
     this._hasKeychainCredentials = hasKeychain;
   }
 
+  async _kcIsAvailableAsync() {
+    if (!this.keychain) return false;
+    if (typeof this.keychain.isAvailableAsync === 'function') {
+      return Boolean(await this.keychain.isAvailableAsync());
+    }
+    return Boolean(this.keychain.isAvailable?.());
+  }
+
+  async _kcSetAsync(account, val) {
+    if (typeof this.keychain?.setAsync === 'function') {
+      return Boolean(await this.keychain.setAsync(account, val));
+    }
+    return Boolean(this.keychain?.set?.(account, val));
+  }
+
+  async _kcDeleteAsync(account) {
+    if (typeof this.keychain?.deleteAsync === 'function') {
+      return Boolean(await this.keychain.deleteAsync(account));
+    }
+    return Boolean(this.keychain?.delete?.(account));
+  }
+
+  async persistCredentialsAsync({ onlyIfMigrated = false, existingKeychainKeys = null } = {}) {
+    if (!this.credentialsPath) return;
+    const kcAvail = await this._kcIsAvailableAsync();
+    const canUseKeychain = Boolean(this.useKeychain && kcAvail);
+    const diskObj = { ...this._unreadableKeychainEntries };
+    let hasPlaintext = false;
+    let hasKeychain = Object.keys(this._unreadableKeychainEntries).length > 0;
+    let migratedCount = 0;
+    for (const [k, cred] of Object.entries(this.credentialsMap)) {
+      delete diskObj[k];
+      if (canUseKeychain) {
+        let storedInKeychain = false;
+        try {
+          storedInKeychain = await this._kcSetAsync(providerKeychainAccount(k), JSON.stringify(cred));
+        } catch {
+          storedInKeychain = false;
+        }
+        if (storedInKeychain) {
+          hasKeychain = true;
+          if (existingKeychainKeys && !existingKeychainKeys.has(k)) {
+            migratedCount += 1;
+          }
+          diskObj[k] = {
+            _keychain: true,
+            savedAtMs: typeof cred.savedAtMs === 'number' ? cred.savedAtMs : Date.now(),
+          };
+          continue;
+        }
+      } else if (kcAvail) {
+        try {
+          await this._kcDeleteAsync(providerKeychainAccount(k));
+        } catch {}
+      }
+      hasPlaintext = true;
+      diskObj[k] = cred;
+    }
+    if (onlyIfMigrated && migratedCount === 0) {
+      this._hasPlaintextCredentials = hasPlaintext;
+      this._hasKeychainCredentials = hasKeychain;
+      return;
+    }
+    await mkdir(dirname(this.credentialsPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${this.credentialsPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+    await writeFile(tmpPath, `${JSON.stringify(diskObj, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    await rename(tmpPath, this.credentialsPath);
+    try {
+      await chmod(this.credentialsPath, 0o600);
+    } catch {}
+    this._hasPlaintextCredentials = hasPlaintext;
+    this._hasKeychainCredentials = hasKeychain;
+  }
+
   hasCredentials(key) {
     return Boolean(isExternalProviderKey(key) && this.credentialsMap[key]);
   }
@@ -1128,7 +1316,7 @@ export class ExternalProviderRegistry {
     }
   }
 
-  setCredentials(key, payload, { merge = false, bumpGeneration = true, clearCache = true } = {}) {
+  _prepareCredentialsRecord(key, payload, { merge = false } = {}) {
     if (!isExternalProviderKey(key)) {
       throw new Error('无效的插件标识');
     }
@@ -1167,8 +1355,29 @@ export class ExternalProviderRegistry {
     if (!sanitized) {
       throw new Error('凭证内容为空或格式无效');
     }
+    return sanitized;
+  }
+
+  setCredentials(key, payload, { merge = false, bumpGeneration = true, clearCache = true } = {}) {
+    const sanitized = this._prepareCredentialsRecord(key, payload, { merge });
     this.credentialsMap[key] = sanitized;
     this.persistCredentials();
+    if (bumpGeneration) {
+      this._bumpKeyGeneration(key);
+    }
+    if (clearCache) {
+      this.resultCache.delete(key);
+    }
+    return {
+      hasCredentials: true,
+      savedAtMs: sanitized.savedAtMs,
+    };
+  }
+
+  async setCredentialsAsync(key, payload, { merge = false, bumpGeneration = true, clearCache = true } = {}) {
+    const sanitized = this._prepareCredentialsRecord(key, payload, { merge });
+    this.credentialsMap[key] = sanitized;
+    await this.persistCredentialsAsync();
     if (bumpGeneration) {
       this._bumpKeyGeneration(key);
     }
@@ -1237,8 +1446,8 @@ export class ExternalProviderRegistry {
         rpcHandlers: {
           saveCredentials: () => false,
           clearCredentials: () => false,
-          'helper:httpRequestJson': (...args) => httpRequestJson(...args),
-          'helper:httpRequestRaw': (...args) => httpRequestRaw(...args),
+          'helper:httpRequestJson': (rawUrl, rawOpts) => this._safeHttpRequestJson(rawUrl, rawOpts),
+          'helper:httpRequestRaw': (rawUrl, rawOpts) => this._safeHttpRequestRaw(rawUrl, rawOpts),
           'helper:computeQuotaWindow': (...args) => computeQuotaWindow(...args),
           'helper:formatDurationZh': (...args) => formatDurationZh(...args),
         },
@@ -1283,6 +1492,26 @@ export class ExternalProviderRegistry {
     return existed;
   }
 
+  async clearCredentialsAsync(key) {
+    if (!isExternalProviderKey(key)) return false;
+    const existed =
+      Object.prototype.hasOwnProperty.call(this.credentialsMap, key) ||
+      Object.prototype.hasOwnProperty.call(this._unreadableKeychainEntries, key);
+    if (await this._kcIsAvailableAsync()) {
+      try {
+        await this._kcDeleteAsync(providerKeychainAccount(key));
+      } catch {}
+    }
+    if (existed) {
+      delete this.credentialsMap[key];
+      delete this._unreadableKeychainEntries[key];
+      await this.persistCredentialsAsync();
+    }
+    this._bumpKeyGeneration(key);
+    this.resultCache.delete(key);
+    return existed;
+  }
+
   clearCaches() {
     for (const entry of this.moduleCache.values()) {
       entry?.workerClient?.close();
@@ -1316,6 +1545,7 @@ export class ExternalProviderRegistry {
     let parsed;
     try {
       writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+      const realTmpPath = realpathSync(tmpPath);
       const validatorScript = `
         import { pathToFileURL } from 'node:url';
         const mod = await import(pathToFileURL(process.argv[1]).href);
@@ -1345,7 +1575,7 @@ export class ExternalProviderRegistry {
       try {
         const res = await execFileAsync(
           process.execPath,
-          ['--input-type=module', '-e', validatorScript, tmpPath],
+          [...resolveNodePermissionFlags(realTmpPath), '--input-type=module', '-e', validatorScript, realTmpPath],
           {
             timeout: 5000,
             maxBuffer: 512 * 1024,
@@ -1359,7 +1589,7 @@ export class ExternalProviderRegistry {
       } catch (childErr) {
         const detail = childErr?.killed
           ? '插件初始化校验超时（5s）'
-          : (childErr?.stderr || childErr?.message || '插件语法或初始化校验失败').trim().split(/\r?\n/).slice(-3).join(' ');
+          : (childErr?.stderr || childErr?.message || '插件语法或初始化校验失败').trim().split(/\r?\n/).slice(-8).join(' ');
         throw new Error(detail);
       }
       const marker = '\n__ATM_PLUGIN_META__:';
@@ -1678,8 +1908,8 @@ export class ExternalProviderRegistry {
                   saveCredentials,
                   clearCredentials,
                   helpers: {
-                    httpRequestJson,
-                    httpRequestRaw,
+                    httpRequestJson: (rawUrl, rawOpts) => this._safeHttpRequestJson(rawUrl, rawOpts),
+                    httpRequestRaw: (rawUrl, rawOpts) => this._safeHttpRequestRaw(rawUrl, rawOpts),
                     computeQuotaWindow,
                     formatDurationZh,
                   },
@@ -1700,8 +1930,8 @@ export class ExternalProviderRegistry {
                 rpcHandlers: {
                   saveCredentials,
                   clearCredentials,
-                  'helper:httpRequestJson': (...args) => httpRequestJson(...args),
-                  'helper:httpRequestRaw': (...args) => httpRequestRaw(...args),
+                  'helper:httpRequestJson': (rawUrl, rawOpts) => this._safeHttpRequestJson(rawUrl, rawOpts),
+                  'helper:httpRequestRaw': (rawUrl, rawOpts) => this._safeHttpRequestRaw(rawUrl, rawOpts),
                   'helper:computeQuotaWindow': (...args) => computeQuotaWindow(...args),
                   'helper:formatDurationZh': (...args) => formatDurationZh(...args),
                 },

@@ -1,339 +1,57 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isCodexOpenAiModel } from './adapters/codex.mjs';
 import { getFeedMeta as getFeedPricingMeta } from './pricing-feed.mjs';
 import { normalizeFsPath } from './auth.mjs';
 import { formatCacheRate, formatInlineSummary, formatTps, normalizeTurn, TOOL_LABELS } from './format.mjs';
+import { CARD_TOOL_KEYS } from './tools.mjs';
 import { computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_DATA_VERSION, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
 import { buildReceiptPunchlines, parseLocalDateRange } from './receipt.mjs';
+import {
+  ACTIVE_SESSION_WINDOW_MS,
+  CARD_WINDOW_TITLES,
+  INGEST_PARSER_REV,
+  RECENT_SESSIONS_CACHE_TTL_MS,
+  RECENT_TURNS_CACHE_MAX_ENTRIES,
+  RECENT_TURNS_CACHE_MAX_ROWS,
+  ROLLUP_SCHEMA_REV,
+  STATS_MODEL_SQL,
+  TURNS_BY_UID_CACHE_MAX_ENTRIES,
+  TURNS_BY_UID_CACHE_MAX_ROWS,
+  UNBOUND_WORKSPACE_LABEL,
+  addCachedRowToAccumulator,
+  addRollupToAccumulator,
+  addTurnToAccumulator,
+  bucketsHaveNamedModel,
+  buildEnabledToolsKey,
+  computeCachedCostFields,
+  createUsageAccumulator,
+  currentTzSig,
+  defaultDbPath,
+  finalizeAccumulator,
+  formatZhRange,
+  getBoundedCache,
+  isStatsExcludedModel,
+  normalizeWorkspacePath,
+  resolveTimedOutputTokens,
+  setBoundedCache,
+  shiftLocalDayStartMs,
+  shortSessionId,
+  startOfLocalDayMs,
+  toLocalDateKey,
+  toZhMonthDay,
+  truncateSessionTitle,
+  workspaceBasename,
+} from './store/helpers.mjs';
+import { initStoreSchema, ROLLUP_AU_TRIGGER_SQL } from './store/schema.mjs';
+import {
+  queryAnalytics,
+  queryExportRows,
+  queryQuotaHistory,
+  querySessionTurns,
+} from './store/analytics.mjs';
 
-function currentTzSig() {
-  let tz = '';
-  try {
-    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-  } catch {}
-  return `${process.env.TZ || ''}|${tz}|${new Date(2025, 0, 1).getTimezoneOffset()}|${new Date(2025, 6, 1).getTimezoneOffset()}`;
-}
-
-function buildEnabledToolsKey(enabledTools) {
-  if (!enabledTools || typeof enabledTools !== 'object') return '';
-  return Object.entries(enabledTools)
-    .filter(([, enabled]) => enabled === false)
-    .map(([k]) => k)
-    .sort()
-    .join(',');
-}
-
-function getBoundedCache(map, key) {
-  if (!map.has(key)) return undefined;
-  const val = map.get(key);
-  map.delete(key);
-  map.set(key, val);
-  return val;
-}
-
-function setBoundedCache(map, key, val, maxSize = 16) {
-  if (map.has(key)) map.delete(key);
-  while (map.size >= maxSize) {
-    const oldest = map.keys().next().value;
-    map.delete(oldest);
-  }
-  map.set(key, val);
-}
-
-function startOfLocalDayMs(nowMs = Date.now()) {
-  const d = new Date(nowMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-}
-
-function toLocalDateKey(ms) {
-  const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-function toZhMonthDay(ms) {
-  const d = new Date(ms);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
-}
-
-function formatZhRange(startMs, endMs) {
-  const fmt = (ms) => {
-    const d = new Date(ms);
-    const m = d.getMonth() + 1;
-    const day = d.getDate();
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return `${m}月${day}日 ${hh}:${mm}`;
-  };
-  return `${fmt(startMs)} – ${fmt(endMs)}`;
-}
-
-const CARD_WINDOW_TITLES = ['当前窗口', '上一窗口', '2 个窗口前', '3 个窗口前'];
-const CARD_TOOL_KEYS = [
-  'codex',
-  'claude',
-  'cursor',
-  'antigravity',
-  'codebuddy',
-  'devin',
-  'opencode',
-  'gemini-cli',
-  'cline',
-];
-const UNBOUND_WORKSPACE_LABEL = '未关联工作区';
-const ACTIVE_SESSION_WINDOW_MS = 90_000;
-const RECENT_SESSIONS_CACHE_TTL_MS = 600_000;
-const RECENT_TURNS_CACHE_MAX_ENTRIES = 32;
-const RECENT_TURNS_CACHE_MAX_ROWS = 200;
-const TURNS_BY_UID_CACHE_MAX_ENTRIES = 16;
-const TURNS_BY_UID_CACHE_MAX_ROWS = 500;
-
-/**
- * Revision of what the session-file adapters extract per turn. Bump it whenever a parser starts
- * producing data that historical files must be re-parsed for (e.g. usage buckets); every file
- * ingested under an older revision is then re-parsed once on the next scan.
- */
-export const INGEST_PARSER_REV = 5;
-
-function normalizeWorkspacePath(raw) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
-}
-
-function workspaceBasename(workspacePath) {
-  const normalized = normalizeWorkspacePath(workspacePath);
-  if (!normalized) return null;
-  return normalized.split('/').filter(Boolean).pop() || normalized;
-}
-
-function truncateSessionTitle(raw, maxLen = 60) {
-  if (typeof raw !== 'string') return null;
-  const clean = raw.replace(/\s+/g, ' ').trim();
-  if (!clean) return null;
-  if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
-}
-
-function shortSessionId(sessionId) {
-  const s = String(sessionId || '').trim();
-  if (!s) return 'session';
-  return s.length > 12 ? s.slice(0, 8) : s;
-}
-
-function bucketsHaveNamedModel(buckets) {
-  return (
-    Array.isArray(buckets) &&
-    buckets.some((b) => typeof b?.m === 'string' && b.m.trim() && b.m.trim().toLowerCase() !== 'unknown')
-  );
-}
-
-// Cursor Grok Bot automation traffic (grok-bot-default/cua/automation) is machine-generated
-// background churn rather than user-initiated usage; statistics exclude it while raw history
-// and search keep the full record.
-function isStatsExcludedModel(model) {
-  return typeof model === 'string' && model.toLowerCase().startsWith('grok-bot');
-}
-
-const STATS_MODEL_SQL = "(model IS NULL OR model NOT LIKE 'grok-bot%')";
-
-function createUsageAccumulator() {
-  return {
-    turnCount: 0,
-    callCount: 0,
-    totalInputTokens: 0,
-    uncachedInputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    outputTokens: 0,
-    thinkingTokens: 0,
-    tpsOutputSum: 0,
-    tpsDurationSecSum: 0,
-    estimatedCostUsd: 0,
-    cacheSavingsUsd: 0,
-    pricedTurnCount: 0,
-    unpricedTurnCount: 0,
-  };
-}
-
-function resolveTimedOutputTokens(row, out) {
-  const raw = row?.timed_output_tokens;
-  if (raw === null || raw === undefined || raw === '') return out;
-  const num = Number(raw);
-  return Number.isFinite(num) && num >= 0 ? Math.min(out, num) : out;
-}
-
-function addTurnToAccumulator(acc, row, customRates) {
-  const totalIn = Number(row.total_input_tokens) || 0;
-  const uncachedIn = Number(row.uncached_input_tokens) || 0;
-  const cacheRead = Number(row.cache_read_tokens) || 0;
-  const cacheWrite = Number(row.cache_write_tokens) || 0;
-  const out = Number(row.output_tokens) || 0;
-  const thinking = Number(row.thinking_tokens) || 0;
-  const calls = Math.max(1, Number(row.call_count) || 1);
-  const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
-  const timedOut = resolveTimedOutputTokens(row, out);
-
-  acc.turnCount += 1;
-  acc.callCount += calls;
-  acc.totalInputTokens += totalIn;
-  acc.uncachedInputTokens += uncachedIn;
-  acc.cacheReadTokens += cacheRead;
-  acc.cacheWriteTokens += cacheWrite;
-  acc.outputTokens += out;
-  acc.thinkingTokens += thinking;
-  if (tps !== null && timedOut > 0) {
-    acc.tpsOutputSum += timedOut;
-    acc.tpsDurationSecSum += timedOut / tps;
-  }
-
-  const cost = estimateTurnCost(
-    {
-      host: row.host,
-      model: row.model,
-      completedAtMs: row.completed_at_ms,
-      totalInputTokens: totalIn,
-      uncachedInputTokens: uncachedIn,
-      cacheReadTokens: cacheRead,
-      cacheWriteTokens: cacheWrite,
-      outputTokens: out,
-      callCount: calls,
-      explicitCostUsd: row.explicit_cost_usd,
-      usageBuckets: sanitizeUsageBuckets(row.usage_buckets_json),
-      serviceTier: row.service_tier ?? null,
-    },
-    customRates
-  );
-  if (cost.priced && cost.costUsd !== null) {
-    acc.pricedTurnCount += 1;
-    acc.estimatedCostUsd += cost.costUsd;
-    acc.cacheSavingsUsd += cost.savingsUsd || 0;
-    // Keep the known part of a partially priced turn, but surface it in "N 次请求没有价格".
-    if (cost.partial) acc.unpricedTurnCount += 1;
-  } else {
-    acc.unpricedTurnCount += 1;
-  }
-}
-
-function addCachedRowToAccumulator(acc, row) {
-  const totalIn = Number(row.total_input_tokens) || 0;
-  const uncachedIn = Number(row.uncached_input_tokens) || 0;
-  const cacheRead = Number(row.cache_read_tokens) || 0;
-  const cacheWrite = Number(row.cache_write_tokens) || 0;
-  const out = Number(row.output_tokens) || 0;
-  const thinking = Number(row.thinking_tokens) || 0;
-  const calls = Math.max(1, Number(row.call_count) || 1);
-  const tps = typeof row.tps === 'number' && Number.isFinite(row.tps) && row.tps > 0 ? row.tps : null;
-  const timedOut = resolveTimedOutputTokens(row, out);
-
-  acc.turnCount += 1;
-  acc.callCount += calls;
-  acc.totalInputTokens += totalIn;
-  acc.uncachedInputTokens += uncachedIn;
-  acc.cacheReadTokens += cacheRead;
-  acc.cacheWriteTokens += cacheWrite;
-  acc.outputTokens += out;
-  acc.thinkingTokens += thinking;
-  if (tps !== null && timedOut > 0) {
-    acc.tpsOutputSum += timedOut;
-    acc.tpsDurationSecSum += timedOut / tps;
-  }
-
-  if (Number(row.cached_cost_priced) === 1) {
-    acc.pricedTurnCount += 1;
-    acc.estimatedCostUsd += Number(row.cached_cost_usd) || 0;
-    acc.cacheSavingsUsd += Number(row.cached_savings_usd) || 0;
-    if (Number(row.cached_cost_partial) === 1) acc.unpricedTurnCount += 1;
-  } else {
-    acc.unpricedTurnCount += 1;
-  }
-}
-
-function addRollupToAccumulator(acc, r) {
-  acc.turnCount += Number(r.turn_count) || 0;
-  acc.callCount += Number(r.call_count) || 0;
-  acc.totalInputTokens += Number(r.total_input_tokens) || 0;
-  acc.uncachedInputTokens += Number(r.uncached_input_tokens) || 0;
-  acc.cacheReadTokens += Number(r.cache_read_tokens) || 0;
-  acc.cacheWriteTokens += Number(r.cache_write_tokens) || 0;
-  acc.outputTokens += Number(r.output_tokens) || 0;
-  acc.thinkingTokens += Number(r.thinking_tokens) || 0;
-  acc.tpsOutputSum += Math.max(0, Number(r.tps_output_sum) || 0);
-  acc.tpsDurationSecSum += Math.max(0, Number(r.tps_duration_sec_sum) || 0);
-  acc.estimatedCostUsd += Math.max(0, Number(r.cost_usd_sum) || 0);
-  acc.cacheSavingsUsd += Math.max(0, Number(r.savings_usd_sum) || 0);
-  acc.pricedTurnCount += Number(r.priced_turn_count) || 0;
-  acc.unpricedTurnCount += Number(r.unpriced_turn_count) || 0;
-}
-
-function computeCachedCostFields(turnObj, customRates) {
-  const cost = estimateTurnCost(turnObj, customRates);
-  if (cost.priced && cost.costUsd !== null) {
-    return {
-      costUsd: cost.costUsd,
-      savingsUsd: cost.savingsUsd || 0,
-      priced: 1,
-      partial: cost.partial ? 1 : 0,
-    };
-  }
-  return { costUsd: 0, savingsUsd: 0, priced: 0, partial: 0 };
-}
-
-function finalizeAccumulator(acc) {
-  const totalTokens = acc.totalInputTokens + acc.outputTokens;
-  const cacheRatePct =
-    acc.totalInputTokens > 0
-      ? Number(Math.min(100, Math.max(0, (acc.cacheReadTokens / acc.totalInputTokens) * 100)).toFixed(1))
-      : null;
-  const avgTps =
-    acc.tpsOutputSum > 0 && acc.tpsDurationSecSum > 0
-      ? Number((acc.tpsOutputSum / acc.tpsDurationSecSum).toFixed(1))
-      : null;
-  const estimatedCostUsd =
-    acc.turnCount === 0
-      ? 0
-      : acc.pricedTurnCount > 0
-        ? Number(acc.estimatedCostUsd.toFixed(4))
-        : null;
-  const cacheSavingsUsd =
-    acc.turnCount === 0
-      ? 0
-      : acc.pricedTurnCount > 0
-        ? Number(acc.cacheSavingsUsd.toFixed(4))
-        : null;
-
-  return {
-    turnCount: Math.round(acc.turnCount),
-    callCount: Math.round(acc.callCount),
-    totalInputTokens: Math.round(acc.totalInputTokens),
-    uncachedInputTokens: Math.round(acc.uncachedInputTokens),
-    cacheReadTokens: Math.round(acc.cacheReadTokens),
-    cacheWriteTokens: Math.round(acc.cacheWriteTokens),
-    outputTokens: Math.round(acc.outputTokens),
-    thinkingTokens: Math.round(acc.thinkingTokens),
-    totalTokens: Math.round(totalTokens),
-    cacheRatePct,
-    avgTps,
-    estimatedCostUsd,
-    cacheSavingsUsd,
-    pricedTurnCount: Math.round(acc.pricedTurnCount),
-    unpricedTurnCount: Math.round(acc.unpricedTurnCount),
-  };
-}
-
-export function defaultDbPath() {
-  const envPath = normalizeFsPath(process.env.AI_TURN_METER_DB);
-  return (
-    envPath ||
-    join(homedir(), '.local', 'share', 'ai-turn-meter', 'meter.db')
-  );
-}
+export { INGEST_PARSER_REV, defaultDbPath };
 
 /**
  * SQLite-backed store for normalized per-turn metrics and per-session cumulative totals.
@@ -358,507 +76,7 @@ export class TurnStore {
       lastOperation: null,
     };
     this.db = new DatabaseSync(dbPath);
-    if (dbPath !== ':memory:') {
-      try { chmodSync(dirname(dbPath), 0o700); } catch {}
-      try { chmodSync(dbPath, 0o600); } catch {}
-      for (const suffix of ['-wal', '-shm']) {
-        try { chmodSync(`${dbPath}${suffix}`, 0o600); } catch {}
-      }
-      // Legacy migration backups (meter.db.pre-*.bak) hold the same turn data.
-      try {
-        for (const entry of readdirSync(dirname(dbPath))) {
-          if (entry.startsWith('meter.db') && (entry.endsWith('.bak') || entry.includes('.pre-'))) {
-            try { chmodSync(join(dirname(dbPath), entry), 0o600); } catch {}
-          }
-        }
-      } catch {}
-    }
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA temp_store = MEMORY;');
-    this.db.exec('PRAGMA cache_size = -32000;');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS turns (
-        turn_uid TEXT PRIMARY KEY,
-        tool TEXT NOT NULL,
-        host TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        turn_id TEXT NOT NULL,
-        model TEXT NOT NULL,
-        workspace_path TEXT,
-        workspace_hash TEXT,
-        started_at_ms INTEGER,
-        completed_at_ms INTEGER NOT NULL,
-        call_count INTEGER NOT NULL,
-        total_input_tokens INTEGER NOT NULL,
-        uncached_input_tokens INTEGER NOT NULL,
-        cache_read_tokens INTEGER NOT NULL,
-        cache_write_tokens INTEGER NOT NULL,
-        output_tokens INTEGER NOT NULL,
-        timed_output_tokens INTEGER,
-        thinking_tokens INTEGER,
-        cache_rate_pct REAL,
-        duration_ms INTEGER,
-        model_active_ms INTEGER,
-        ttft_ms INTEGER,
-        tps REAL,
-        tps_method TEXT NOT NULL,
-        reply_preview TEXT,
-        explicit_cost_usd REAL,
-        usage_buckets_json TEXT,
-        service_tier TEXT,
-        cached_cost_usd REAL NOT NULL DEFAULT 0,
-        cached_savings_usd REAL NOT NULL DEFAULT 0,
-        cached_cost_priced INTEGER NOT NULL DEFAULT 0,
-        cached_cost_partial INTEGER NOT NULL DEFAULT 0,
-        cached_pricing_sig TEXT NOT NULL DEFAULT '',
-        local_day TEXT NOT NULL DEFAULT '',
-        account_id TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_turns_completed ON turns(completed_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_completed ON turns(tool, completed_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_host_completed ON turns(tool, host, completed_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(tool, session_id);
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_session_completed ON turns(tool, session_id, completed_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_workspace ON turns(workspace_path, completed_at_ms DESC);
-
-      CREATE TABLE IF NOT EXISTS ingested_files (
-        file_path TEXT PRIMARY KEY,
-        mtime_ms REAL NOT NULL,
-        size_bytes INTEGER
-      );
-
-      -- Successor of ingested_files. Older daemons keep writing ingested_files without knowing
-      -- parser revisions (and would mark files "done" after parsing them without usage buckets),
-      -- so this version tracks its own state in a table they never touch.
-      CREATE TABLE IF NOT EXISTS ingest_state (
-        file_path TEXT PRIMARY KEY,
-        mtime_ms REAL NOT NULL,
-        size_bytes INTEGER,
-        parser_rev INTEGER NOT NULL
-      );
-
-      -- Which session file first contained each API call (message.id|requestId). Resumed or
-      -- forked Claude Code sessions copy earlier calls into a new file; only the owner counts them.
-      CREATE TABLE IF NOT EXISTS call_owner (
-        call_key TEXT PRIMARY KEY,
-        file_path TEXT NOT NULL
-      );
-
-      -- Which session file produced each turn, so re-parsing a file replaces exactly the turns it
-      -- produced before (including ones a newer parser no longer emits) and nothing else.
-      CREATE TABLE IF NOT EXISTS turn_source (
-        turn_uid TEXT PRIMARY KEY,
-        file_path TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_turn_source_file ON turn_source(file_path);
-
-      CREATE TABLE IF NOT EXISTS codex_lineage (
-        session_id TEXT PRIMARY KEY,
-        parent_id TEXT NOT NULL
-      );
-
-      -- Codex records one ownership key per token event (tens of thousands of rows), so it keeps them
-      -- apart from call_owner and stores a small file id instead of repeating the full path per row.
-      CREATE TABLE IF NOT EXISTS ingest_file (
-        id INTEGER PRIMARY KEY,
-        path TEXT NOT NULL UNIQUE
-      );
-      CREATE TABLE IF NOT EXISTS codex_call_owner (
-        call_key TEXT PRIMARY KEY,
-        file_id INTEGER NOT NULL
-      ) WITHOUT ROWID;
-
-      CREATE TABLE IF NOT EXISTS sync_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS fingerprint_runs (
-        id TEXT PRIMARY KEY,
-        created_at_ms INTEGER NOT NULL,
-        target_type TEXT NOT NULL,
-        target_name TEXT NOT NULL,
-        tool TEXT,
-        requested_model TEXT,
-        response_model TEXT,
-        mode TEXT NOT NULL,
-        verdict TEXT NOT NULL,
-        score INTEGER,
-        js_distance REAL,
-        summary TEXT,
-        details_json TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_fp_runs_created ON fingerprint_runs(created_at_ms DESC);
-
-      CREATE TABLE IF NOT EXISTS quota_snapshots (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        tool TEXT NOT NULL,
-        account_key TEXT NOT NULL DEFAULT '',
-        window_id TEXT NOT NULL,
-        window_title TEXT NOT NULL DEFAULT '',
-        window_kind TEXT,
-        remaining_pct REAL NOT NULL,
-        pace_pct REAL,
-        window_seconds INTEGER,
-        reset_at_ms INTEGER,
-        captured_at_ms INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_quota_snap_lookup
-        ON quota_snapshots(tool, account_key, window_id, captured_at_ms DESC);
-
-      CREATE TABLE IF NOT EXISTS account_quotas (
-        tool TEXT NOT NULL,
-        account_key TEXT NOT NULL,
-        account_email TEXT,
-        label TEXT,
-        plan_title TEXT,
-        snapshot_json TEXT NOT NULL,
-        last_seen_at_ms INTEGER NOT NULL,
-        PRIMARY KEY (tool, account_key)
-      );
-    `);
-
-    this.db.exec('DROP TABLE IF EXISTS fingerprint_baselines;');
-
-    const verRow = this.db.prepare('PRAGMA user_version').get();
-    const schemaVer = Number(verRow?.user_version || 0);
-    if (schemaVer < 1) {
-      try {
-        this.db.exec('ALTER TABLE turns ADD COLUMN reply_preview TEXT;');
-      } catch {
-        // Column already exists on initialized databases
-      }
-      try {
-        this.db.exec('ALTER TABLE turns ADD COLUMN explicit_cost_usd REAL;');
-      } catch {
-        // Column already exists on initialized databases
-      }
-      this.db.exec('PRAGMA user_version = 1;');
-    }
-
-    if (schemaVer < 2) {
-      const staleSessions = this.db
-        .prepare(
-          `SELECT DISTINCT session_id FROM turns
-           WHERE tool = 'antigravity'
-             AND (model = 'unknown' OR (tps IS NOT NULL AND tps_method = 'unavailable'))`
-        )
-        .all();
-      if (staleSessions.length > 0) {
-        const delIngested = this.db.prepare(`DELETE FROM ingested_files WHERE file_path LIKE ?`);
-        const delIngestState = this.db.prepare(`DELETE FROM ingest_state WHERE file_path LIKE ?`);
-        for (const row of staleSessions) {
-          if (typeof row.session_id === 'string' && row.session_id.trim()) {
-            const pattern = `%/${row.session_id}/.system_generated/logs/transcript.jsonl`;
-            delIngested.run(pattern);
-            delIngestState.run(pattern);
-          }
-        }
-      }
-      this.db.exec('PRAGMA user_version = 2;');
-    }
-
-    if (schemaVer < 3) {
-      // Clear ingested_files so previously skipped open turns (Antigravity subagents, Codex, CodeBuddy CLI)
-      // and historical CodeBuddy IDE fallback timestamps are re-scanned with current parsers.
-      this.db.exec('DELETE FROM ingested_files;');
-      this.db.exec('DELETE FROM ingest_state;');
-
-      // Remove stale mid-turn cursor-cloud partial snapshots that overlap completed local cursor-ide turns.
-      const overlapCloudRows = this.db
-        .prepare(
-          `SELECT c.turn_uid, c.session_id, c.completed_at_ms, c.total_input_tokens, c.output_tokens
-           FROM turns c
-           WHERE c.tool = 'cursor' AND c.host = 'cursor-cloud'
-             AND EXISTS (
-               SELECT 1 FROM turns h
-               WHERE h.tool = 'cursor' AND h.host != 'cursor-cloud' AND h.session_id = c.session_id
-             )`
-        )
-        .all();
-      if (overlapCloudRows.length > 0) {
-        const hooksBySessionStmt = this.db.prepare(
-          `SELECT started_at_ms, completed_at_ms, total_input_tokens, output_tokens
-           FROM turns
-           WHERE tool = 'cursor' AND host != 'cursor-cloud' AND session_id = ?`
-        );
-        const delCloudStmt = this.db.prepare(`DELETE FROM turns WHERE turn_uid = ?`);
-        for (const cr of overlapCloudRows) {
-          const hooks = hooksBySessionStmt.all(cr.session_id);
-          const crMs = Number(cr.completed_at_ms) || 0;
-          const crIn = Number(cr.total_input_tokens) || 0;
-          const crOut = Number(cr.output_tokens) || 0;
-          const isDup = hooks.some((h) => {
-            const hStart = Number(h.started_at_ms) || 0;
-            const hEnd = Number(h.completed_at_ms) || 0;
-            const hIn = Number(h.total_input_tokens) || 0;
-            const hOut = Number(h.output_tokens) || 0;
-            const closeInTime = Math.abs(hEnd - crMs) <= 6 * 3600_000;
-            const inputMatch = closeInTime && crIn > 0 && crIn === hIn;
-            const outputMatch = Math.abs(hEnd - crMs) <= 20_000 && crOut > 0 && crOut === hOut;
-            const midTurnWindowMatch =
-              hStart > 0 && crMs >= hStart - 60_000 && crMs <= hEnd + 20_000 && crIn <= hIn;
-            return inputMatch || outputMatch || midTurnWindowMatch;
-          });
-          if (isDup) {
-            delCloudStmt.run(cr.turn_uid);
-          }
-        }
-      }
-      this.db.exec('PRAGMA user_version = 3;');
-    }
-
-    if (schemaVer < 4) {
-      try {
-        this.db.exec('ALTER TABLE turns ADD COLUMN usage_buckets_json TEXT;');
-      } catch {
-        // Column already exists on initialized databases
-      }
-      // Clear ingested_files so historical Codex, Claude Code, Antigravity, and CodeBuddy CLI
-      // sessions are re-scanned once to populate per-call usage_buckets_json.
-      this.db.exec('DELETE FROM ingested_files;');
-      this.db.exec('DELETE FROM ingest_state;');
-      this.db.exec('PRAGMA user_version = 4;');
-    }
-
-    const turnCols = new Set(this.db.prepare('PRAGMA table_info(turns)').all().map((c) => c.name));
-    const rollupColumns = [
-      ['cached_cost_usd', 'ALTER TABLE turns ADD COLUMN cached_cost_usd REAL NOT NULL DEFAULT 0;'],
-      ['cached_savings_usd', 'ALTER TABLE turns ADD COLUMN cached_savings_usd REAL NOT NULL DEFAULT 0;'],
-      ['cached_cost_priced', 'ALTER TABLE turns ADD COLUMN cached_cost_priced INTEGER NOT NULL DEFAULT 0;'],
-      ['cached_cost_partial', 'ALTER TABLE turns ADD COLUMN cached_cost_partial INTEGER NOT NULL DEFAULT 0;'],
-      ['cached_pricing_sig', "ALTER TABLE turns ADD COLUMN cached_pricing_sig TEXT NOT NULL DEFAULT '';"],
-      ['local_day', "ALTER TABLE turns ADD COLUMN local_day TEXT NOT NULL DEFAULT '';"],
-      ['service_tier', 'ALTER TABLE turns ADD COLUMN service_tier TEXT;'],
-      ['timed_output_tokens', 'ALTER TABLE turns ADD COLUMN timed_output_tokens INTEGER;'],
-      ['account_id', 'ALTER TABLE turns ADD COLUMN account_id TEXT;'],
-    ];
-    for (const [colName, sql] of rollupColumns) {
-      if (!turnCols.has(colName)) {
-        try {
-          this.db.exec(sql);
-        } catch {
-          // Column already exists on initialized databases
-        }
-      }
-    }
-
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_account
-        ON turns(tool, account_id, completed_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_host_excl_cloud_completed
-        ON turns(tool, completed_at_ms DESC)
-        WHERE host != 'cursor-cloud';
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_workspace_completed
-        ON turns(tool, workspace_path, completed_at_ms DESC)
-        WHERE host != 'cursor-cloud' AND workspace_path IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_turns_tool_wshash_completed
-        ON turns(tool, workspace_hash, completed_at_ms DESC)
-        WHERE host != 'cursor-cloud' AND workspace_hash IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_turns_unmaterialized
-        ON turns(turn_uid)
-        WHERE local_day = '';
-
-      CREATE TABLE IF NOT EXISTS daily_rollup (
-        local_day TEXT NOT NULL,
-        tool TEXT NOT NULL,
-        model TEXT NOT NULL,
-        workspace_path TEXT NOT NULL,
-        turn_count INTEGER NOT NULL DEFAULT 0,
-        call_count INTEGER NOT NULL DEFAULT 0,
-        total_input_tokens INTEGER NOT NULL DEFAULT 0,
-        uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
-        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        thinking_tokens INTEGER NOT NULL DEFAULT 0,
-        tps_output_sum REAL NOT NULL DEFAULT 0,
-        tps_duration_sec_sum REAL NOT NULL DEFAULT 0,
-        cost_usd_sum REAL NOT NULL DEFAULT 0,
-        savings_usd_sum REAL NOT NULL DEFAULT 0,
-        priced_turn_count INTEGER NOT NULL DEFAULT 0,
-        unpriced_turn_count INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (local_day, tool, model, workspace_path)
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS idx_daily_rollup_tool_day
-        ON daily_rollup(tool, local_day);
-
-      DROP TRIGGER IF EXISTS tr_turns_rollup_ai;
-      CREATE TRIGGER tr_turns_rollup_ai
-      AFTER INSERT ON turns
-      WHEN NEW.local_day != ''
-      BEGIN
-        INSERT INTO daily_rollup (
-          local_day, tool, model, workspace_path,
-          turn_count, call_count, total_input_tokens, uncached_input_tokens,
-          cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
-          tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
-          priced_turn_count, unpriced_turn_count
-        ) VALUES (
-          NEW.local_day,
-          NEW.tool,
-          COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown'),
-          COALESCE(TRIM(NEW.workspace_path), ''),
-          1,
-          MAX(1, COALESCE(NEW.call_count, 1)),
-          COALESCE(NEW.total_input_tokens, 0),
-          COALESCE(NEW.uncached_input_tokens, 0),
-          COALESCE(NEW.cache_read_tokens, 0),
-          COALESCE(NEW.cache_write_tokens, 0),
-          COALESCE(NEW.output_tokens, 0),
-          COALESCE(NEW.thinking_tokens, 0),
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) ELSE 0.0 END,
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) / NEW.tps ELSE 0.0 END,
-          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_cost_usd, 0.0) ELSE 0.0 END,
-          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_savings_usd, 0.0) ELSE 0.0 END,
-          CASE WHEN NEW.cached_cost_priced = 1 THEN 1 ELSE 0 END,
-          CASE WHEN NEW.cached_cost_priced = 0 OR NEW.cached_cost_partial = 1 THEN 1 ELSE 0 END
-        )
-        ON CONFLICT(local_day, tool, model, workspace_path) DO UPDATE SET
-          turn_count = daily_rollup.turn_count + excluded.turn_count,
-          call_count = daily_rollup.call_count + excluded.call_count,
-          total_input_tokens = daily_rollup.total_input_tokens + excluded.total_input_tokens,
-          uncached_input_tokens = daily_rollup.uncached_input_tokens + excluded.uncached_input_tokens,
-          cache_read_tokens = daily_rollup.cache_read_tokens + excluded.cache_read_tokens,
-          cache_write_tokens = daily_rollup.cache_write_tokens + excluded.cache_write_tokens,
-          output_tokens = daily_rollup.output_tokens + excluded.output_tokens,
-          thinking_tokens = daily_rollup.thinking_tokens + excluded.thinking_tokens,
-          tps_output_sum = daily_rollup.tps_output_sum + excluded.tps_output_sum,
-          tps_duration_sec_sum = daily_rollup.tps_duration_sec_sum + excluded.tps_duration_sec_sum,
-          cost_usd_sum = daily_rollup.cost_usd_sum + excluded.cost_usd_sum,
-          savings_usd_sum = daily_rollup.savings_usd_sum + excluded.savings_usd_sum,
-          priced_turn_count = daily_rollup.priced_turn_count + excluded.priced_turn_count,
-          unpriced_turn_count = daily_rollup.unpriced_turn_count + excluded.unpriced_turn_count;
-      END;
-
-      DROP TRIGGER IF EXISTS tr_turns_rollup_ad;
-      CREATE TRIGGER tr_turns_rollup_ad
-      AFTER DELETE ON turns
-      WHEN OLD.local_day != ''
-      BEGIN
-        UPDATE daily_rollup SET
-          turn_count = turn_count - 1,
-          call_count = call_count - MAX(1, COALESCE(OLD.call_count, 1)),
-          total_input_tokens = total_input_tokens - COALESCE(OLD.total_input_tokens, 0),
-          uncached_input_tokens = uncached_input_tokens - COALESCE(OLD.uncached_input_tokens, 0),
-          cache_read_tokens = cache_read_tokens - COALESCE(OLD.cache_read_tokens, 0),
-          cache_write_tokens = cache_write_tokens - COALESCE(OLD.cache_write_tokens, 0),
-          output_tokens = output_tokens - COALESCE(OLD.output_tokens, 0),
-          thinking_tokens = thinking_tokens - COALESCE(OLD.thinking_tokens, 0),
-          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) ELSE 0.0 END),
-          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) / OLD.tps ELSE 0.0 END),
-          cost_usd_sum = cost_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_cost_usd, 0.0) ELSE 0.0 END),
-          savings_usd_sum = savings_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_savings_usd, 0.0) ELSE 0.0 END),
-          priced_turn_count = priced_turn_count - (CASE WHEN OLD.cached_cost_priced = 1 THEN 1 ELSE 0 END),
-          unpriced_turn_count = unpriced_turn_count - (CASE WHEN OLD.cached_cost_priced = 0 OR OLD.cached_cost_partial = 1 THEN 1 ELSE 0 END)
-        WHERE local_day = OLD.local_day
-          AND tool = OLD.tool
-          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
-          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '');
-        DELETE FROM daily_rollup
-        WHERE local_day = OLD.local_day
-          AND tool = OLD.tool
-          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
-          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '')
-          AND turn_count <= 0;
-      END;
-
-      DROP TRIGGER IF EXISTS tr_turns_rollup_au_old;
-      DROP TRIGGER IF EXISTS tr_turns_rollup_au_new;
-      DROP TRIGGER IF EXISTS tr_turns_rollup_au;
-
-      CREATE TRIGGER tr_turns_rollup_au
-      AFTER UPDATE OF
-        tool, model, workspace_path, call_count, total_input_tokens, uncached_input_tokens,
-        cache_read_tokens, cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
-        cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial, local_day
-      ON turns
-      BEGIN
-        UPDATE daily_rollup SET
-          turn_count = turn_count - 1,
-          call_count = call_count - MAX(1, COALESCE(OLD.call_count, 1)),
-          total_input_tokens = total_input_tokens - COALESCE(OLD.total_input_tokens, 0),
-          uncached_input_tokens = uncached_input_tokens - COALESCE(OLD.uncached_input_tokens, 0),
-          cache_read_tokens = cache_read_tokens - COALESCE(OLD.cache_read_tokens, 0),
-          cache_write_tokens = cache_write_tokens - COALESCE(OLD.cache_write_tokens, 0),
-          output_tokens = output_tokens - COALESCE(OLD.output_tokens, 0),
-          thinking_tokens = thinking_tokens - COALESCE(OLD.thinking_tokens, 0),
-          tps_output_sum = tps_output_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) ELSE 0.0 END),
-          tps_duration_sec_sum = tps_duration_sec_sum - (CASE WHEN OLD.tps IS NOT NULL AND OLD.tps > 0 AND COALESCE(OLD.timed_output_tokens, OLD.output_tokens) > 0 THEN CAST(COALESCE(OLD.timed_output_tokens, OLD.output_tokens) AS REAL) / OLD.tps ELSE 0.0 END),
-          cost_usd_sum = cost_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_cost_usd, 0.0) ELSE 0.0 END),
-          savings_usd_sum = savings_usd_sum - (CASE WHEN OLD.cached_cost_priced = 1 THEN COALESCE(OLD.cached_savings_usd, 0.0) ELSE 0.0 END),
-          priced_turn_count = priced_turn_count - (CASE WHEN OLD.cached_cost_priced = 1 THEN 1 ELSE 0 END),
-          unpriced_turn_count = unpriced_turn_count - (CASE WHEN OLD.cached_cost_priced = 0 OR OLD.cached_cost_partial = 1 THEN 1 ELSE 0 END)
-        WHERE OLD.local_day != ''
-          AND local_day = OLD.local_day
-          AND tool = OLD.tool
-          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
-          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '');
-        DELETE FROM daily_rollup
-        WHERE OLD.local_day != ''
-          AND local_day = OLD.local_day
-          AND tool = OLD.tool
-          AND model = COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown')
-          AND workspace_path = COALESCE(TRIM(OLD.workspace_path), '')
-          AND turn_count <= 0;
-        INSERT INTO daily_rollup (
-          local_day, tool, model, workspace_path,
-          turn_count, call_count, total_input_tokens, uncached_input_tokens,
-          cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
-          tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
-          priced_turn_count, unpriced_turn_count
-        )
-        SELECT
-          NEW.local_day,
-          NEW.tool,
-          COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown'),
-          COALESCE(TRIM(NEW.workspace_path), ''),
-          1,
-          MAX(1, COALESCE(NEW.call_count, 1)),
-          COALESCE(NEW.total_input_tokens, 0),
-          COALESCE(NEW.uncached_input_tokens, 0),
-          COALESCE(NEW.cache_read_tokens, 0),
-          COALESCE(NEW.cache_write_tokens, 0),
-          COALESCE(NEW.output_tokens, 0),
-          COALESCE(NEW.thinking_tokens, 0),
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) ELSE 0.0 END,
-          CASE WHEN NEW.tps IS NOT NULL AND NEW.tps > 0 AND COALESCE(NEW.timed_output_tokens, NEW.output_tokens) > 0 THEN CAST(COALESCE(NEW.timed_output_tokens, NEW.output_tokens) AS REAL) / NEW.tps ELSE 0.0 END,
-          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_cost_usd, 0.0) ELSE 0.0 END,
-          CASE WHEN NEW.cached_cost_priced = 1 THEN COALESCE(NEW.cached_savings_usd, 0.0) ELSE 0.0 END,
-          CASE WHEN NEW.cached_cost_priced = 1 THEN 1 ELSE 0 END,
-          CASE WHEN NEW.cached_cost_priced = 0 OR NEW.cached_cost_partial = 1 THEN 1 ELSE 0 END
-        FROM (SELECT 1)
-        WHERE NEW.local_day != ''
-        ON CONFLICT(local_day, tool, model, workspace_path) DO UPDATE SET
-          turn_count = daily_rollup.turn_count + excluded.turn_count,
-          call_count = daily_rollup.call_count + excluded.call_count,
-          total_input_tokens = daily_rollup.total_input_tokens + excluded.total_input_tokens,
-          uncached_input_tokens = daily_rollup.uncached_input_tokens + excluded.uncached_input_tokens,
-          cache_read_tokens = daily_rollup.cache_read_tokens + excluded.cache_read_tokens,
-          cache_write_tokens = daily_rollup.cache_write_tokens + excluded.cache_write_tokens,
-          output_tokens = daily_rollup.output_tokens + excluded.output_tokens,
-          thinking_tokens = daily_rollup.thinking_tokens + excluded.thinking_tokens,
-          tps_output_sum = daily_rollup.tps_output_sum + excluded.tps_output_sum,
-          tps_duration_sec_sum = daily_rollup.tps_duration_sec_sum + excluded.tps_duration_sec_sum,
-          cost_usd_sum = daily_rollup.cost_usd_sum + excluded.cost_usd_sum,
-          savings_usd_sum = daily_rollup.savings_usd_sum + excluded.savings_usd_sum,
-          priced_turn_count = daily_rollup.priced_turn_count + excluded.priced_turn_count,
-          unpriced_turn_count = daily_rollup.unpriced_turn_count + excluded.unpriced_turn_count;
-      END;
-    `);
-
-    // Purge any legacy third-party gateway proxy turns (e.g. workbuddy/claude-opus-5.5) recorded under Codex.
-    const codexModels = this.db.prepare(`SELECT DISTINCT model FROM turns WHERE tool = 'codex'`).all();
-    const staleCodexModels = codexModels.map((r) => r.model).filter((m) => !isCodexOpenAiModel(m));
-    if (staleCodexModels.length > 0) {
-      const delStmt = this.db.prepare(`DELETE FROM turns WHERE tool = 'codex' AND model = ?`);
-      for (const m of staleCodexModels) {
-        delStmt.run(m);
-      }
-    }
+    initStoreSchema(this.db, dbPath);
 
     this.writeGeneration = 0;
     this._usageBaseCache = new Map();
@@ -868,6 +86,7 @@ export class TurnStore {
     this._stateCache = new Map();
     this._recentTurnsCache = new Map();
     this._turnsByUidCache = new Map();
+    this._accountQuotaSigCache = new Map();
     this._lastQuotaPruneMs = 0;
 
     this.upsertStmt = this.db.prepare(`
@@ -1033,6 +252,34 @@ export class TurnStore {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `);
 
+    this.quotaSnapLatestStmt = this.db.prepare(
+      `SELECT remaining_pct, reset_at_ms, captured_at_ms
+       FROM quota_snapshots
+       WHERE tool = ? AND account_key = ? AND window_id = ?
+       ORDER BY captured_at_ms DESC LIMIT 1`
+    );
+    this.quotaSnapInsertStmt = this.db.prepare(
+      `INSERT INTO quota_snapshots (
+        tool, account_key, window_id, window_title, window_kind,
+        remaining_pct, pace_pct, window_seconds, reset_at_ms, captured_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.quotaSnapPruneStmt = this.db.prepare(`DELETE FROM quota_snapshots WHERE captured_at_ms < ?`);
+    this.accountQuotaGetStmt = this.db.prepare(
+      `SELECT label FROM account_quotas WHERE tool = ? AND account_key = ?`
+    );
+    this.accountQuotaUpsertStmt = this.db.prepare(
+      `INSERT INTO account_quotas (
+        tool, account_key, account_email, label, plan_title, snapshot_json, last_seen_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tool, account_key) DO UPDATE SET
+        account_email = COALESCE(excluded.account_email, account_quotas.account_email),
+        label = COALESCE(excluded.label, account_quotas.label),
+        plan_title = COALESCE(excluded.plan_title, account_quotas.plan_title),
+        snapshot_json = excluded.snapshot_json,
+        last_seen_at_ms = excluded.last_seen_at_ms`
+    );
+
     this._materializedPricingSig = this.getMeta('rollup_pricing_sig') || null;
     this._materializedTzSig = this.getMeta('rollup_tz_sig') || null;
     if (!this._materializedPricingSig && !this.db.prepare('SELECT 1 FROM turns LIMIT 1').get()) {
@@ -1040,6 +287,7 @@ export class TurnStore {
       const tzSig = currentTzSig();
       this.setMeta('rollup_pricing_sig', pSig);
       this.setMeta('rollup_tz_sig', tzSig);
+      this.setMeta('rollup_schema_rev', ROLLUP_SCHEMA_REV);
       this._materializedPricingSig = pSig;
       this._materializedTzSig = tzSig;
     }
@@ -1228,6 +476,20 @@ export class TurnStore {
     if (!sigChanged && !hasUnmat && !startupRebuild) {
       return { didWork: false, rowsProcessed: 0 };
     }
+    if (!sigChanged && !hasUnmat && startupRebuild) {
+      if (this.getMeta('rollup_schema_rev') === ROLLUP_SCHEMA_REV) {
+        const turnsCount = Number(
+          this.db.prepare("SELECT COUNT(*) AS n FROM turns WHERE local_day != ''").get()?.n || 0
+        );
+        const rollupCount = Number(
+          this.db.prepare('SELECT COALESCE(SUM(turn_count), 0) AS n FROM daily_rollup').get()?.n || 0
+        );
+        if (turnsCount === rollupCount) {
+          this._rollupStartupRebuildDone = true;
+          return { didWork: false, rowsProcessed: 0 };
+        }
+      }
+    }
 
     const effectiveCustomRates =
       customRates !== undefined
@@ -1240,6 +502,7 @@ export class TurnStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (sigChanged) {
+        this.db.exec('DROP TRIGGER IF EXISTS tr_turns_rollup_au;');
         this.db.exec('DELETE FROM daily_rollup;');
         const rows = this.db
           .prepare(
@@ -1361,6 +624,10 @@ export class TurnStore {
           WHERE local_day != ''
           GROUP BY local_day, tool, model_key, workspace_key
         `);
+        if (sigChanged) {
+          this.db.exec(ROLLUP_AU_TRIGGER_SQL);
+        }
+        this.setMeta('rollup_schema_rev', ROLLUP_SCHEMA_REV);
       }
       this._rollupStartupRebuildDone = true;
       this.db.exec('COMMIT');
@@ -2072,7 +1339,7 @@ export class TurnStore {
   }
 
   getLatestByTool() {
-    const tools = ['codex', 'claude', 'antigravity', 'cursor', 'codebuddy', 'devin'];
+    const tools = CARD_TOOL_KEYS;
     const rawByTool = new Map();
     const rowsToEnrich = [];
     for (const tool of tools) {
@@ -2092,8 +1359,9 @@ export class TurnStore {
 
   /** Cheap budget usage from the trigger-maintained daily_rollup (no full usage scan). */
   getCostBudgetUsage({ nowMs = Date.now() } = {}) {
+    this.ensureRollupsReady();
     const todayKey = toLocalDateKey(nowMs);
-    const weekStartKey = toLocalDateKey(startOfLocalDayMs(nowMs) - 6 * 86_400_000);
+    const weekStartKey = toLocalDateKey(shiftLocalDayStartMs(nowMs, -6));
     const nowD = new Date(nowMs);
     const monthStartKey = toLocalDateKey(new Date(nowD.getFullYear(), nowD.getMonth(), 1).getTime());
     const minKey = weekStartKey < monthStartKey ? weekStartKey : monthStartKey;
@@ -2144,8 +1412,9 @@ export class TurnStore {
    * Queried from turns because daily_rollup has no host column.
    */
   getHostUsageBudget({ host = 'claude-magpie', nowMs = Date.now() } = {}) {
+    this.ensureRollupsReady();
     const todayStartMs = startOfLocalDayMs(nowMs);
-    const weekStartMs = todayStartMs - 6 * 86_400_000;
+    const weekStartMs = shiftLocalDayStartMs(nowMs, -6);
     const costExpr =
       'COALESCE(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd END, explicit_cost_usd, 0)';
     const row = this.db
@@ -3883,7 +3152,7 @@ export class TurnStore {
       .sort((a, b) => (b.stats.estimatedCostUsd ?? -1) - (a.stats.estimatedCostUsd ?? -1) || b.stats.totalTokens - a.stats.totalTokens)[0];
 
     // Also provide recent 90 days of active dates for Day Card navigation
-    const since90Ms = nowMs - 90 * 86_400_000;
+    const since90Ms = shiftLocalDayStartMs(nowMs, -90);
     const since90DayKey = toLocalDateKey(since90Ms);
     const histRollups = tool
       ? this.db
@@ -4131,173 +3400,121 @@ export class TurnStore {
 
   recordQuotaSnapshots(entries, nowMs = Date.now()) {
     if (!Array.isArray(entries) || entries.length === 0) return 0;
-    const latestStmt = this.db.prepare(
-      `SELECT remaining_pct, reset_at_ms, captured_at_ms
-       FROM quota_snapshots
-       WHERE tool = ? AND account_key = ? AND window_id = ?
-       ORDER BY captured_at_ms DESC LIMIT 1`
-    );
-    const insertStmt = this.db.prepare(
-      `INSERT INTO quota_snapshots (
-        tool, account_key, window_id, window_title, window_kind,
-        remaining_pct, pace_pct, window_seconds, reset_at_ms, captured_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    let inserted = 0;
     const MIN_INTERVAL_MS = 15 * 60_000;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      for (const e of entries) {
-        if (!e || !e.tool || !e.windowId || typeof e.remainingPct !== 'number' || !Number.isFinite(e.remainingPct)) {
+    const toInsert = [];
+    const latestInBatch = new Map();
+    const roundedNowMs = Math.round(nowMs);
+
+    for (const e of entries) {
+      if (!e || !e.tool || !e.windowId || typeof e.remainingPct !== 'number' || !Number.isFinite(e.remainingPct)) {
+        continue;
+      }
+      const tool = String(e.tool);
+      const accountKey = String(e.accountKey || 'default');
+      const windowId = String(e.windowId);
+      const resetAtMs = typeof e.resetAtMs === 'number' && Number.isFinite(e.resetAtMs) ? Math.round(e.resetAtMs) : null;
+      const batchKey = `${tool}\0${accountKey}\0${windowId}`;
+      const latest = latestInBatch.has(batchKey)
+        ? latestInBatch.get(batchKey)
+        : this.quotaSnapLatestStmt.get(tool, accountKey, windowId);
+      if (latest) {
+        const sameReset = (latest.reset_at_ms ?? null) === resetAtMs;
+        const pctDiff = Math.abs(Number(latest.remaining_pct) - e.remainingPct);
+        if (sameReset && pctDiff < 1.0 && nowMs - Number(latest.captured_at_ms) < MIN_INTERVAL_MS) {
           continue;
         }
-        const tool = String(e.tool);
-        const accountKey = String(e.accountKey || 'default');
-        const windowId = String(e.windowId);
-        const resetAtMs = typeof e.resetAtMs === 'number' && Number.isFinite(e.resetAtMs) ? Math.round(e.resetAtMs) : null;
-        const latest = latestStmt.get(tool, accountKey, windowId);
-        if (latest) {
-          const sameReset = (latest.reset_at_ms ?? null) === resetAtMs;
-          const pctDiff = Math.abs(Number(latest.remaining_pct) - e.remainingPct);
-          if (sameReset && pctDiff < 1.0 && nowMs - Number(latest.captured_at_ms) < MIN_INTERVAL_MS) {
-            continue;
-          }
-        }
-        insertStmt.run(
-          tool,
-          accountKey,
-          windowId,
-          String(e.windowTitle || windowId),
-          e.windowKind ? String(e.windowKind) : null,
-          Number(e.remainingPct.toFixed(2)),
-          typeof e.pacePct === 'number' && Number.isFinite(e.pacePct) ? Number(e.pacePct.toFixed(2)) : null,
-          typeof e.windowSeconds === 'number' && e.windowSeconds > 0 ? Math.round(e.windowSeconds) : null,
-          resetAtMs,
-          Math.round(nowMs)
-        );
-        inserted += 1;
       }
-      if (nowMs - this._lastQuotaPruneMs >= 3600_000) {
+      const row = {
+        tool,
+        accountKey,
+        windowId,
+        windowTitle: String(e.windowTitle || windowId),
+        windowKind: e.windowKind ? String(e.windowKind) : null,
+        remainingPct: Number(e.remainingPct.toFixed(2)),
+        pacePct: typeof e.pacePct === 'number' && Number.isFinite(e.pacePct) ? Number(e.pacePct.toFixed(2)) : null,
+        windowSeconds: typeof e.windowSeconds === 'number' && e.windowSeconds > 0 ? Math.round(e.windowSeconds) : null,
+        resetAtMs,
+      };
+      toInsert.push(row);
+      latestInBatch.set(batchKey, {
+        remaining_pct: row.remainingPct,
+        reset_at_ms: row.resetAtMs,
+        captured_at_ms: roundedNowMs,
+      });
+    }
+
+    const needsPrune = nowMs - this._lastQuotaPruneMs >= 3600_000;
+    if (toInsert.length === 0 && !needsPrune) return 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of toInsert) {
+        this.quotaSnapInsertStmt.run(
+          row.tool,
+          row.accountKey,
+          row.windowId,
+          row.windowTitle,
+          row.windowKind,
+          row.remainingPct,
+          row.pacePct,
+          row.windowSeconds,
+          row.resetAtMs,
+          roundedNowMs
+        );
+      }
+      if (needsPrune) {
         this._lastQuotaPruneMs = nowMs;
-        this.db.prepare(`DELETE FROM quota_snapshots WHERE captured_at_ms < ?`).run(Math.round(nowMs - 90 * 86_400_000));
+        this.quotaSnapPruneStmt.run(Math.round(nowMs - 90 * 86_400_000));
       }
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
-    return inserted;
+    return toInsert.length;
   }
 
-  getQuotaHistory({ tool, accountKey = null, windowId = null, hours = 168, limit = 1500, nowMs = Date.now() } = {}) {
-    if (!tool) return { tool: null, accountKey: null, hours, series: [], cycles: [] };
-    const safeHours = Math.min(24 * 90, Math.max(1, Number(hours) || 168));
-    const safeLimit = Math.min(5000, Math.max(10, Math.trunc(Number(limit) || 1500)));
-    const sinceMs = Math.round(nowMs - safeHours * 3600_000);
-    const clauses = ['tool = ?', 'captured_at_ms >= ?'];
-    const params = [String(tool), sinceMs];
-    if (accountKey) {
-      clauses.push('account_key = ?');
-      params.push(String(accountKey));
-    }
-    if (windowId) {
-      clauses.push('window_id = ?');
-      params.push(String(windowId));
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT account_key, window_id, window_title, window_kind, remaining_pct, pace_pct,
-                window_seconds, reset_at_ms, captured_at_ms
-         FROM quota_snapshots
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY captured_at_ms ASC
-         LIMIT ?`
-      )
-      .all(...params, safeLimit);
-
-    const seriesMap = new Map();
-    const cycleMap = new Map();
-    for (const r of rows) {
-      const sKey = `${r.account_key}\0${r.window_id}`;
-      if (!seriesMap.has(sKey)) {
-        seriesMap.set(sKey, {
-          accountKey: r.account_key,
-          windowId: r.window_id,
-          windowTitle: r.window_title || r.window_id,
-          windowKind: r.window_kind || null,
-          windowSeconds: r.window_seconds ?? null,
-          points: [],
-        });
-      }
-      seriesMap.get(sKey).points.push({
-        capturedAtMs: r.captured_at_ms,
-        remainingPct: r.remaining_pct,
-        pacePct: r.pace_pct ?? null,
-        resetAtMs: r.reset_at_ms ?? null,
-      });
-
-      const cKey = `${r.account_key}\0${r.window_id}\0${r.reset_at_ms ?? 'none'}`;
-      if (!cycleMap.has(cKey)) {
-        cycleMap.set(cKey, {
-          accountKey: r.account_key,
-          windowId: r.window_id,
-          windowTitle: r.window_title || r.window_id,
-          windowKind: r.window_kind || null,
-          resetAtMs: r.reset_at_ms ?? null,
-          minRemainingPct: r.remaining_pct,
-          maxRemainingPct: r.remaining_pct,
-          firstCapturedAtMs: r.captured_at_ms,
-          lastCapturedAtMs: r.captured_at_ms,
-          pointCount: 0,
-        });
-      }
-      const c = cycleMap.get(cKey);
-      if (r.remaining_pct < c.minRemainingPct) c.minRemainingPct = r.remaining_pct;
-      if (r.remaining_pct > c.maxRemainingPct) c.maxRemainingPct = r.remaining_pct;
-      c.lastCapturedAtMs = r.captured_at_ms;
-      c.pointCount += 1;
-    }
-
-    return {
-      tool: String(tool),
-      accountKey: accountKey || null,
-      hours: safeHours,
-      series: Array.from(seriesMap.values()),
-      cycles: Array.from(cycleMap.values()).sort((a, b) => b.lastCapturedAtMs - a.lastCapturedAtMs).slice(0, 20),
-    };
+  getQuotaHistory(opts = {}) {
+    return queryQuotaHistory(this.db, opts);
   }
 
   upsertAccountQuota(tool, accountKey, data, nowMs = Date.now()) {
     if (!tool || !accountKey || !data) return;
-    const existing = this.db
-      .prepare(`SELECT label FROM account_quotas WHERE tool = ? AND account_key = ?`)
-      .get(String(tool), String(accountKey));
+    const tStr = String(tool);
+    const kStr = String(accountKey);
+    const cacheKey = `${tStr}\0${kStr}`;
+    const sig = JSON.stringify({
+      accountEmail: data.accountEmail || null,
+      label: data.label ?? null,
+      planTitle: data.planTitle || null,
+      quotaWindows: data.quotaWindows || [],
+      resetCreditsText: data.resetCreditsText || null,
+      quotaHint: data.quotaHint || null,
+      isActive: Boolean(data.isActive),
+      stale: Boolean(data.stale),
+      source: data.source || null,
+    });
+    const cached = this._accountQuotaSigCache.get(cacheKey);
+    if (cached && cached.sig === sig && Math.abs(nowMs - cached.atMs) < 600_000) {
+      return;
+    }
+    const existing = this.accountQuotaGetStmt.get(tStr, kStr);
     const label = data.label !== undefined ? data.label : existing?.label ?? null;
-    this.db
-      .prepare(
-        `INSERT INTO account_quotas (
-          tool, account_key, account_email, label, plan_title, snapshot_json, last_seen_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(tool, account_key) DO UPDATE SET
-          account_email = COALESCE(excluded.account_email, account_quotas.account_email),
-          label = COALESCE(excluded.label, account_quotas.label),
-          plan_title = COALESCE(excluded.plan_title, account_quotas.plan_title),
-          snapshot_json = excluded.snapshot_json,
-          last_seen_at_ms = excluded.last_seen_at_ms`
-      )
-      .run(
-        String(tool),
-        String(accountKey),
-        data.accountEmail || null,
-        label || null,
-        data.planTitle || null,
-        JSON.stringify(data),
-        Math.round(nowMs)
-      );
+    this.accountQuotaUpsertStmt.run(
+      tStr,
+      kStr,
+      data.accountEmail || null,
+      label || null,
+      data.planTitle || null,
+      JSON.stringify(data),
+      Math.round(nowMs)
+    );
+    this._accountQuotaSigCache.set(cacheKey, { sig, atMs: nowMs });
   }
 
   setAccountLabel(tool, accountKey, label) {
     if (!tool || !accountKey) return false;
+    this._accountQuotaSigCache.delete(`${String(tool)}\0${String(accountKey)}`);
     const res = this.db
       .prepare(`UPDATE account_quotas SET label = ? WHERE tool = ? AND account_key = ?`)
       .run(label ? String(label) : null, String(tool), String(accountKey));
@@ -4329,292 +3546,23 @@ export class TurnStore {
 
   deleteAccountQuota(tool, accountKey) {
     if (!tool || !accountKey) return false;
+    this._accountQuotaSigCache.delete(`${String(tool)}\0${String(accountKey)}`);
     const res = this.db
       .prepare(`DELETE FROM account_quotas WHERE tool = ? AND account_key = ?`)
       .run(String(tool), String(accountKey));
     return res.changes > 0;
   }
 
-  getSessionTurns({ tool, sessionId, limit = 200 } = {}) {
-    if (!tool || !sessionId) return { tool: tool || null, sessionId: sessionId || null, turns: [], summary: null };
-    const safeLimit = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 200)));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM turns
-         WHERE tool = ? AND session_id = ?
-         ORDER BY completed_at_ms ASC, turn_uid ASC
-         LIMIT ?`
-      )
-      .all(String(tool), String(sessionId), safeLimit);
-    const enriched = this.batchEnrichRows(rows);
-    let prevTurn = null;
-    let cumulativeCostUsd = 0;
-    let ttlDropCount = 0;
-    let peakInputTokens = 0;
-    const timeline = enriched.map((t, idx) => {
-      const gapFromPrevMs =
-        prevTurn && typeof t.completedAtMs === 'number' && typeof prevTurn.completedAtMs === 'number'
-          ? Math.max(0, (t.startedAtMs ?? t.completedAtMs) - prevTurn.completedAtMs)
-          : null;
-      let cacheDropPct = null;
-      let cacheTtlSuspected = false;
-      if (
-        prevTurn &&
-        typeof prevTurn.cacheRatePct === 'number' &&
-        typeof t.cacheRatePct === 'number' &&
-        prevTurn.cacheRatePct >= 40 &&
-        prevTurn.cacheRatePct - t.cacheRatePct >= 25
-      ) {
-        cacheDropPct = Number((prevTurn.cacheRatePct - t.cacheRatePct).toFixed(1));
-        if (gapFromPrevMs !== null && gapFromPrevMs > 5 * 60_000) {
-          cacheTtlSuspected = true;
-          ttlDropCount += 1;
-        }
-      }
-      const thinkingRatioPct =
-        typeof t.thinkingTokens === 'number' && t.outputTokens > 0
-          ? Number(Math.min(100, (t.thinkingTokens / Math.max(1, t.outputTokens)) * 100).toFixed(1))
-          : null;
-      if (typeof t.estimatedCostUsd === 'number' && Number.isFinite(t.estimatedCostUsd)) {
-        cumulativeCostUsd += t.estimatedCostUsd;
-      }
-      if ((t.totalInputTokens || 0) > peakInputTokens) {
-        peakInputTokens = t.totalInputTokens || 0;
-      }
-      prevTurn = t;
-      return {
-        index: idx + 1,
-        ...t,
-        gapFromPrevMs,
-        cacheDropPct,
-        cacheTtlSuspected,
-        thinkingRatioPct,
-        cumulativeCostUsd: Number(cumulativeCostUsd.toFixed(6)),
-      };
-    });
-    return {
-      tool: String(tool),
-      sessionId: String(sessionId),
-      turns: timeline,
-      summary: {
-        turnCount: timeline.length,
-        ttlDropCount,
-        peakInputTokens,
-        totalCostUsd: Number(cumulativeCostUsd.toFixed(6)),
-        firstTurnAtMs: timeline[0]?.completedAtMs ?? null,
-        lastTurnAtMs: timeline[timeline.length - 1]?.completedAtMs ?? null,
-      },
-    };
+  getSessionTurns(opts = {}) {
+    return querySessionTurns(this.db, (rows) => this.batchEnrichRows(rows), opts);
   }
 
-  getAnalytics({ days = 7, tool = null, nowMs = Date.now(), idleGapMs = 15 * 60_000 } = {}) {
-    const resolvedDays = days === 0 || days === 'all' ? 0 : Math.min(36500, Math.max(1, Math.round(Number(days) || 7)));
-    const sinceMs = resolvedDays === 0 ? 0 : startOfLocalDayMs(nowMs) - (resolvedDays - 1) * 86_400_000;
-    const clauses = ['completed_at_ms >= ?', "host != 'cursor-cloud'", STATS_MODEL_SQL];
-    const params = [sinceMs];
-    if (tool && tool !== 'all') {
-      clauses.push('tool = ?');
-      params.push(String(tool));
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT tool, session_id, started_at_ms, completed_at_ms, duration_ms,
-                total_input_tokens, cache_read_tokens, cache_write_tokens, uncached_input_tokens
-         FROM turns
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY completed_at_ms ASC`
-      )
-      .all(...params);
-
-    const intervals = [];
-    const hourly = Array.from({ length: 24 }, (_, hour) => ({ hour, turnCount: 0, activeMinutes: 0 }));
-    const activeDaySet = new Set();
-    let totalIn = 0;
-    let totalCacheRead = 0;
-    let totalCacheWrite = 0;
-    let ttlDropCount = 0;
-    let uncachedAfterDropTokens = 0;
-    const prevBySession = new Map();
-
-    for (const r of rows) {
-      const end = Number(r.completed_at_ms) || 0;
-      if (end <= 0) continue;
-      const rawStart = Number(r.started_at_ms);
-      const rawDur = Number(r.duration_ms);
-      const span =
-        Number.isFinite(rawStart) && rawStart > 0 && rawStart <= end && end - rawStart <= 6 * 3600_000
-          ? end - rawStart
-          : Math.min(Math.max(Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 15_000, 5_000), 10 * 60_000);
-      const start = end - span;
-      intervals.push([start, end]);
-
-      const d = new Date(end);
-      const hr = d.getHours();
-      hourly[hr].turnCount += 1;
-      hourly[hr].activeMinutes += span / 60_000;
-      activeDaySet.add(toLocalDateKey(end));
-
-      const tin = Number(r.total_input_tokens) || 0;
-      const cr = Number(r.cache_read_tokens) || 0;
-      const cw = Number(r.cache_write_tokens) || 0;
-      const uin = Number(r.uncached_input_tokens) || 0;
-      totalIn += tin;
-      totalCacheRead += cr;
-      totalCacheWrite += cw;
-
-      const sKey = `${r.tool}\0${r.session_id}`;
-      const rate = tin > 0 ? (cr / tin) * 100 : null;
-      const prev = prevBySession.get(sKey);
-      if (prev && rate !== null && prev.rate !== null && prev.rate >= 40 && prev.rate - rate >= 25 && start - prev.end > 5 * 60_000) {
-        ttlDropCount += 1;
-        uncachedAfterDropTokens += uin + cw;
-      }
-      prevBySession.set(sKey, { end, rate });
-    }
-
-    intervals.sort((a, b) => a[0] - b[0]);
-    const merged = [];
-    for (const [s, e] of intervals) {
-      if (merged.length === 0) {
-        merged.push([s, e]);
-        continue;
-      }
-      const last = merged[merged.length - 1];
-      if (s - last[1] <= idleGapMs) {
-        if (e > last[1]) last[1] = e;
-      } else {
-        merged.push([s, e]);
-      }
-    }
-    let totalActiveMs = 0;
-    let longestSessionMs = 0;
-    for (const [s, e] of merged) {
-      const dur = Math.max(0, e - s);
-      totalActiveMs += dur;
-      if (dur > longestSessionMs) longestSessionMs = dur;
-    }
-
-    const activeMinutes = Number((totalActiveMs / 60_000).toFixed(1));
-    const activeHours = Number((activeMinutes / 60).toFixed(2));
-    const activeDays = activeDaySet.size;
-    return {
-      days: resolvedDays,
-      tool: tool && tool !== 'all' ? String(tool) : null,
-      turnCount: rows.length,
-      activeMinutes,
-      activeHours,
-      activeDays,
-      avgMinutesPerActiveDay: activeDays > 0 ? Number((activeMinutes / activeDays).toFixed(1)) : 0,
-      longestSessionMinutes: Number((longestSessionMs / 60_000).toFixed(1)),
-      hourly: hourly.map((h) => ({
-        hour: h.hour,
-        turnCount: h.turnCount,
-        activeMinutes: Number(h.activeMinutes.toFixed(1)),
-      })),
-      cacheDiagnostics: {
-        avgCacheRatePct: totalIn > 0 ? Number(((totalCacheRead / totalIn) * 100).toFixed(1)) : null,
-        ttlDropCount,
-        totalCacheReadTokens: totalCacheRead,
-        totalCacheWriteTokens: totalCacheWrite,
-        uncachedAfterDropTokens,
-      },
-    };
+  getAnalytics(opts = {}) {
+    return queryAnalytics(this.db, opts);
   }
 
-  getExportRows({ granularity = 'daily', days = 30, tool = null, limit = 10000, nowMs = Date.now() } = {}) {
-    this.ensureRollupsReady();
-    const resolvedDays = days === 0 || days === 'all' ? 0 : Math.min(36500, Math.max(1, Math.round(Number(days) || 30)));
-    const sinceMs = resolvedDays === 0 ? 0 : startOfLocalDayMs(nowMs) - (resolvedDays - 1) * 86_400_000;
-    const sinceDay = toLocalDateKey(sinceMs);
-    const safeLimit = Math.min(50000, Math.max(1, Math.trunc(Number(limit) || 10000)));
-    const toolFilter = tool && tool !== 'all' ? String(tool) : null;
-
-    if (granularity === 'turns') {
-      const clauses = ['completed_at_ms >= ?', STATS_MODEL_SQL];
-      const params = [sinceMs];
-      if (toolFilter) {
-        clauses.push('tool = ?');
-        params.push(toolFilter);
-      }
-      return this.db
-        .prepare(
-          `SELECT turn_uid AS turnUid, tool, host, account_id AS accountId, session_id AS sessionId,
-                  turn_id AS turnId, model, workspace_path AS workspacePath,
-                  completed_at_ms AS completedAtMs, local_day AS localDay,
-                  call_count AS callCount, total_input_tokens AS totalInputTokens,
-                  cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
-                  output_tokens AS outputTokens, thinking_tokens AS thinkingTokens,
-                  tps, ttft_ms AS ttftMs, duration_ms AS durationMs,
-                  CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd ELSE NULL END AS estimatedCostUsd,
-                  CASE WHEN cached_cost_priced = 1 THEN cached_savings_usd ELSE NULL END AS cacheSavingsUsd
-           FROM turns
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY completed_at_ms DESC
-           LIMIT ?`
-        )
-        .all(...params, safeLimit);
-    }
-
-    if (granularity === 'sessions') {
-      const clauses = ['completed_at_ms >= ?', "host != 'cursor-cloud'", STATS_MODEL_SQL];
-      const params = [sinceMs];
-      if (toolFilter) {
-        clauses.push('tool = ?');
-        params.push(toolFilter);
-      }
-      return this.db
-        .prepare(
-          `SELECT tool, session_id AS sessionId,
-                  MAX(workspace_path) AS workspacePath,
-                  MAX(model) AS model,
-                  COUNT(*) AS turnCount,
-                  SUM(call_count) AS callCount,
-                  SUM(total_input_tokens) AS totalInputTokens,
-                  SUM(cache_read_tokens) AS cacheReadTokens,
-                  SUM(output_tokens) AS outputTokens,
-                  SUM(COALESCE(thinking_tokens, 0)) AS thinkingTokens,
-                  SUM(CASE WHEN cached_cost_priced = 1 THEN cached_cost_usd ELSE 0 END) AS estimatedCostUsd,
-                  MIN(completed_at_ms) AS firstTurnAtMs,
-                  MAX(completed_at_ms) AS lastTurnAtMs
-           FROM turns
-           WHERE ${clauses.join(' AND ')}
-           GROUP BY tool, session_id
-           ORDER BY lastTurnAtMs DESC
-           LIMIT ?`
-        )
-        .all(...params, safeLimit);
-    }
-
-    // Default: daily
-    const clauses = ["model NOT LIKE 'grok-bot%'"];
-    const params = [];
-    if (resolvedDays > 0) {
-      clauses.push('local_day >= ?');
-      params.push(sinceDay);
-    }
-    if (toolFilter) {
-      clauses.push('tool = ?');
-      params.push(toolFilter);
-    }
-    return this.db
-      .prepare(
-        `SELECT local_day AS date,
-                SUM(turn_count) AS turnCount,
-                SUM(call_count) AS callCount,
-                SUM(total_input_tokens) AS totalInputTokens,
-                SUM(cache_read_tokens) AS cacheReadTokens,
-                SUM(output_tokens) AS outputTokens,
-                SUM(thinking_tokens) AS thinkingTokens,
-                SUM(total_input_tokens + output_tokens) AS totalTokens,
-                SUM(cost_usd_sum) AS estimatedCostUsd,
-                SUM(savings_usd_sum) AS cacheSavingsUsd
-         FROM daily_rollup
-         WHERE ${clauses.join(' AND ')}
-         GROUP BY local_day
-         ORDER BY local_day DESC
-         LIMIT ?`
-      )
-      .all(...params, safeLimit);
+  getExportRows(opts = {}) {
+    return queryExportRows(this.db, () => this.ensureRollupsReady(), opts);
   }
 
   close() {

@@ -66,7 +66,7 @@ struct RemoteSshSheetView: View {
               .font(.system(size: 11))
               .foregroundColor(.secondary)
             ForEach(vm.knownSshHosts, id: \.self) { h in
-              Button(h) {
+              Button(PrivacyRedactor.redactText(h, enabled: vm.privacyMode)) {
                 vm.sshHost = h
                 vm.sshApplyStatus = nil
                 reloadToolSetup()
@@ -98,7 +98,7 @@ struct RemoteSshSheetView: View {
       }
 
       ScrollView {
-        Text(previewText)
+        Text(PrivacyRedactor.redactText(previewText, enabled: vm.privacyMode))
           .font(.system(size: 11, design: .monospaced))
           .textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)

@@ -271,6 +271,15 @@ public struct CardRecentWindow: Decodable, Identifiable {
   public let turnCount: Int
 }
 
+public struct ExternalProviderAuthField: Decodable, Equatable, Sendable, Identifiable {
+  public var id: String { key }
+  public let key: String
+  public let label: String
+  public let placeholder: String?
+  public let required: Bool?
+  public let secret: Bool?
+}
+
 public struct ExternalProviderAuth: Decodable, Equatable, Sendable {
   public let type: String
   public let loginUrl: String?
@@ -282,8 +291,11 @@ public struct ExternalProviderAuth: Decodable, Equatable, Sendable {
   public let resumeWebSession: Bool?
   public let label: String?
   public let hint: String?
+  public let fields: [ExternalProviderAuthField]?
 
   public var isWebCookie: Bool { type == "web_cookie" && loginUrl != nil }
+  public var isToken: Bool { type == "token" || type == "api_key" }
+  public var supportsUiAuth: Bool { isWebCookie || isToken }
   public var displayLabel: String {
     if let l = label, !l.isEmpty { return l }
     return isWebCookie ? "网页登录授权" : "配置凭证"
@@ -422,7 +434,7 @@ public struct ProviderAccountSnapshot: Decodable, Identifiable, Equatable {
   }
 }
 
-public struct CardSessionSummary: Decodable, Identifiable, Equatable {
+public struct CardSessionSummary: Codable, Identifiable, Equatable, Sendable {
   public var id: String { "\(tool):\(sessionId)" }
   public let sessionId: String
   public let tool: String
@@ -469,6 +481,14 @@ public struct CardSessionSummary: Decodable, Identifiable, Equatable {
     self.turnCount = turnCount
     self.lastActiveAtMs = lastActiveAtMs
     self.isActive = isActive
+  }
+}
+
+public struct SessionsListResponse: Decodable, Sendable {
+  public let sessions: [CardSessionSummary]
+
+  public init(sessions: [CardSessionSummary]) {
+    self.sessions = sessions
   }
 }
 
@@ -925,6 +945,10 @@ public struct QuotaAlertConfig: Codable, Equatable, Sendable {
     self.quietHoursStart = quietHoursStart
     self.quietHoursEnd = quietHoursEnd
   }
+
+  public func isWithinQuietHours(_ date: Date = Date(), calendar: Calendar = .current) -> Bool {
+    QuotaAlertEvaluator.isWithinQuietHours(now: date, startHour: quietHoursStart, endHour: quietHoursEnd, calendar: calendar)
+  }
 }
 
 public struct AccountProfileMeta: Decodable, Identifiable, Equatable {
@@ -953,6 +977,18 @@ public struct AccountsListResponse: Decodable {
   public let cached: [CachedAccountQuotaRow]
 }
 
+public struct ToolBudgetConfig: Codable, Equatable, Sendable {
+  public var dailyUsd: Double?
+  public var weeklyUsd: Double?
+  public var monthlyUsd: Double?
+
+  public init(dailyUsd: Double? = nil, weeklyUsd: Double? = nil, monthlyUsd: Double? = nil) {
+    self.dailyUsd = dailyUsd
+    self.weeklyUsd = weeklyUsd
+    self.monthlyUsd = monthlyUsd
+  }
+}
+
 public struct MeterConfigPayload: Decodable {
   public let enabled: Bool
   public let tools: [String: Bool]
@@ -973,6 +1009,7 @@ public struct MeterConfigPayload: Decodable {
   public let alerts: QuotaAlertConfig?
   public let hasWebhookUrl: Bool?
   public let hasWebhookSecret: Bool?
+  public let toolBudgets: [String: ToolBudgetConfig]?
   public let planFeesUsd: [String: Double]?
   public let accountProfiles: [AccountProfileMeta]?
 }
@@ -1031,6 +1068,18 @@ public struct QuotaHistoryPoint: Decodable {
   public let remainingPct: Double
   public let pacePct: Double?
   public let resetAtMs: Double?
+
+  public init(
+    capturedAtMs: Double,
+    remainingPct: Double,
+    pacePct: Double? = nil,
+    resetAtMs: Double? = nil
+  ) {
+    self.capturedAtMs = capturedAtMs
+    self.remainingPct = remainingPct
+    self.pacePct = pacePct
+    self.resetAtMs = resetAtMs
+  }
 }
 
 public struct QuotaHistorySeries: Decodable, Identifiable {
@@ -1963,5 +2012,65 @@ public struct QuotaAlertEvaluator: Sendable {
     }
 
     return events
+  }
+}
+
+public struct QuotaBurndownStats: Equatable {
+  public let burnRatePerHour: Double?
+  public let estimatedExhaustionHours: Double?
+  public let resetIndices: Set<Int>
+
+  public init(
+    burnRatePerHour: Double? = nil,
+    estimatedExhaustionHours: Double? = nil,
+    resetIndices: Set<Int> = []
+  ) {
+    self.burnRatePerHour = burnRatePerHour
+    self.estimatedExhaustionHours = estimatedExhaustionHours
+    self.resetIndices = resetIndices
+  }
+}
+
+public enum QuotaBurndownAnalyzer {
+  public static func analyze(points: [QuotaHistoryPoint]) -> QuotaBurndownStats {
+    guard !points.isEmpty else { return QuotaBurndownStats() }
+    var resetIndices: Set<Int> = []
+    if points.count >= 2 {
+      for i in 1..<points.count {
+        let prev = points[i - 1]
+        let cur = points[i]
+        let resetTimestampChanged: Bool = {
+          guard let pReset = prev.resetAtMs, let cReset = cur.resetAtMs else { return false }
+          return abs(cReset - pReset) > 1000.0
+        }()
+        let remainingJumped = (cur.remainingPct - prev.remainingPct) > 15.0
+        if resetTimestampChanged || remainingJumped {
+          resetIndices.insert(i)
+        }
+      }
+    }
+
+    let cycleStartIdx = resetIndices.max() ?? 0
+    guard cycleStartIdx < points.count else {
+      return QuotaBurndownStats(resetIndices: resetIndices)
+    }
+    let cycleSlice = Array(points[cycleStartIdx...])
+    guard cycleSlice.count >= 2,
+          let first = cycleSlice.first,
+          let last = cycleSlice.last else {
+      return QuotaBurndownStats(resetIndices: resetIndices)
+    }
+    let dtHours = (last.capturedAtMs - first.capturedAtMs) / 3_600_000.0
+    let drop = first.remainingPct - last.remainingPct
+    guard dtHours >= 0.25, drop >= 1.0 else {
+      return QuotaBurndownStats(resetIndices: resetIndices)
+    }
+    let rate = drop / dtHours
+    let eta = last.remainingPct > 0 ? (last.remainingPct / rate) : 0.0
+    return QuotaBurndownStats(
+      burnRatePerHour: rate,
+      estimatedExhaustionHours: eta,
+      resetIndices: resetIndices
+    )
   }
 }

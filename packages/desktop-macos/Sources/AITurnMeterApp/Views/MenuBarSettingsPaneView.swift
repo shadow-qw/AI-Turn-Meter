@@ -104,9 +104,9 @@ struct MenuBarSettingsPaneView: View {
   }
 
   private var headerAndPreviewCard: some View {
-    let previewText = vm.formattedMenuBarTitle(useSampleFallback: true)
+    let previewText = vm.privacyMode ? "•••" : vm.formattedMenuBarTitle(useSampleFallback: true)
     let liveText = vm.formattedMenuBarTitle(useSampleFallback: false)
-    let usesSamplePreview = liveText.isEmpty && !cfg.items.isEmpty
+    let usesSamplePreview = !vm.privacyMode && liveText.isEmpty && !cfg.items.isEmpty
     let matchedPreset = cfg.matchingPreset
 
     return SettingsGroupCard {
@@ -144,10 +144,10 @@ struct MenuBarSettingsPaneView: View {
             Spacer()
             Text(matchedPreset?.title ?? "自定义组合")
               .font(.system(size: 10.5, weight: .medium))
-              .foregroundColor(CodexBarPalette.accentBlue)
+              .foregroundColor(WickPalette.accent)
               .padding(.horizontal, 7)
               .padding(.vertical, 2)
-              .background(CodexBarPalette.accentBlue.opacity(0.10))
+              .background(WickPalette.accent.opacity(0.10))
               .clipShape(Capsule())
           }
 
@@ -230,7 +230,7 @@ struct MenuBarSettingsPaneView: View {
                   .padding(.vertical, 5)
                   .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                      .fill(isActive ? CodexBarPalette.accentBlue : Color.primary.opacity(0.06))
+                      .fill(isActive ? WickPalette.accentFill : WickPalette.surfaceSubtle)
                   )
                   .contentShape(Rectangle())
               }
@@ -361,9 +361,9 @@ struct MenuBarSettingsPaneView: View {
     HStack(spacing: 4) {
       Text("\(index + 1)")
         .font(.system(size: 10, weight: .bold, design: .monospaced))
-        .foregroundColor(CodexBarPalette.accentBlue)
+        .foregroundColor(WickPalette.accent)
         .frame(width: 14, height: 14)
-        .background(Circle().fill(CodexBarPalette.accentBlue.opacity(0.14)))
+        .background(Circle().fill(WickPalette.accent.opacity(0.14)))
 
       Text(item.shortTitle)
         .font(.system(size: 11.5, weight: .medium))
@@ -414,11 +414,11 @@ struct MenuBarSettingsPaneView: View {
     .padding(.vertical, 5)
     .background(
       RoundedRectangle(cornerRadius: 7, style: .continuous)
-        .fill(CodexBarPalette.accentBlue.opacity(0.08))
+        .fill(WickPalette.accent.opacity(0.08))
     )
     .overlay(
       RoundedRectangle(cornerRadius: 7, style: .continuous)
-        .stroke(CodexBarPalette.accentBlue.opacity(0.32), lineWidth: 1)
+        .stroke(WickPalette.accent.opacity(0.32), lineWidth: 1)
     )
   }
 
@@ -438,7 +438,7 @@ struct MenuBarSettingsPaneView: View {
         HStack(spacing: 6) {
           Image(systemName: item.systemImage)
             .font(.system(size: 11.5))
-            .foregroundColor(selected ? CodexBarPalette.accentBlue : .secondary)
+            .foregroundColor(selected ? WickPalette.accent : .secondary)
             .frame(width: 14)
 
           Text(item.title)
@@ -450,7 +450,7 @@ struct MenuBarSettingsPaneView: View {
 
           Image(systemName: selected ? "checkmark.circle.fill" : "circle")
             .font(.system(size: 13))
-            .foregroundColor(selected ? CodexBarPalette.accentBlue : Color.secondary.opacity(0.35))
+            .foregroundColor(selected ? WickPalette.accent : Color.secondary.opacity(0.35))
         }
 
         HStack(spacing: 6) {
@@ -463,12 +463,12 @@ struct MenuBarSettingsPaneView: View {
 
           Text(sample)
             .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundColor(selected ? CodexBarPalette.accentBlue : .secondary)
+            .foregroundColor(selected ? WickPalette.accent : .secondary)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
             .background(
               RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(selected ? CodexBarPalette.accentBlue.opacity(0.12) : Color.primary.opacity(0.05))
+                .fill(selected ? WickPalette.accent.opacity(0.12) : WickPalette.surfaceSubtle)
             )
             .lineLimit(1)
         }
@@ -478,11 +478,11 @@ struct MenuBarSettingsPaneView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(
         RoundedRectangle(cornerRadius: 8, style: .continuous)
-          .fill(selected ? CodexBarPalette.accentBlue.opacity(0.06) : Color.primary.opacity(0.025))
+          .fill(selected ? WickPalette.accent.opacity(0.07) : Color.primary.opacity(0.025))
       )
       .overlay(
         RoundedRectangle(cornerRadius: 8, style: .continuous)
-          .stroke(selected ? CodexBarPalette.accentBlue.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: 1)
+          .stroke(selected ? WickPalette.accent.opacity(0.55) : WickPalette.surfaceBorder, lineWidth: 1)
       )
       .contentShape(Rectangle())
     }
@@ -520,7 +520,7 @@ struct MenuBarSettingsPaneView: View {
             .padding(.vertical, 5)
             .background(
               RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isAll ? CodexBarPalette.accentBlue : Color.primary.opacity(0.06))
+                .fill(isAll ? WickPalette.accentFill : WickPalette.surfaceSubtle)
             )
             .contentShape(Rectangle())
           }
@@ -546,7 +546,7 @@ struct MenuBarSettingsPaneView: View {
               .padding(.vertical, 5)
               .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                  .fill(isSelected ? CodexBarPalette.accentBlue : Color.primary.opacity(0.06))
+                  .fill(isSelected ? WickPalette.accentFill : WickPalette.surfaceSubtle)
               )
               .opacity(enabled || isSelected ? 1.0 : 0.6)
               .contentShape(Rectangle())
